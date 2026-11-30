@@ -22,3 +22,11 @@ Status: IN PROGRESS. No merge or GitHub release authorized by this audit.
 7. Obtain owner approval before main merge; no tags or GitHub Release required.
 
 This document records evidence, not a guarantee of absence of defects. New feature work is frozen for A9.
+
+## A9.2 source findings
+
+- SEC-02: swap removal failure regression exists; creation still had unchecked swapon query, backup/write and swappiness. Added explicit partial failure reporting and isolated persistence fixtures. An active swap remains active on persistence failure; no automatic destructive rollback. Real swap tests still required.
+- Doctor memory parser previously accepted nonnumeric MemAvailable as zero. Reject malformed/duplicate fields and unexpected units; regression added.
+- SEC-03 remains under review: NetBird public-rule status is binary and can confuse query failure with absence; direct rule matching is not comprehensive firewall analysis. Must distinguish unknown and review all callers before merge.
+- SEC-05 staged restore requires backup and validates configuration, but live copy can partially fail and is not atomic; real VM acceptance and explicit residual-risk review remain open.
+- Owner-deferred SEC-01/04/07(Storage path race)/08 unchanged. New CI pending.

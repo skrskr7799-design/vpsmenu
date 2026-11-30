@@ -1,5 +1,7 @@
 ## 3.5.1 — Reliability, diagnostics and UI unification
 
+- Final verification: report partial swap creation when fstab backup/write or swappiness fails; validate numeric memory data before diagnosis.
+
 - Final verification: detect terminal width from the output TTY even when stdin is redirected; guard empty breadcrumb context. PTY tests detect rendering errors.
 
 - A8.5–A8.6: remaining storage/network rows, navigation hints and PTY layout regression coverage; fix profile fixture and ANSI interpolation lint.

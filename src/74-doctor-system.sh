@@ -33,8 +33,13 @@ doctor_cpu() {
   doctor_add cpu resources "$state" "CPU: короткий замер" "Загрузка $busy%, I/O wait $wait%, steal $steal% (окно 1 с)" "$advice"
 }
 doctor_memory_values() {
-  awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2; seen=1} /^SwapTotal:/ {s=$2; st=1} /^SwapFree:/ {f=$2; sf=1}
-    END {if(t<=0 || !seen || a<0 || a>t || !st || !sf || f<0 || f>s) exit 1; printf "%d %d %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
+  awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
+      if($2!~/^[0-9]+$/ || $3!="kB" || seen[$1]++) bad=1
+      v[$1]=$2+0
+    }
+    END {t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
+      if(bad || t<=0 || !seen["MemAvailable:"] || a>t || !seen["SwapTotal:"] || !seen["SwapFree:"] || f>s) exit 1
+      printf "%d %.0f %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
 }
 doctor_memory() {
   local values available swap swap_pct state=ok advice="Резерв памяти достаточен по текущему снимку."

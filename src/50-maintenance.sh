@@ -97,7 +97,8 @@ mod_swap() {
   ask_re "vm.swappiness (0–100)" "10" '^([0-9]|[1-9][0-9]|100)$' "Число от 0 до 100."
   local swappiness=$ASK_RESULT
   confirm "Создать swap $size в $SWAPFILE?" Y || { info "Отменено."; pause; return 0; }
-  if swap_create_apply "$size" "$swappiness"; then echo; free -h; fi
+  if ! swap_create_apply "$size" "$swappiness"; then pause; return 1; fi
+  echo; free -h
   pause
 }
 
@@ -241,18 +242,49 @@ bbr_apply() {
   fi
 }
 
+swap_persist_apply() { # file fstab sysctl_file swappiness
+  local file=$1 fstab=$2 sysctl_file=$3 swappiness=$4 backup rc=0
+  if [[ ! -f $fstab || ! -r $fstab ]]; then
+    err "Swap подключён, но fstab недоступен. Постоянная настройка не завершена."; return 1
+  fi
+  awk -v p="$file" '$1==p && $3=="swap"{found=1} END{exit !found}' "$fstab" || rc=$?
+  if (( rc != 0 )); then
+    if (( rc != 1 )) || ! backup_prepare; then
+      err "Swap подключён, но не удалось подготовить резервную копию fstab."; return 1
+    fi
+    backup="$(mktemp "$BACKUP_DIR/fstab.XXXXXXXX")" || { err "Swap подключён, но не удалось создать копию fstab."; return 1; }
+    if ! cp -a -- "$fstab" "$backup"; then
+      rm -f -- "$backup"
+      err "Swap подключён, но резервная копия fstab не создана."; return 1
+    fi
+    if ! printf '%s none swap sw 0 0\n' "$file" >>"$fstab"; then
+      err "Swap подключён, но запись fstab не удалась. Копия: $backup"; return 1
+    fi
+    ok "Запись добавлена в fstab. Копия: $backup"
+  fi
+  if ! printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$swappiness" >"$sysctl_file"; then
+    err "Swap подключён, но настройка swappiness не сохранена."; return 1
+  fi
+  if ! sysctl -p "$sysctl_file" >/dev/null 2>&1; then
+    err "Swap подключён, но swappiness не применён. Проверь конфигурацию."; return 1
+  fi
+  ok "vm.swappiness = $swappiness"
+}
+
 swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
   local size=$1 swappiness=${2:-10} virt size_mb avail_mb fstype active
-  if [[ ! $size =~ ^[1-9][0-9]*[MG]$ ]]; then err "Некорректный размер swap: $size"; return 1; fi
-  active="$(swapon --show --noheadings 2>/dev/null)"
+  if [[ ! $size =~ ^[1-9][0-9]{0,8}[MG]$ || ! $swappiness =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then err "Некорректный размер swap или swappiness."; return 1; fi
+  if ! active="$(swapon --show --noheadings 2>/dev/null)"; then err "Состояние swap недоступно — создание отменено."; return 1; fi
   if [[ -n $active ]]; then info "Swap уже есть — новый не создаю."; return 0; fi
-  if [[ -e $SWAPFILE ]]; then err "$SWAPFILE уже существует и не подключён — удали его (Оптимизация → Swap)."; return 1; fi
+  if [[ -e $SWAPFILE || -L $SWAPFILE ]]; then err "$SWAPFILE уже существует — проверь файл (Оптимизация → Swap)."; return 1; fi
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — swap в таком контейнере обычно недоступен."
   fi
   if [[ $size == *G ]]; then size_mb=$(( ${size%G} * 1024 )); else size_mb=${size%M}; fi
-  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  if ! avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')" || [[ ! $avail_mb =~ ^[0-9]{1,12}$ ]]; then
+    err "Не удалось определить свободное место."; return 1
+  fi
   if (( size_mb + 1024 > avail_mb )); then
     err "Мало места: свободно ${avail_mb}M, нужно ${size_mb}M плюс запас 1G."; return 1
   fi
@@ -268,7 +300,7 @@ swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
       err "Не удалось создать файл."; rm -f "$SWAPFILE"; return 1
     fi
   fi
-  chmod 600 "$SWAPFILE"
+  if ! chmod 600 "$SWAPFILE"; then err "Не удалось защитить swap-файл."; rm -f -- "$SWAPFILE"; return 1; fi
   if ! mkswap "$SWAPFILE" >/dev/null; then err "mkswap не удался."; rm -f "$SWAPFILE"; return 1; fi
   if ! swapon "$SWAPFILE"; then
     err "swapon не удался (возможно, виртуализация запрещает swap)."
@@ -276,15 +308,7 @@ swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
   fi
   ok "Swap подключён: $size"
 
-  if ! grep -qE "^${SWAPFILE}[[:space:]]" /etc/fstab; then
-    backup_prepare
-    cp -a /etc/fstab "$BACKUP_DIR/fstab.$(date +%Y%m%d-%H%M%S)"
-    printf '%s none swap sw 0 0\n' "$SWAPFILE" >>/etc/fstab
-    ok "Запись добавлена в /etc/fstab (копия fstab в $BACKUP_DIR)."
-  fi
-  printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$swappiness" >"$SWAP_SYSCTL"
-  sysctl -p "$SWAP_SYSCTL" >/dev/null 2>&1 && ok "vm.swappiness = $swappiness"
-  return 0
+  swap_persist_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL" "$swappiness"
 }
 
 autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)

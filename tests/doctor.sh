@@ -200,4 +200,11 @@ doctor_history_save || fail "new mode"
   doctor_session quick || fail "session"
   [[ $(cat "$TMP/scans") == $'quick\nquick' ]] || fail "repeat scan"
 ) || fail "session fixture"
+cat >"$TMP/malformed-memory" <<'EOF'
+MemTotal: 1000 kB
+MemAvailable: bogus kB
+SwapTotal: 0 kB
+SwapFree: 0 kB
+EOF
+if doctor_memory_values "$TMP/malformed-memory"; then fail "malformed memory accepted"; fi
 echo "VPS Doctor core tests: OK"

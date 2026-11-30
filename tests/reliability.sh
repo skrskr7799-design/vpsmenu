@@ -22,6 +22,22 @@ if swap_remove_apply "$file" "$fstab" "$sysctl_file"; then fail "swapoff failure
 failoff=0
 swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
 [[ ! -e $file && ! -e $sysctl_file && ! -s $fstab ]] || fail "swap removal incomplete"
+# Persistent settings: isolated paths, no real swapon/sysctl.
+(
+  f="$TMP/persist.fstab"; sf="$TMP/persist.sysctl"; file="$TMP/persist.swap"
+  printf '# fixture\n' >"$f"
+  backup_prepare() { return 1; }
+  if swap_persist_apply "$file" "$f" "$sf" 10; then fail "fstab backup failure accepted"; fi
+  [[ $(cat "$f") == "# fixture" && ! -e $sf ]] || fail "fstab changed after backup failure"
+  backup_prepare() { mkdir -p "$BACKUP_DIR"; }
+  sysctl() { return 1; }
+  if swap_persist_apply "$file" "$f" "$sf" 10; then fail "sysctl failure accepted"; fi
+  grep -Fq "$file none swap sw 0 0" "$f" || fail "persistent swap entry"
+  sysctl() { return 0; }
+  swap_persist_apply "$file" "$f" "$sf" 10 || fail "persistent swap settings"
+  [[ $(grep -Fc "$file none swap sw 0 0" "$f") == 1 ]] || fail "duplicate swap entry"
+  if swap_persist_apply "$file" "$f" "$TMP/nonexistent/file" 10; then fail "sysctl write failure accepted"; fi
+) || fail "swap persistence fixture"
 calls="$TMP/docker.calls"; faildocker=0
 docker() { printf '%s\n' "$*" >>"$calls"; (( ! faildocker )); }
 docker_cleanup_apply safe || fail "safe Docker cleanup"
