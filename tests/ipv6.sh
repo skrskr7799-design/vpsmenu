@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 export APP_NAME=vpsmenu IPV6_SYSCTL="$TMP/99-vpsmenu-ipv6.conf"
-export C_DIM='' C_RESET=''
+export NO_COLOR=1 LOG_FILE="$TMP/ui.log"
+# shellcheck source=/dev/null
+source "$ROOT/src/30-ui.sh"
 ALL=0 DEFAULT=0 APPLY_FAIL=0 UFW_ACTIVE=0 UFW_IPV6=yes
 sysctl() {
   case "$1" in

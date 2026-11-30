@@ -174,6 +174,9 @@ mod_remna_logs() {
 mod_remna_status() {
   header "Remnanode: статус"
   remna_require_compose || { pause; return 1; }
+  ui_section "Конфигурация"
+  ui_kv "Compose" "$REMNA_COMPOSE" 12
+  ui_section "Контейнеры"
   rcompose ps -a
   pause
 }

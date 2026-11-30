@@ -153,6 +153,36 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
+ui_service_badge() {
+  case ${1:-} in
+    active) badge ok "Работает" ;;
+    inactive) badge off "Не запущена" ;;
+    failed) badge bad "Ошибка" ;;
+    activating) badge warn "Запускается" ;;
+    deactivating) badge warn "Останавливается" ;;
+    reloading) badge warn "Перезагружается" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_enabled_badge() {
+  case ${1:-} in
+    enabled) badge ok "Включён" ;;
+    enabled-runtime) badge ok "Включён временно" ;;
+    disabled) badge off "Выключен" ;;
+    masked|masked-runtime) badge warn "Заблокирован ($1)" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_service_rows() {
+  local unit=$1 active enabled
+  active="$(systemctl is-active "$unit" 2>/dev/null)" || true
+  enabled="$(systemctl is-enabled "$unit" 2>/dev/null)" || true
+  ui_kv "Служба" "$(ui_service_badge "$active")" 12
+  ui_kv "Автозапуск" "$(ui_enabled_badge "$enabled")" 12
+}
+
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
   local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
   [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0

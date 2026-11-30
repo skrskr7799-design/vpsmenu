@@ -65,9 +65,8 @@ mod_nft_setup() {
     if (( failed )); then warn "Правила восстановлены не полностью. Проверь доступ к серверу."; pause; return 1; fi
   fi
 
-  step "Статус"
-  echo "  active:  $(systemctl is-active nftables 2>/dev/null)"
-  echo "  enabled: $(systemctl is-enabled nftables 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows nftables
   echo
   nft list ruleset | show_paged
   pause

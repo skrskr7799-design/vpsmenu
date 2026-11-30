@@ -110,10 +110,10 @@ mod_autoupdates() {
   echo
   autoupdates_apply "$reboot" || { pause; return 1; }
 
-  step "Состояние"
-  echo "  служба:  $(systemctl is-active unattended-upgrades 2>/dev/null) / $(systemctl is-enabled unattended-upgrades 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows unattended-upgrades
   if [[ -f /var/log/unattended-upgrades/unattended-upgrades.log ]]; then
-    echo "  последние записи лога:"
+    ui_section "Последние записи журнала"
     tail -n 5 /var/log/unattended-upgrades/unattended-upgrades.log | sed 's/^/    /'
   fi
   pause
@@ -137,7 +137,7 @@ mod_backup_list() {
   local f found=0
   while IFS= read -r f; do
     found=1
-    printf '  %s  (%s)\n' "$f" "$(du -h "$f" | cut -f1)"
+    ui_kv "$(du -h "$f" | cut -f1)" "$f" 12
   done < <(backup_files '*')
   (( found )) || info "Бэкапов пока нет."
   echo

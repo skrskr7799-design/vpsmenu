@@ -270,6 +270,36 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
+ui_service_badge() {
+  case ${1:-} in
+    active) badge ok "Работает" ;;
+    inactive) badge off "Не запущена" ;;
+    failed) badge bad "Ошибка" ;;
+    activating) badge warn "Запускается" ;;
+    deactivating) badge warn "Останавливается" ;;
+    reloading) badge warn "Перезагружается" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_enabled_badge() {
+  case ${1:-} in
+    enabled) badge ok "Включён" ;;
+    enabled-runtime) badge ok "Включён временно" ;;
+    disabled) badge off "Выключен" ;;
+    masked|masked-runtime) badge warn "Заблокирован ($1)" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_service_rows() {
+  local unit=$1 active enabled
+  active="$(systemctl is-active "$unit" 2>/dev/null)" || true
+  enabled="$(systemctl is-enabled "$unit" 2>/dev/null)" || true
+  ui_kv "Служба" "$(ui_service_badge "$active")" 12
+  ui_kv "Автозапуск" "$(ui_enabled_badge "$enabled")" 12
+}
+
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
   local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
   [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
@@ -1483,14 +1513,23 @@ mod_ssh_show() {
   header "SSH: текущие параметры"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local k
+  local k label value
+  ui_section "Параметры OpenSSH"
   for k in port permitrootlogin passwordauthentication pubkeyauthentication; do
-    printf '  %-24s %s\n' "$k" "$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    case $k in
+      port) label="Порты" ;;
+      permitrootlogin) label="Вход root" ;;
+      passwordauthentication) label="Пароль" ;;
+      pubkeyauthentication) label="SSH-ключи" ;;
+    esac
+    value="$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    ui_kv "$label" "${value:-Неизвестно}" 12
   done
-  echo
+  ui_section "Состояние службы"
   local svc; svc="$(ssh_service_name)"
-  info "Служба $svc: $(systemctl is-active "$svc" 2>/dev/null)"
-  [[ -f $SSH_DROPIN ]] && info "Есть drop-in: $SSH_DROPIN"
+  ui_kv "Юнит" "$svc" 12
+  ui_kv "Служба" "$(ui_service_badge "$(systemctl is-active "$svc" 2>/dev/null)")" 12
+  [[ -f $SSH_DROPIN ]] && ui_kv "Drop-in" "$SSH_DROPIN" 12
   pause
 }
 
@@ -1991,7 +2030,8 @@ mod_ufw_delete() {
 mod_ufw_logging() {
   header "UFW: логирование"
   if ! cmd_exists ufw; then err "UFW не установлен."; pause; return 1; fi
-  info "Текущий уровень: $(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')"
+  ui_section "Текущие настройки"
+  ui_kv "Логирование" "$(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')" 12
   hint "По умолчанию low — для большинства случаев этого достаточно."
   ask_re "Уровень (off / low / medium / high / full)" "low" '^(off|low|medium|high|full)$' \
     "Допустимо: off, low, medium, high, full."
@@ -2125,9 +2165,8 @@ mod_nft_setup() {
     if (( failed )); then warn "Правила восстановлены не полностью. Проверь доступ к серверу."; pause; return 1; fi
   fi
 
-  step "Статус"
-  echo "  active:  $(systemctl is-active nftables 2>/dev/null)"
-  echo "  enabled: $(systemctl is-enabled nftables 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows nftables
   echo
   nft list ruleset | show_paged
   pause
@@ -2235,8 +2274,9 @@ mod_f2b_reconfigure() {
 mod_f2b_status() {
   header "Fail2ban: статус sshd"
   if ! cmd_exists fail2ban-client; then err "fail2ban не установлен."; pause; return 1; fi
-  echo "  Служба: $(systemctl is-active fail2ban 2>/dev/null) / автозапуск: $(systemctl is-enabled fail2ban 2>/dev/null)"
-  echo
+  ui_section "Состояние"
+  ui_service_rows fail2ban
+  ui_section "Jail sshd"
   if ! fail2ban-client status sshd; then warn "jail sshd недоступен — настрой его (пункт 1)."; fi
   pause
 }
@@ -2442,7 +2482,8 @@ mod_docker() {
     else
       warn "Плагин docker compose не найден."
     fi
-    echo "  service: $(systemctl is-active docker 2>/dev/null) / $(systemctl is-enabled docker 2>/dev/null)"
+    ui_section "Состояние"
+    ui_service_rows docker
     if ! service_active docker; then
       warn "Служба docker не запущена."
       if confirm "Запустить и включить автозапуск?" Y; then
@@ -2799,6 +2840,9 @@ mod_remna_logs() {
 mod_remna_status() {
   header "Remnanode: статус"
   remna_require_compose || { pause; return 1; }
+  ui_section "Конфигурация"
+  ui_kv "Compose" "$REMNA_COMPOSE" 12
+  ui_section "Контейнеры"
   rcompose ps -a
   pause
 }
@@ -3149,23 +3193,26 @@ watchdog_disable() {
 
 mod_wd_status() {
   header "Контроль Remnanode"
-  if wd_enabled; then ok "Контроль: включён (проверка каждые $(wd_interval) мин)"; else info "Контроль: выключен"; fi
+  ui_section "Настройки контроля"
+  if wd_enabled; then ui_kv "Контроль" "$(badge ok 'Включён')" 14; else ui_kv "Контроль" "$(badge off 'Выключен')" 14; fi
+  ui_kv "Интервал" "$(wd_interval) мин" 14
   if wd_autorestart_on; then
-    ok "Автоперезапуск: включён (до $(wd_max_attempts) попыток подряд)"
+    ui_kv "Автоперезапуск" "$(badge ok 'Включён')" 14
   else
-    info "Автоперезапуск: выключен (по умолчанию)"
+    ui_kv "Автоперезапуск" "$(badge off 'Выключен')" 14
   fi
-  echo
+  ui_section "Последнее наблюдение"
   local st since
   st="$(wd_state_get status)"
   since="$(wd_state_get down_since)"
-  info "Состояние по данным watchdog: ${st:-нет данных}"
-  if [[ -n $since ]]; then info "Не работает с: $(date -d "@$since" '+%d.%m.%Y %H:%M')"; fi
-  info "Попыток в текущем сбое: $(wd_state_get attempts)/$(wd_max_attempts) · всего авто-перезапусков: $(wd_state_get restarts_total)"
-  if [[ -n "$(wd_state_get last_check)" ]]; then info "Последняя проверка: $(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')"; fi
+  ui_kv "Состояние" "${st:-нет данных}" 14
+  if [[ -n $since ]]; then ui_kv "Не работает с" "$(date -d "@$since" '+%d.%m.%Y %H:%M')" 14; fi
+  ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
+  ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
+  if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
-  hint "Последние события:"
+  ui_section "Последние события"
   grep -E 'Remnanode' "$LOG_FILE" 2>/dev/null | tail -n 6 | sed 's/^/    /'
   pause
 }
@@ -3263,6 +3310,7 @@ warp_detected() {
 
 mod_warp() {
   header "8. WARP Native"
+  ui_section "Состояние"
   if warp_detected; then
     ok "Похоже, WARP Native уже установлен (найден интерфейс или конфиг warp)."
     hint "Повторный запуск установщика может изменить текущие настройки. Если нужно управление/удаление — у установщика есть своё меню."
@@ -3408,10 +3456,10 @@ mod_autoupdates() {
   echo
   autoupdates_apply "$reboot" || { pause; return 1; }
 
-  step "Состояние"
-  echo "  служба:  $(systemctl is-active unattended-upgrades 2>/dev/null) / $(systemctl is-enabled unattended-upgrades 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows unattended-upgrades
   if [[ -f /var/log/unattended-upgrades/unattended-upgrades.log ]]; then
-    echo "  последние записи лога:"
+    ui_section "Последние записи журнала"
     tail -n 5 /var/log/unattended-upgrades/unattended-upgrades.log | sed 's/^/    /'
   fi
   pause
@@ -3435,7 +3483,7 @@ mod_backup_list() {
   local f found=0
   while IFS= read -r f; do
     found=1
-    printf '  %s  (%s)\n' "$f" "$(du -h "$f" | cut -f1)"
+    ui_kv "$(du -h "$f" | cut -f1)" "$f" 12
   done < <(backup_files '*')
   (( found )) || info "Бэкапов пока нет."
   echo

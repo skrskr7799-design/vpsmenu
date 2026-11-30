@@ -98,7 +98,8 @@ mod_ufw_delete() {
 mod_ufw_logging() {
   header "UFW: логирование"
   if ! cmd_exists ufw; then err "UFW не установлен."; pause; return 1; fi
-  info "Текущий уровень: $(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')"
+  ui_section "Текущие настройки"
+  ui_kv "Логирование" "$(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')" 12
   hint "По умолчанию low — для большинства случаев этого достаточно."
   ask_re "Уровень (off / low / medium / high / full)" "low" '^(off|low|medium|high|full)$' \
     "Допустимо: off, low, medium, high, full."

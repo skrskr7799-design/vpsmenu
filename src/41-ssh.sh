@@ -113,14 +113,23 @@ mod_ssh_show() {
   header "SSH: текущие параметры"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local k
+  local k label value
+  ui_section "Параметры OpenSSH"
   for k in port permitrootlogin passwordauthentication pubkeyauthentication; do
-    printf '  %-24s %s\n' "$k" "$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    case $k in
+      port) label="Порты" ;;
+      permitrootlogin) label="Вход root" ;;
+      passwordauthentication) label="Пароль" ;;
+      pubkeyauthentication) label="SSH-ключи" ;;
+    esac
+    value="$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    ui_kv "$label" "${value:-Неизвестно}" 12
   done
-  echo
+  ui_section "Состояние службы"
   local svc; svc="$(ssh_service_name)"
-  info "Служба $svc: $(systemctl is-active "$svc" 2>/dev/null)"
-  [[ -f $SSH_DROPIN ]] && info "Есть drop-in: $SSH_DROPIN"
+  ui_kv "Юнит" "$svc" 12
+  ui_kv "Служба" "$(ui_service_badge "$(systemctl is-active "$svc" 2>/dev/null)")" 12
+  [[ -f $SSH_DROPIN ]] && ui_kv "Drop-in" "$SSH_DROPIN" 12
   pause
 }
 

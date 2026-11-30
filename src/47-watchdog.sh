@@ -147,23 +147,26 @@ watchdog_disable() {
 
 mod_wd_status() {
   header "Контроль Remnanode"
-  if wd_enabled; then ok "Контроль: включён (проверка каждые $(wd_interval) мин)"; else info "Контроль: выключен"; fi
+  ui_section "Настройки контроля"
+  if wd_enabled; then ui_kv "Контроль" "$(badge ok 'Включён')" 14; else ui_kv "Контроль" "$(badge off 'Выключен')" 14; fi
+  ui_kv "Интервал" "$(wd_interval) мин" 14
   if wd_autorestart_on; then
-    ok "Автоперезапуск: включён (до $(wd_max_attempts) попыток подряд)"
+    ui_kv "Автоперезапуск" "$(badge ok 'Включён')" 14
   else
-    info "Автоперезапуск: выключен (по умолчанию)"
+    ui_kv "Автоперезапуск" "$(badge off 'Выключен')" 14
   fi
-  echo
+  ui_section "Последнее наблюдение"
   local st since
   st="$(wd_state_get status)"
   since="$(wd_state_get down_since)"
-  info "Состояние по данным watchdog: ${st:-нет данных}"
-  if [[ -n $since ]]; then info "Не работает с: $(date -d "@$since" '+%d.%m.%Y %H:%M')"; fi
-  info "Попыток в текущем сбое: $(wd_state_get attempts)/$(wd_max_attempts) · всего авто-перезапусков: $(wd_state_get restarts_total)"
-  if [[ -n "$(wd_state_get last_check)" ]]; then info "Последняя проверка: $(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')"; fi
+  ui_kv "Состояние" "${st:-нет данных}" 14
+  if [[ -n $since ]]; then ui_kv "Не работает с" "$(date -d "@$since" '+%d.%m.%Y %H:%M')" 14; fi
+  ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
+  ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
+  if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
-  hint "Последние события:"
+  ui_section "Последние события"
   grep -E 'Remnanode' "$LOG_FILE" 2>/dev/null | tail -n 6 | sed 's/^/    /'
   pause
 }

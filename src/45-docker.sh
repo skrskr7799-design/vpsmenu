@@ -9,7 +9,8 @@ mod_docker() {
     else
       warn "Плагин docker compose не найден."
     fi
-    echo "  service: $(systemctl is-active docker 2>/dev/null) / $(systemctl is-enabled docker 2>/dev/null)"
+    ui_section "Состояние"
+    ui_service_rows docker
     if ! service_active docker; then
       warn "Служба docker не запущена."
       if confirm "Запустить и включить автозапуск?" Y; then

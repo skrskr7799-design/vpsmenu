@@ -41,4 +41,14 @@ done
 UI_MENU_ITEMS=()
 menu_item 16 test >/dev/null
 [[ ${UI_MENU_ITEMS[0]} == 16 ]] || fail "key registration"
+[[ $(ui_visible_text "$(ui_service_badge failed)" plain; printf '%s' "$plain") == '● Ошибка' ]] || fail "failed service label"
+[[ $(ui_visible_text "$(ui_enabled_badge enabled-runtime)" plain; printf '%s' "$plain") == '● Включён временно' ]] || fail "runtime enabled"
+[[ $(ui_visible_text "$(ui_service_badge "")" plain; printf '%s' "$plain") == '○ Неизвестно' ]] || fail "unknown service label"
+(
+  systemctl() { case $1 in is-active) echo failed; return 3 ;; is-enabled) echo disabled; return 1 ;; *) fail "unexpected systemctl action" ;; esac; }
+  for width in 24 32 48 78; do
+    UI_W=$width
+    assert_width "$(ui_service_rows docker)"
+  done
+) || fail "service rows"
 echo "UI layout tests: OK"
