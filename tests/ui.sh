@@ -72,4 +72,5 @@ for width in 24 32 48 64 78; do
   UI_W=$width; UI_COMPACT=0; (( width >= 64 )) || UI_COMPACT=1
   assert_width "$(doctor_render)"
 done
+python3 tests/ui-pty.py || fail "PTY layouts"
 echo "UI layout tests: OK"

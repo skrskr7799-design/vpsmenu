@@ -8,7 +8,7 @@ main_menu() {
       hr
     fi
     if [[ -n $UPDATE_AVAILABLE ]]; then
-      printf '  %s▲ Доступна новая версия скрипта: %s → %s (пункт 12 → 1)%s\n' "$C_YELLOW" "$APP_VERSION" "$UPDATE_AVAILABLE" "$C_RESET"
+      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
       hr
     fi
     menu_item d "Панель состояния сервера"

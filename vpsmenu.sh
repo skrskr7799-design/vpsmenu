@@ -465,7 +465,7 @@ ui_swallow_enter() { IFS= read -rsn1 -t 0.01 _ || true; }
 pause() {
   ui_flush_input
   if [[ -t 0 ]]; then
-    printf '  %sНажми любую клавишу для продолжения…%s ' "$C_DIM" "$C_RESET"
+    hint "Нажми любую клавишу для продолжения…"
     IFS= read -rsn1 _ || true
     ui_swallow_enter
     echo
@@ -486,9 +486,9 @@ read_choice() {
   fi
   ui_flush_input
   if [[ $ctx == main_menu ]]; then
-    printf '  %sклавиша — выбрать · 0 или q — выход%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или q — выход"
   else
-    printf '  %sклавиша — выбрать · 0 или Esc — назад%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
@@ -3963,17 +3963,17 @@ mod_net_ping() {
   header "Задержка до серверов"
   if ! cmd_exists ping; then apt_install iputils-ping || { pause; return 1; }; fi
   local t out loss avg
-  printf '  %-14s %-14s %s\n' "Узел" "Потери" "Среднее"
+  ui_section "Задержка и потери"
   for t in 1.1.1.1 8.8.8.8 ya.ru github.com; do
     out="$(ping -c 4 -W 2 -q "$t" 2>&1)"
     loss="$(grep -oE '[0-9]+(\.[0-9]+)?% packet loss' <<<"$out" | head -n 1 | awk '{print $1}')"
     avg="$(awk -F'/' '/^rtt|^round-trip/ {print $5}' <<<"$out")"
     if [[ -z $loss ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}недоступен или не резолвится${C_RESET}"
+      ui_kv "$t" "$(badge bad 'недоступен или не резолвится')" 14
     elif [[ $loss == 100% ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}100% потерь (ICMP может быть закрыт)${C_RESET}"
+      ui_kv "$t" "$(badge bad '100% потерь (ICMP может быть закрыт)')" 14
     else
-      printf '  %-14s %-14s %s\n' "$t" "$loss" "${avg:-?} мс"
+      ui_kv "$t" "Потери $loss · среднее ${avg:-?} мс" 14
     fi
   done
   pause
@@ -5198,7 +5198,7 @@ mod_dashboard() {
     dash_render "$force"
     force=0
     echo
-    ui_wrap "  " "$C_CYAN[r]$C_RESET обновить · $C_CYAN[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · $C_CYAN[q]$C_RESET назад" "  "
+    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key
@@ -7211,7 +7211,7 @@ st_overview_render() {
   mapfile -t rows < <(st_logs_big_list 50 3)
   for line in "${rows[@]}"; do
     [[ -n $line ]] || continue
-    printf '  %s %s%s  %s%s\n' "$(ui_pad "" 11)" "$C_DIM" "$(ui_pad "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" 7)" "$(ui_trunc "${line#*$'\t'}" $(( UI_W - 24 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" "${line#*$'\t'}" 11
   done
   if st_docker_ok; then
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
@@ -7362,14 +7362,14 @@ mod_st_safe_clean() {
   for i in "${!ST_PLAN_IDS[@]}"; do
     est=${ST_PLAN_EST[$i]}
     if (( est >= 0 )); then
-      printf '   %s•%s %s %s%s%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_BOLD" "$(ui_human_kb "$est")" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · $(ui_human_kb "$est")"
       total=$(( total + est ))
     else
-      printf '   %s•%s %s %sпо данным docker%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_DIM" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · по данным Docker"
     fi
   done
   echo
-  printf '  Ориентировочно освободится: %s%s%s и ещё сколько-то в Docker\n' "$C_BOLD" "$(ui_human_kb "$total")" "$C_RESET"
+  ui_kv "Освободится" "Ориентировочно $(ui_human_kb "$total") и дополнительно в Docker" 12
   hint "Не затрагиваются: тома Docker, остановленные контейнеры, старые ядра, ваши файлы."
   echo
   confirm "Выполнить очистку?" N || { info "Отменено."; pause; return 0; }
@@ -7395,7 +7395,7 @@ st_pick_file() { # st_pick_file «байты<TAB>[имя<TAB>]путь»… → 
     line=${lines[$i]}
     sz=${line%%$'\t'*}
     label=${line#*$'\t'}
-    menu_item "$(( i + 1 ))" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 7) $(ui_trunc "${label//$'\t'/  }" $(( UI_W - 14 )))"
+    menu_item "$(( i + 1 ))" "$(ui_human_kb $(( sz / 1024 ))) · ${label//$'\t'/  }"
   done
   menu_item 0 "Назад"
   echo; read_choice
@@ -7455,7 +7455,7 @@ mod_st_logs_rotated() {
   if (( n == 0 )); then ok "Архивов старше $ST_LOG_AGE_DAYS дн. нет."; pause; return 0; fi
   info "Будет удалено файлов: $n, около $(ui_human_kb "${kb:-0}"). Самые крупные:"
   st_logs_rotated_list | sort -rn | head -n 5 | while IFS=$'\t' read -r f path; do
-    printf '    %s%s  %s%s\n' "$C_DIM" "$(ui_pad "$(ui_human_kb $(( f / 1024 )))" 7)" "$(ui_trunc "$path" $(( UI_W - 14 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( f / 1024 )))" "$path" 8
   done
   hint "Текущие (активные) журналы не затрагиваются."
   confirm "Удалить эти архивы?" N || { info "Отменено."; pause; return 0; }
@@ -7610,7 +7610,7 @@ mod_st_bigfiles() {
   if [[ -z $found ]]; then ok "Файлов от $mb МБ не найдено."; pause; return 0; fi
   echo
   while IFS=$'\t' read -r sz path; do
-    printf '  %s%s%s  %s\n' "$C_BOLD" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 8)" "$C_RESET" "$(ui_trunc "$path" $(( UI_W - 14 )))"
+    ui_kv "$(ui_human_kb $(( sz / 1024 )))" "$path" 8
   done <<<"$found"
   echo
   hint "Удалять такие файлы автоматически я не берусь: это может быть база данных или образ."
@@ -8819,7 +8819,7 @@ doctor_render_causes() {
     for i in "${!DOC_CAUSE_ID[@]}"; do
       [[ ${DOC_CAUSE_PRIORITY[i]} == "$p" ]] || continue
       case ${DOC_CAUSE_CONF[i]} in observed) conf="наблюдаемый факт" ;; supported) conf="поддержано данными" ;; possible) conf="гипотеза" ;; esac
-      ui_wrap "  " "$C_CYAN[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
+      ui_wrap "  " "${C_CYAN}[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
       ui_wrap "    " "Факты: ${DOC_CAUSE_EVIDENCE[i]}" "    "
       ui_wrap "    " "Далее: ${DOC_CAUSE_NEXT[i]}" "    "
       ui_wrap "    " "Ограничение: ${DOC_CAUSE_LIMIT[i]}" "    "
@@ -9079,7 +9079,7 @@ doctor_render_details() {
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      ui_wrap "  " "$color[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      ui_wrap "  " "${color}[$label]$C_RESET ${DOC_TITLES[i]}" "    "
       [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
       if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done
@@ -9256,7 +9256,7 @@ main_menu() {
       hr
     fi
     if [[ -n $UPDATE_AVAILABLE ]]; then
-      printf '  %s▲ Доступна новая версия скрипта: %s → %s (пункт 12 → 1)%s\n' "$C_YELLOW" "$APP_VERSION" "$UPDATE_AVAILABLE" "$C_RESET"
+      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
       hr
     fi
     menu_item d "Панель состояния сервера"

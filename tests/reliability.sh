@@ -47,7 +47,7 @@ profile_plan() { PLAN_IDS=(user root keys bbr); PLAN_TITLES=(user root keys bbr)
 profile_step() { STEP_PAUSED=0; printf '%s\n' "$1" >>"$TMP/steps"; [[ $1 != user ]]; }
 if profile_apply >"$TMP/profile.out"; then fail "partial profile reported success"; fi
 [[ $(cat "$TMP/steps") == $'user\nbbr' ]] || fail "dependent SSH steps ran after user failure"
-grep -Fq 'ошибок: 1' "$TMP/profile.out" || fail "profile error count"
+grep -Eq '^  Ошибки[[:space:]]+1[[:space:]]*$' "$TMP/profile.out" || fail "profile error count"
 cmd_exists() { return 0; }
 timeout() { return 124; }
 service_active() { return 1; }

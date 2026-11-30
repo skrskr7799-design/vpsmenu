@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- A8.5–A8.6: remaining storage/network rows, navigation hints and PTY layout regression coverage; fix profile fixture and ANSI interpolation lint.
+
 - A8.4b: adaptive Dashboard, Service Manager, interactive Audit, Storage overview/explorer and Doctor result layouts.
 
 - A8.3b/A8.4a: profile/wizard/updater presentation, adaptive user lists and log group/context views, numeric content row helper and layout fixtures.

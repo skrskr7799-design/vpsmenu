@@ -281,7 +281,7 @@ mod_dashboard() {
     dash_render "$force"
     force=0
     echo
-    ui_wrap "  " "$C_CYAN[r]$C_RESET обновить · $C_CYAN[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · $C_CYAN[q]$C_RESET назад" "  "
+    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key

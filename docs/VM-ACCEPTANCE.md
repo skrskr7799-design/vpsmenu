@@ -25,3 +25,7 @@ Container CI and command stubs are useful regression gates but cannot validate k
 ## Doctor acceptance (A7)
 
 Not run. For each target OS verify quick/full/targeted modes, timeout and missing tools, Ctrl+C return to menu, SSH service/socket listeners and a separate real login, Docker unavailable/healthy/manual-stop, known disk pressure and memory pressure using disposable fixtures, repeated scans and history/export with permissions. Confirm no network probes in quick, no config changes from any scan, no raw secrets in reports. Compare before/after known changes, including unknown states; benchmark five repetitions on a real VPS. Exercise recovery routing and confirmations separately. Verify Xray using a real client connection outside Doctor; running container alone is insufficient.
+
+## UI acceptance (A8)
+
+Not run on real SSH clients. Inspect main and each submenu at 24/32/48/64/78 columns, color and NO_COLOR; test long usernames/paths/IPv6, tables, audit/doctor warnings, resize, one/two-digit shortcuts, Esc/q, confirmations, pause and Ctrl+C. Verify CLI and export formats remain usable and external tools retain their original output. Automated PTY rendering fixtures complement but do not replace this checklist.

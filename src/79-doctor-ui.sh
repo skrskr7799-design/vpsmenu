@@ -23,7 +23,7 @@ doctor_render_details() {
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      ui_wrap "  " "$color[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      ui_wrap "  " "${color}[$label]$C_RESET ${DOC_TITLES[i]}" "    "
       [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
       if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done

@@ -15,3 +15,7 @@ Finished wizard/profile/updater presentation without changing actions, keys or c
 ## A8.4b
 
 Dashboard container rows and navigation hints, Service Manager list/filter, interactive Audit findings and score, Storage directory overview/explorer and Doctor summary/evidence/actions/history use shared layout. Audit CLI and saved-report call sites remain on legacy report mode; structured exports untouched. Added Doctor synthetic width tests. Some older Storage cleanup tables and remaining raw presentation paths still require A8.5 review. Previous lint passed; CI was in progress at start of pass. No system command or action dispatch changes intended.
+
+## A8.5–A8.6
+
+Completed remaining storage cleanup/list rows, network ping presentation and main menu/pause/navigation hints. Fixed ShellCheck SC1087 for color variables followed by brackets and updated profile result regression for new layout. Added real pseudo-terminal rendering tests at 24/32/48/64/78 columns with colors and NO_COLOR; validates dimensions and registered menu keys, not actual interactive keystrokes. No changes to confirmation logic or system operations. Earlier functional and lint failures addressed in source, pending new CI. Automated coverage is not visual acceptance on physical/mobile SSH clients. External outputs remain unmodified; arbitrary Unicode cell widths not guaranteed. A9 final verification next.

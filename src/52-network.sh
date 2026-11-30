@@ -65,17 +65,17 @@ mod_net_ping() {
   header "Задержка до серверов"
   if ! cmd_exists ping; then apt_install iputils-ping || { pause; return 1; }; fi
   local t out loss avg
-  printf '  %-14s %-14s %s\n' "Узел" "Потери" "Среднее"
+  ui_section "Задержка и потери"
   for t in 1.1.1.1 8.8.8.8 ya.ru github.com; do
     out="$(ping -c 4 -W 2 -q "$t" 2>&1)"
     loss="$(grep -oE '[0-9]+(\.[0-9]+)?% packet loss' <<<"$out" | head -n 1 | awk '{print $1}')"
     avg="$(awk -F'/' '/^rtt|^round-trip/ {print $5}' <<<"$out")"
     if [[ -z $loss ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}недоступен или не резолвится${C_RESET}"
+      ui_kv "$t" "$(badge bad 'недоступен или не резолвится')" 14
     elif [[ $loss == 100% ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}100% потерь (ICMP может быть закрыт)${C_RESET}"
+      ui_kv "$t" "$(badge bad '100% потерь (ICMP может быть закрыт)')" 14
     else
-      printf '  %-14s %-14s %s\n' "$t" "$loss" "${avg:-?} мс"
+      ui_kv "$t" "Потери $loss · среднее ${avg:-?} мс" 14
     fi
   done
   pause

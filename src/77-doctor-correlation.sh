@@ -128,7 +128,7 @@ doctor_render_causes() {
     for i in "${!DOC_CAUSE_ID[@]}"; do
       [[ ${DOC_CAUSE_PRIORITY[i]} == "$p" ]] || continue
       case ${DOC_CAUSE_CONF[i]} in observed) conf="наблюдаемый факт" ;; supported) conf="поддержано данными" ;; possible) conf="гипотеза" ;; esac
-      ui_wrap "  " "$C_CYAN[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
+      ui_wrap "  " "${C_CYAN}[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
       ui_wrap "    " "Факты: ${DOC_CAUSE_EVIDENCE[i]}" "    "
       ui_wrap "    " "Далее: ${DOC_CAUSE_NEXT[i]}" "    "
       ui_wrap "    " "Ограничение: ${DOC_CAUSE_LIMIT[i]}" "    "
