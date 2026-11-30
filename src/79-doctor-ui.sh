@@ -32,12 +32,39 @@ doctor_cli() {
   doctor_render
   doctor_exit_status
 }
+doctor_session() {
+  local mode=$1
+  while true; do
+    header "VPS Doctor — диагностика"
+    info "Собираю системные данные (без изменения настроек)…"
+    doctor_scan "$mode" || return $?
+    if ! doctor_history_save; then warn "Не удалось сохранить снимок; диагностика доступна."; fi
+    doctor_render
+    if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
+      hr
+      printf '  Сравнение с предыдущим снимком того же режима:\n'
+      doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" || warn "Сравнение недоступно."
+    fi
+    while true; do
+      echo
+      menu_item 1 "Рекомендации и переход к инструменту"
+      menu_item 2 "Повторить диагностику"
+      menu_item 3 "Экспорт TXT и JSON"
+      menu_item 0 "Назад"
+      read_choice
+      case $CHOICE in
+        1) doctor_actions_menu; header "VPS Doctor — результат"; doctor_render ;;
+        2) break ;;
+        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi ;;
+        0) return 0 ;;
+        *) warn "Нет такого пункта." ;;
+      esac
+    done
+  done
+}
 mod_doctor_scan() {
-  header "VPS Doctor — диагностика"
-  info "Собираю системные данные (без изменения настроек)…"
-  # A subshell confines an interrupted scan; menu remains active.
-  run_interruptible bash -c 'VPSMENU_SOURCE_ONLY=1 source "$1"; os_pretty_init; doctor_cli "$2"' _ "$SELF" "$1"
-  pause
+  # Child owns scan/results; interruption cannot terminate parent menu.
+  run_interruptible bash -c 'VPSMENU_SOURCE_ONLY=1 source "$1"; os_pretty_init; doctor_session "$2"' _ "$SELF" "$1"
 }
 menu_doctor() {
   while true; do
@@ -50,6 +77,7 @@ menu_doctor() {
     menu_item 3 "Сервер тормозит — ресурсы и ядро"
     menu_item 4 "Проблемы с сетью и интернетом"
     menu_item 5 "Службы, Docker, Remnanode и SSH"
+    menu_item 6 "История диагностик"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
@@ -58,6 +86,7 @@ menu_doctor() {
       3) mod_doctor_scan resources ;;
       4) mod_doctor_scan network ;;
       5) mod_doctor_scan services ;;
+      6) doctor_history_menu ;;
       0) return 0 ;;
       *) warn "Нет такого пункта."; sleep 1 ;;
     esac

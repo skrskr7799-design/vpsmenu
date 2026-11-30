@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- VPS Doctor A7.6–A7.7: guided recovery via existing menus, rescan and same-mode snapshot comparison, bounded local history, explicit private TXT/JSON export.
+
 - VPS Doctor A7.5: evidence-based correlation and ranked investigation hypotheses, explicit confidence/limitations, dependency and manual-stop handling, scenario fixtures.
 
 - VPS Doctor A7.3–A7.4: passive route/TCP checks, targeted external resolver/HTTPS probes, systemd, SSH, Docker, Remnanode, Watchdog, firewall and time diagnostics.

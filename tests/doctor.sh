@@ -9,6 +9,8 @@ export VPSMENU_SOURCE_ONLY=1 NO_COLOR=1 VPSMENU_LOG_FILE="$TMP/log"
 export VPSMENU_CONF_FILE="$TMP/conf" VPSMENU_STATE_DIR="$TMP/state"
 # shellcheck source=/dev/null
 source ./vpsmenu.sh
+# Explicit declaration allows ShellCheck to recognize keys from sourced script.
+declare -A DOC_FACT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 doctor_reset
 doctor_add a resources ok A || fail "add"
@@ -133,4 +135,43 @@ doctor_scan quick || fail "scan"
 [[ ${DOC_COUNTS[ok]} == 1 && $DOC_MODE == quick ]] || fail "scan result"
 doctor_render >/dev/null || fail "render"
 if doctor_scan nonsense; then fail "invalid mode"; fi
+# Private history, JSON, comparison and action routing.
+doctor_reset; DOC_MODE=quick
+doctor_add disk resources bad "disk" "secret mount path /private/token" ""
+DOC_FACT[disk_max_pct]=97
+doctor_correlate
+doctor_history_save || fail "save snapshot"
+first=$DOC_SAVED_PATH
+[[ -f $first && $(stat -c %a "$first") == 600 ]] || fail "snapshot permissions"
+[[ $(stat -c %a "$(doctor_history_dir)") == 700 ]] || fail "history permissions"
+if grep -Fq 'secret mount' "$first"; then fail "raw evidence leaked"; fi
+doctor_reset; DOC_MODE=quick
+doctor_add disk resources ok "disk" "" ""
+DOC_FACT[disk_max_pct]=60
+doctor_history_save || fail "second snapshot"
+[[ $DOC_PREVIOUS_PATH == "$first" ]] || fail "previous snapshot"
+doctor_compare "$first" "$DOC_SAVED_PATH" >"$TMP/compare" || fail "compare"
+grep -Fq 'Проверка теперь OK: disk' "$TMP/compare" || fail "comparison improvement"
+doctor_report_json "$DOC_SAVED_PATH" >"$TMP/report.json" || fail "JSON"
+python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["facts"]["disk_max_pct"]==60 and x["findings"][0]["status"]=="ok"' "$TMP/report.json" || fail "JSON content"
+doctor_export "$DOC_SAVED_PATH" >"$TMP/export" || fail "export"
+grep -Fq 'report.txt' "$TMP/export" || fail "export path"
+doctor_reset; DOC_MODE=full
+doctor_add disk resources unknown "disk" "" ""
+doctor_history_save || fail "full snapshot"
+[[ -z $DOC_PREVIOUS_PATH ]] || fail "cross-mode comparison"
+if doctor_compare "$first" "$DOC_SAVED_PATH"; then fail "different mode accepted"; fi
+printf 'schema\t1\nmode\tquick\ntime\t2026-11-30T00:00:00Z\nfinding\tx\t"bad"\n' >"$TMP/invalid"
+if doctor_report_json "$TMP/invalid"; then fail "invalid report accepted"; fi
+[[ $(doctor_action_route storage_capacity) == storage && $(doctor_action_route docker_dependency) == services ]] || fail "action mapping"
+if doctor_action_route 'rm -rf /'; then fail "arbitrary action accepted"; fi
+(
+  menu_storage() { echo storage >"$TMP/action"; }
+  doctor_action_open storage_capacity || fail "dispatch"
+  [[ $(cat "$TMP/action") == storage ]] || fail "wrong module"
+) || fail "safe action"
+DOC_HISTORY_LIMIT=2
+doctor_history_save || fail "retention"
+doctor_history_list
+[[ ${#DOC_HISTORY_FILES[@]} == 2 ]] || fail "retention count"
 echo "VPS Doctor core tests: OK"
