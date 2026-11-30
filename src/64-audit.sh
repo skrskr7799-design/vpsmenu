@@ -101,7 +101,7 @@ audit_grade() { # печатает «уровень|слово»
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
   local out
-  out="$(timeout 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
   awk '/^Inst/ && /-security/ {n++} END {print n+0}' <<<"$out"
 }
 

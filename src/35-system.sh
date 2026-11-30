@@ -75,8 +75,9 @@ os_pretty_init() { # название ОС для заголовка (без в�
 
 check_os() {
   if [[ -r /etc/os-release ]]; then
-    OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"
-    local id; id="$(. /etc/os-release; echo "${ID:-}")"
+    local id meta
+    meta="$(. /etc/os-release; printf '%s\n%s' "${ID:-}" "${PRETTY_NAME:-Linux}")"
+    id=${meta%%$'\n'*}; OS_PRETTY=${meta#*$'\n'}
     if [[ $id != ubuntu ]]; then
       warn "Скрипт рассчитан на Ubuntu, обнаружено: $OS_PRETTY."
       confirm "Продолжить на свой риск?" N || exit 1

@@ -69,12 +69,29 @@ eq "1" "$(wc -l <"$LA_RAW" | tr -d ' ')" "system journal excludes SSH duplicates
 has "kernel: error" "$(cat "$LA_RAW")" "journal body retained"
 : >"$LA_RAW"
 printf '%s\n' '2026-11-12T10:00:00Z ERROR failed' '2026-11-12T10:00:01Z INFO fine' '2026-11-12T10:00:02Z Warning slow' >"$TMP/input"
-LA_PRIORITY=3
+export LA_PRIORITY=3
 la_parse_lines Docker app docker "$TMP/input"
 eq "1" "$(wc -l <"$LA_RAW" | tr -d ' ')" "Docker error filter"
 LA_PRIORITY=4
 : >"$LA_RAW"
 la_parse_lines Docker app docker "$TMP/input"
 eq "2" "$(wc -l <"$LA_RAW" | tr -d ' ')" "Docker warning filter"
+# SSH batch counts and examples; expired deadline must not execute a command.
+: >"$LA_RAW"
+LA_STATUS=""
+printf '%s\n' '2026-11-12T10:00:00Z host sshd[1]: Accepted publickey for alice' '2026-11-12T10:00:01Z host sshd[2]: Failed password for bob' '2026-11-12T10:00:02Z host sshd[3]: Invalid user guest' '2026-11-12T10:00:03Z host sshd[4]: Connection closed' >"$TMP/ssh"
+la_parse_ssh "$TMP/ssh" || exit 1
+eq 1 "$LA_SSH_OK" "SSH accepted count"
+eq 2 "$LA_SSH_FAIL" "SSH failed count"
+eq 2 "$(wc -l <"$LA_RAW" | tr -d ' ')" "SSH failure rows"
+has "SSH accepted:" "$LA_STATUS" "SSH accepted example"
+LA_DEADLINE=$((SECONDS + 1))
+eq 1 "$(la_budget_remaining)" "remaining deadline"
+SECONDS=$((LA_DEADLINE + 1))
+la_query touch "$TMP/must-not-exist"
+eq 124 "$?" "expired collection deadline"
+eq no "$([[ -e $TMP/must-not-exist ]] && echo yes || echo no)" "expired query skipped"
+LA_DEADLINE=0
+eq "$LA_TIMEOUT" "$(la_budget_remaining)" "normal per-query limit"
 echo "Log Analyzer tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

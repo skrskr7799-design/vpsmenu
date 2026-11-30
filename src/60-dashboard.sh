@@ -180,7 +180,7 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get && out="$(timeout 15 apt-get -s upgrade 2>/dev/null)"; then
+  if cmd_exists apt-get && out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
     out="$(grep '^Inst' <<<"$out")"
     if [[ -z $out ]]; then
       DASH_UPD_ALL=0; DASH_UPD_SEC=0
@@ -189,7 +189,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
       DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
     fi
   fi
-  if logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
+  if logtxt="$(timeout -k 1 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
     if [[ -n $logtxt ]]; then
       logtxt="$(grep -E 'Failed password|Invalid user|authentication failure' <<<"$logtxt")"
       if [[ -z $logtxt ]]; then
@@ -201,7 +201,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
     fi
   fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
-    out="$(timeout 4 fail2ban-client status sshd 2>/dev/null)" || out=""
+    out="$(timeout -k 1 4 fail2ban-client status sshd 2>/dev/null)" || out=""
     DASH_BANNED="$(sed -n 's/.*Currently banned:[[:space:]]*//p' <<<"$out")"
     DASH_BANNED_TOTAL="$(sed -n 's/.*Total banned:[[:space:]]*//p' <<<"$out")"
   fi

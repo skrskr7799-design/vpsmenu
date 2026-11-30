@@ -3,6 +3,8 @@
 
 LA_REPORT_DIR=/var/backups/vpsmenu
 LA_TIMEOUT=12
+LA_SCAN_BUDGET=60
+LA_DEADLINE=0
 LA_PERIOD=24h
 LA_PRIORITY=3
 LA_RAW=
@@ -10,6 +12,22 @@ LA_GROUP_FILE=
 LA_STATUS=
 LA_SSH_OK=0
 LA_SSH_FAIL=0
+
+la_budget_remaining() {
+  local remaining=$LA_TIMEOUT
+  if (( LA_DEADLINE > 0 )); then
+    remaining=$((LA_DEADLINE - SECONDS))
+    (( remaining > 0 )) || return 1
+    (( remaining <= LA_TIMEOUT )) || remaining=$LA_TIMEOUT
+  fi
+  printf '%s\n' "$remaining"
+}
+
+la_query() { # budget applies to external collection, not interactive context queries
+  local limit
+  limit="$(la_budget_remaining)" || return 124
+  timeout -k 1 "$limit" "$@"
+}
 
 la_since() {
   case "$1" in
@@ -52,46 +70,61 @@ la_collect_journal() {
   shift 3
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS$src: unavailable"$'\n'; return 1; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS$src: temp-file error"$'\n'; return 1; }
-  timeout "$LA_TIMEOUT" journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -p "$priority" "$@" >"$tmp" 2>&1
+  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -p "$priority" "$@" >"$tmp" 2>&1
   rc=$?
   if (( rc == 0 )); then
     if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS$src: permission denied"$'\n'
     elif grep -qiE 'no journal files|journal files are not accessible' "$tmp"; then LA_STATUS="$LA_STATUS$src: unavailable"$'\n'
     elif [[ ! -s $tmp ]]; then LA_STATUS="$LA_STATUS$src: empty"$'\n'
     else
-      LA_STATUS="$LA_STATUS$src: ok"$'\n'
-      la_parse_lines "$src" "$unit" journal "$tmp" || LA_STATUS+="$src: parse failed"$'\n'
+      if la_parse_lines "$src" "$unit" journal "$tmp"; then LA_STATUS+="$src: ok"$'\n'
+      else LA_STATUS+="$src: parse failed"$'\n'; fi
     fi
   elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS$src: permission denied"$'\n'
   elif (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS$src: timeout"$'\n'
   else LA_STATUS="$LA_STATUS$src: query failed (exit $rc)"$'\n'; fi
   rm -f "$tmp"
 }
+la_parse_ssh() {
+  local file=$1 result ok_count fail_count details
+  result="$(awk -v raw="$LA_RAW" '
+    NF {
+      ts=$1; body=$0
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      gsub(/[[:cntrl:]|]/," ",body); low=tolower(body)
+      if (low ~ /accepted (password|publickey|keyboard-interactive)/) {
+        ok++; if(ok<=5) examples=examples "SSH accepted: " ts " " body "\n"
+      } else if (low ~ /failed (password|publickey)|authentication failure|invalid user|maximum authentication attempts/) {
+        fail++; printf "SSH\tsshd\t%s\t%s\n",ts,body >>raw
+      }
+    }
+    END {printf "%d %d\n%s",ok,fail,examples}
+  ' "$file")" || return 1
+  read -r ok_count fail_count <<<"${result%%$'\n'*}"
+  LA_SSH_OK=$ok_count; LA_SSH_FAIL=$fail_count
+  if [[ $result == *$'\n'* ]]; then
+    details=${result#*$'\n'}
+    [[ -z $details ]] || LA_STATUS+="$details"$'\n'
+  fi
+}
+
 la_collect_ssh() {
-  local tmp line ts body rc shown=0
+  local tmp rc
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS""SSH: unavailable"$'\n'; return; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""SSH: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd >"$tmp" 2>&1
+  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd >"$tmp" 2>&1
   rc=$?
   if (( rc == 0 )) && ! grep -qiE 'permission denied|access denied' "$tmp"; then
-    LA_SSH_OK="$(grep -Eic 'Accepted (password|publickey|keyboard-interactive)' "$tmp" || true)"
-    LA_SSH_FAIL="$(grep -Eic 'Failed (password|publickey)|authentication failure|Invalid user|maximum authentication attempts' "$tmp" || true)"
-    if [[ -s $tmp ]]; then
-      while IFS= read -r line; do
-        grep -qiE 'Accepted (password|publickey|keyboard-interactive)|Failed (password|publickey)|authentication failure|Invalid user|maximum authentication attempts' <<<"$line" || continue
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(awk '{$1="";$2="";sub(/^  */,"");print}' <<<"$line" | tr '\t|' '  ')"
-        if grep -qiE 'Accepted ' <<<"$body"; then
-          if (( shown < 5 )); then
-            LA_STATUS="$LA_STATUS""SSH accepted: $ts $body"$'\n'
-            shown=$((shown + 1))
-          fi
-        else
-          printf 'SSH\tsshd\t%s\t%s\n' "$ts" "$body" >>"$LA_RAW"
-        fi
-      done <"$tmp"
-      LA_STATUS="$LA_STATUS""SSH: проверено (успешных: $LA_SSH_OK; неудачных: $LA_SSH_FAIL)"$'\n'
-    else LA_STATUS="$LA_STATUS""SSH: empty"$'\n'; fi
+    if grep -qiE 'no journal files|journal files are not accessible' "$tmp"; then
+      LA_STATUS+="SSH: unavailable"$'\n'
+    elif [[ ! -s $tmp ]]; then
+      LA_STATUS+="SSH: empty"$'\n'
+    elif la_parse_ssh "$tmp"; then
+      LA_STATUS+="SSH: проверено (успешных: $LA_SSH_OK; неудачных: $LA_SSH_FAIL)"$'\n'
+    else
+      LA_STATUS+="SSH: parse failed"$'\n'
+    fi
   elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""SSH: permission denied"$'\n'
   elif (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS""SSH: timeout"$'\n'
   else LA_STATUS="$LA_STATUS""SSH: query failed (exit $rc)"$'\n'; fi
@@ -101,7 +134,7 @@ la_collect_systemd() {
   local tmp units unit rc count=0
   if ! cmd_exists systemctl || [[ ! -d /run/systemd/system ]]; then LA_STATUS="$LA_STATUS""systemd: unavailable"$'\n'; return; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""systemd: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" systemctl --failed --type=service --no-legend --plain --no-pager >"$tmp" 2>&1
+  la_query systemctl --failed --type=service --no-legend --plain --no-pager >"$tmp" 2>&1
   rc=$?
   if (( rc != 0 )); then
     if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""systemd: permission denied"$'\n'
@@ -126,7 +159,7 @@ la_collect_systemd() {
 la_collect_docker() {
   local tmp names name rc count=0 failed=0
   if ! cmd_exists docker; then LA_STATUS="$LA_STATUS""Docker: unavailable (docker missing)"$'\n'; return; fi
-  timeout "$LA_TIMEOUT" docker info >/dev/null 2>&1
+  la_query docker info >/dev/null 2>&1
   rc=$?
   if (( rc != 0 )); then
     if (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS""Docker: timeout"$'\n'
@@ -134,7 +167,7 @@ la_collect_docker() {
     return
   fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""Docker: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" docker ps -a --format '{{.Names}}' >"$tmp" 2>&1
+  la_query docker ps -a --format '{{.Names}}' >"$tmp" 2>&1
   rc=$?
   if (( rc != 0 )); then LA_STATUS="$LA_STATUS""Docker: container list failed (exit $rc)"$'\n'; rm -f "$tmp"; return; fi
   names="$(head -n 10 "$tmp")"
@@ -143,7 +176,7 @@ la_collect_docker() {
     [[ -n $name ]] || continue
     [[ $name == "$REMNA_CONTAINER" ]] && continue
     count=$((count + 1))
-    timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 300 --timestamps "$name" >"$tmp" 2>&1
+    la_query docker logs --since "$LA_PERIOD" --tail 300 --timestamps "$name" >"$tmp" 2>&1
     rc=$?
     if (( rc == 0 )); then
       la_parse_lines Docker "$name" docker "$tmp" || failed=$((failed + 1))
@@ -208,6 +241,8 @@ la_build_groups() {
   LA_GROUP_FILE="$group_tmp"
 }
 la_scan() {
+  # Bash dynamic scope shares one collection deadline across every collector.
+  local LA_DEADLINE=$((SECONDS + LA_SCAN_BUDGET))
   [[ -n $LA_RAW && -f $LA_RAW ]] && rm -f "$LA_RAW"
   [[ -n $LA_GROUP_FILE && -f $LA_GROUP_FILE ]] && rm -f "$LA_GROUP_FILE"
   LA_RAW="$(mktemp)" || return 1
@@ -221,18 +256,16 @@ la_scan() {
   if ! cmd_exists docker; then
     LA_STATUS+="Remnanode: unavailable (docker missing)"$'\n'
   else
-    timeout "$LA_TIMEOUT" docker inspect "$REMNA_CONTAINER" >/dev/null 2>&1
+    la_query docker inspect "$REMNA_CONTAINER" >/dev/null 2>&1
     local inspect_rc=$?
     if (( inspect_rc == 0 )); then
       local tmp rc
       tmp="$(mktemp)" || { LA_STATUS+="Remnanode: temp-file error"$'\n'; la_build_groups; return $?; }
-      timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 500 --timestamps "$REMNA_CONTAINER" >"$tmp" 2>&1
+      la_query docker logs --since "$LA_PERIOD" --tail 500 --timestamps "$REMNA_CONTAINER" >"$tmp" 2>&1
       rc=$?
       if (( rc == 0 )); then
-        if ! la_parse_lines Remnanode "$REMNA_CONTAINER" docker "$tmp"; then
-          LA_STATUS+="Remnanode: parse failed"$'\n'
-        fi
-        LA_STATUS+="Remnanode: ok"$'\n'
+        if la_parse_lines Remnanode "$REMNA_CONTAINER" docker "$tmp"; then LA_STATUS+="Remnanode: ok"$'\n'
+        else LA_STATUS+="Remnanode: parse failed"$'\n'; fi
       elif (( rc == 124 || rc == 137 )); then LA_STATUS+="Remnanode: timeout"$'\n'
       elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS+="Remnanode: permission denied"$'\n'
       else LA_STATUS+="Remnanode: query failed (exit $rc)"$'\n'; fi
@@ -243,10 +276,11 @@ la_scan() {
       LA_STATUS+="Remnanode: not configured (container not found)"$'\n'
     fi
   fi
+  if (( SECONDS >= LA_DEADLINE )); then LA_STATUS+="Scan: partial (collection budget ${LA_SCAN_BUDGET}s exhausted)"$'\n'; fi
   la_build_groups || return 1
 }
 la_export() {
-  local stamp path count source unit first last severity normalized e1 e2 e3 epoch
+  local stamp path count source unit first last severity normalized e1 e2 e3 _epoch
   [[ -n $LA_RAW && -f $LA_RAW && -n $LA_GROUP_FILE && -f $LA_GROUP_FILE ]] || return 1
   mkdir -p "$LA_REPORT_DIR" || return 1
   chmod 700 "$LA_REPORT_DIR" 2>/dev/null || true
@@ -262,7 +296,7 @@ la_export() {
     echo; echo "[SSH]"; printf 'Успешные входы: %s\nНеудачные входы: %s\n' "$LA_SSH_OK" "$LA_SSH_FAIL"
     echo; echo "[СГРУППИРОВАННЫЕ СОБЫТИЯ]"
     printf 'Повторы\tИсточник\tОбъект\tПервое\tПоследнее\tТип\tШаблон\tПример 1\tПример 2\tПример 3\n'
-    while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch; do
+    while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$count" "$source" "$unit" "$first" "$last" "$severity" "$normalized" "$e1" "$e2" "$e3"
     done <"$LA_GROUP_FILE"
     echo; echo "[СЫРЫЕ СОБЫТИЯ: первые 500]"; head -n 500 "$LA_RAW"
@@ -271,7 +305,7 @@ la_export() {
   printf '%s\n' "$path"
 }
 menu_logs() {
-  local page pages index line count source unit first last severity normalized e1 e2 e3 epoch report start end idx from until group_count
+  local page pages index line count source unit first last severity normalized e1 e2 e3 _epoch report start end idx from until group_count
   while true; do
     header "Анализ журналов"
     printf '  Период: %s · уровень: %s\n\n' "$LA_PERIOD" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)"
@@ -297,10 +331,10 @@ menu_logs() {
           (( end > group_count )) && end=$group_count
           printf '\n  Группы %d–%d · страница %d/%d\n\n' "$start" "$end" "$page" "$pages"
           idx=$((start - 1))
-          while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch; do
+          while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
             idx=$((idx + 1))
             printf '  %2d. [%s] %-7s %-10s %-22s %s\n' "$idx" "$count" "$severity" "$source" "$unit" "$(ui_trunc "$normalized" $(( UI_W - 52 )))"
-          done < <(sed -n "${start},${end}p" "$LA_GROUP_FILE")
+          done < <(if (( group_count > 0 )); then sed -n "${start},${end}p;${end}q" "$LA_GROUP_FILE"; fi)
           (( group_count == 0 )) && info "Событий не найдено."
           echo
           (( page > 1 )) && menu_item p "Предыдущая страница"
@@ -316,7 +350,7 @@ menu_logs() {
               index=$ASK_RESULT
               if [[ $index =~ ^[0-9]+$ ]] && (( index >= 1 && index <= group_count )); then
                 line="$(sed -n "$index"'p' "$LA_GROUP_FILE")"
-                IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch <<<"$line"
+                IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch <<<"$line"
                 header "Контекст события"
                 printf '  Источник: %s · %s\n  Повторов: %s · первое: %s · последнее: %s\n  Шаблон: %s\n' "$source" "$unit" "$count" "$first" "$last" "$normalized"
                 printf '  Примеры:\n    - %s\n    - %s\n    - %s\n' "$e1" "$e2" "$e3"
