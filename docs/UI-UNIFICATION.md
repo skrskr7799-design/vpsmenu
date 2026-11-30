@@ -7,3 +7,7 @@ A8.1–2 initial implementation: shared primitives, main status panel/overview, 
 ## A8.3a
 
 Migrated SSH parameter view, UFW logging, nftables, Fail2ban, Docker, Remnanode status, Watchdog, WARP and maintenance to shared presentation. No command dispatch, confirmation or install/update logic changes intended. Existing raw command outputs preserved. A8.1–2 Lint and layout fixtures passed; CI failed in isolated IPv6 tests because new UI helpers were not loaded. Test now sources real UI library with temporary log. Added systemd presentation fixtures. Remaining wizard/profile/updater and custom tables in next pass; live terminal acceptance outstanding.
+
+## A8.3b / A8.4a
+
+Finished wizard/profile/updater presentation without changing actions, keys or confirmation text. User lists switch to wrapped fields when the fixed row cannot fit; selection indices unchanged. Log group rows use width-aware preview and stacked layout for narrow terminals; full event template/examples remain in context view, raw exports unchanged. Content numbering is separate from navigation key registration. Previous functional CI passed; ShellCheck test output variable initialized explicitly. Remaining Dashboard, Audit, Storage, Service Manager, Doctor polish and live terminal acceptance.

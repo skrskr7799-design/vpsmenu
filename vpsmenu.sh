@@ -270,6 +270,13 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
+# Content numbers are not menu keys.
+ui_numbered() {
+  ui_wrap "$(printf '  %s%2s%s  ' "$C_CYAN" "$1" "$C_RESET")" "$2" "      "
+}
+ui_table_line() {
+  ui_wrap "  " "$1" "    "
+}
 ui_service_badge() {
   case ${1:-} in
     active) badge ok "Работает" ;;
@@ -984,14 +991,25 @@ user_is_sudo_admin() { [[ $(user_sudo_status "$1") == yes ]]; }
 user_list_accounts() {
   local name uid home shell sudo_state marker current
   current="$(user_login_name)"
-  printf '  %-18s %-7s %-10s %s\n' "Пользователь" "UID" "sudo" "Домашний каталог"
-  printf '  %-18s %-7s %-10s %s\n' "------------------" "-------" "----------" "----------------"
+  ui_section "Учётные записи"
+  if (( ! UI_COMPACT )); then
+    ui_table_line "$(printf '%-18s %-7s %-10s %s' "Пользователь" "UID" "sudo" "Домашний каталог")"
+    hr
+  fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
     sudo_state="$(user_sudo_status "$name")"; marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="неизвестно" ;; esac
-    printf '  %-18s %-7s %-10s %s%s\n' "$name" "$uid" "$sudo_state" "$home" "$marker"
+    local row
+    row="$(printf '%-18s %-7s %-10s %s%s' "$name" "$uid" "$sudo_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2 > UI_W || ${#name}>18 || ${#uid}>7 )); then
+      ui_wrap "  " "$C_BOLD$name$C_RESET$marker" "    "
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
   done < <(getent passwd)
 }
 
@@ -1217,10 +1235,10 @@ user_list_accounts() {
   local name uid home shell sudo_state password_state marker current index=0
   current="$(user_login_name)"
   if (( UI_COMPACT )); then
-    printf '  #  Пользователь · sudo · пароль · домашний каталог\n'
+    ui_section "Пользователи"
   else
-    printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог"
-    printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "---" "----------------" "------" "-------" "---------------" "----------------"
+    ui_table_line "$(printf '%-3s %-16s %-6s %-7s %-15s %s' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог")"
+    hr
   fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
@@ -1230,12 +1248,14 @@ user_list_accounts() {
     marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="?" ;; esac
-    if (( UI_COMPACT )); then
-      printf '  %s. %s%s\n' "$index" "$(ui_trunc "$name" $(( UI_W - 8 )))" "$marker"
-      printf '     sudo: %s · пароль: %s\n' "$sudo_state" "$password_state"
-      printf '     дом: %s\n' "$(ui_trunc "$home" $(( UI_W - 9 )))"
+    local row
+    row="$(printf '%-3s %-16s %-6s %-7s %-15s %s%s' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>16 || ${#uid}>6 || ${#password_state}>15 )); then
+      ui_numbered "$index" "$name$marker"
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state · пароль: $password_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
     else
-      printf '  %-3s %-16s %-6s %-7s %-15s %s%s\n' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker"
+      ui_table_line "$row"
     fi
   done < <(getent passwd)
   (( index > 0 ))
@@ -1255,20 +1275,24 @@ user_pick_account() {
   done < <(getent passwd)
   if (( count == 0 )); then warn "Обычных интерактивных пользователей не найдено."; pause; return 1; fi
   if (( UI_COMPACT )); then
-    printf '  #  Пользователь · sudo · пароль · домашний каталог\n'
+    ui_section "Пользователи"
   else
-    printf '  %-3s %-18s %-8s %-15s %s\n' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог"
-    printf '  %-3s %-18s %-8s %-15s %s\n' "---" "------------------" "--------" "---------------" "----------------"
+    ui_table_line "$(printf '%-3s %-18s %-8s %-15s %s' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог")"
+    hr
   fi
   while (( index < count )); do
     name=${names[$index]}
     case $(user_sudo_status "$name") in yes) choice="да" ;; no) choice="нет" ;; *) choice="?" ;; esac
-    if (( UI_COMPACT )); then
-      printf '  %s. %s\n' "$((index + 1))" "$(ui_trunc "$name" $(( UI_W - 8 )))"
-      printf '     sudo: %s · пароль: %s\n' "$choice" "$(user_password_status "$name")"
-      printf '     дом: %s\n' "$(ui_trunc "$(getent passwd "$name" | cut -d: -f6)" $(( UI_W - 9 )))"
+    local password home row
+    password="$(user_password_status "$name")"
+    home="$(getent passwd "$name" | cut -d: -f6)"
+    row="$(printf '%-3s %-18s %-8s %-15s %s' "$((index + 1))" "$name" "$choice" "$password" "$home")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>18 || ${#password}>15 )); then
+      ui_numbered "$((index + 1))" "$name"
+      ui_wrap "    " "sudo: $choice · пароль: $password" "    "
+      ui_wrap "    " "Дом: $home" "    "
     else
-      printf '  %-3s %-18s %-8s %-15s %s\n' "$((index + 1))" "$name" "$choice" "$(user_password_status "$name")" "$(getent passwd "$name" | cut -d: -f6)"
+      ui_table_line "$row"
     fi
     index=$((index + 1))
   done
@@ -4304,7 +4328,7 @@ profile_apply() { # применяет профиль из массива P
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   hint "Шаги, влияющие на доступ к серверу (запрет root, вход по ключам), как всегда, потребуют подтверждения."
   confirm "Применить профиль?" Y || { info "Отменено."; return 1; }
@@ -4314,7 +4338,8 @@ profile_apply() { # применяет профиль из массива P
     title=${PLAN_TITLES[$i]}
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     if (( user_failed )) && [[ $id == root || $id == keys ]]; then
       warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
       unverified=$((unverified + 1))
@@ -4340,7 +4365,10 @@ profile_apply() { # применяет профиль из массива P
     if (( ! STEP_PAUSED )); then pause; fi
   done
   header "Итоги профиля"
-  info "Выполнено: $succeeded/$total · ошибок: $failed · не подтверждено или пропущено: $unverified"
+  ui_section "Результат"
+  ui_kv "Выполнено" "$succeeded/$total" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Не подтверждено или пропущено" "$unverified" 12
   if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
@@ -4469,7 +4497,7 @@ mod_profile_manual() {
   header "Профиль вручную: итог"
   if (( ${#PLAN_IDS[@]} == 0 )); then warn "Ничего не выбрано."; pause; return 0; fi
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   menu_item 1 "Применить сейчас"
   menu_item 2 "Сохранить как профиль"
@@ -4494,7 +4522,7 @@ mod_profile_saved() {
     info "Сохранённых профилей пока нет (создай: «Настроить вручную» → «Сохранить»)."
     pause; return 0
   fi
-  for f in "${files[@]}"; do i=$((i + 1)); printf '  %2d  %s\n' "$i" "$(basename "$f" .conf)"; done
+  for f in "${files[@]}"; do i=$((i + 1)); ui_numbered "$i" "$(basename "$f" .conf)"; done
   ask_re "Номер профиля (Enter — отмена)" "" '^[0-9]*$' "Нужен номер из списка."
   [[ -z $ASK_RESULT ]] && return 0
   if (( 10#$ASK_RESULT < 1 || 10#$ASK_RESULT > ${#files[@]} )); then err "Нет такого номера."; pause; return 1; fi
@@ -4539,7 +4567,7 @@ mod_profile_download() {
   ok "Профиль прочитан и проверен."
   profile_plan
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   install -d -m 0700 "$PROFILE_DIR"
   if confirm "Сохранить локально как '$name'?" Y; then
@@ -4605,7 +4633,8 @@ mod_wizard() {
     title=${entry%%|*}
     fn=${entry##*|}
     header "Мастер: шаг $i из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
       s|ы) skipped=$((skipped + 1)); continue ;;
@@ -4625,7 +4654,10 @@ mod_wizard() {
     fi
   done
   header "Мастер быстрой настройки"
-  info "Шагов без ошибки: $completed · ошибок: $failed · пропущено: $skipped"
+  ui_section "Результат"
+  ui_kv "Без ошибок" "$completed" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Пропущено" "$skipped" 12
   if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause
@@ -4666,8 +4698,10 @@ self_uninstall() {
 menu_self() {
   while true; do
     header "12. Скрипт ${APP_NAME}"
-    info "Версия: $APP_VERSION · источник обновлений: $(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")"
-    if [[ -f $INSTALL_PATH ]]; then info "Установлен: $INSTALL_PATH"; else info "Не установлен в систему."; fi
+    ui_section "Состояние"
+    ui_kv "Версия" "$APP_VERSION" 12
+    ui_kv "Источник" "$(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")" 12
+    if [[ -f $INSTALL_PATH ]]; then ui_kv "Установка" "$INSTALL_PATH" 12; else ui_kv "Установка" "Не установлен в систему" 12; fi
     echo
     menu_item 1 "Обновить скрипт из GitHub"
     menu_item 2 "Откатить на предыдущую версию"
@@ -7895,11 +7929,25 @@ la_export() {
   chmod 600 "$path" || { rm -f "$path"; return 1; }
   printf '%s\n' "$path"
 }
+la_render_group() {
+  local idx=$1 count=$2 severity=$3 source=$4 unit=$5 normalized=$6 row room
+  row="$(printf '%2d. [%s] %-7s %-10s %-22s ' "$idx" "$count" "$severity" "$source" "$unit")"
+  room=$((UI_W-2-${#row}))
+  if (( UI_COMPACT || room<16 || ${#unit}>22 || ${#source}>10 || ${#severity}>7 )); then
+    ui_numbered "$idx" "[$count] $severity · $source"
+    ui_wrap "    " "$unit" "    "
+    ui_wrap "    " "$(ui_trunc "$normalized" "$(( (UI_W-4)*2 ))")" "    "
+  else
+    ui_table_line "$row$(ui_trunc "$normalized" "$room")"
+  fi
+}
 menu_logs() {
   local page pages index line count source unit first last severity normalized e1 e2 e3 _epoch report start end idx from until group_count
   while true; do
     header "Анализ журналов"
-    printf '  Период: %s · уровень: %s\n\n' "$LA_PERIOD" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)"
+    ui_kv "Период" "$LA_PERIOD" 12
+    ui_kv "Уровень" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)" 12
+    echo
     menu_item 1 "Сканировать журналы"
     menu_item 2 "Период: 1h / 6h / 24h / 3d / 7d"
     menu_item 3 "Ошибки / ошибки + предупреждения"
@@ -7910,8 +7958,13 @@ menu_logs() {
       1)
         if ! la_scan; then err "Не удалось выполнить сканирование."; pause; continue; fi
         header "Сводка журналов"
-        printf '  Период: %s · приоритет: %s\n' "$LA_PERIOD" "$LA_PRIORITY"
-        printf '  Событий: %s · групп: %s · SSH: %s успешных / %s неудачных\n\n' "$(wc -l <"$LA_RAW")" "$(wc -l <"$LA_GROUP_FILE")" "$LA_SSH_OK" "$LA_SSH_FAIL"
+        ui_section "Сводка"
+        ui_kv "Период" "$LA_PERIOD" 12
+        ui_kv "Приоритет" "$LA_PRIORITY" 12
+        ui_kv "События" "$(wc -l <"$LA_RAW")" 12
+        ui_kv "Группы" "$(wc -l <"$LA_GROUP_FILE")" 12
+        ui_kv "SSH" "$LA_SSH_OK успешных / $LA_SSH_FAIL неудачных" 12
+        echo
         printf '%s' "$LA_STATUS"
         page=1
         group_count="$(wc -l <"$LA_GROUP_FILE")"
@@ -7920,11 +7973,13 @@ menu_logs() {
           (( pages > 0 )) || pages=1
           start=$(( (page - 1) * 15 + 1 )); end=$(( start + 14 ))
           (( end > group_count )) && end=$group_count
-          printf '\n  Группы %d–%d · страница %d/%d\n\n' "$start" "$end" "$page" "$pages"
+          ui_section "Группы $start–$end"
+          ui_kv "Страница" "$page/$pages" 12
+          echo
           idx=$((start - 1))
           while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
             idx=$((idx + 1))
-            printf '  %2d. [%s] %-7s %-10s %-22s %s\n' "$idx" "$count" "$severity" "$source" "$unit" "$(ui_trunc "$normalized" $(( UI_W - 52 )))"
+            la_render_group "$idx" "$count" "$severity" "$source" "$unit" "$normalized"
           done < <(if (( group_count > 0 )); then sed -n "${start},${end}p;${end}q" "$LA_GROUP_FILE"; fi)
           (( group_count == 0 )) && info "Событий не найдено."
           echo
@@ -7943,8 +7998,15 @@ menu_logs() {
                 line="$(sed -n "$index"'p' "$LA_GROUP_FILE")"
                 IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch <<<"$line"
                 header "Контекст события"
-                printf '  Источник: %s · %s\n  Повторов: %s · первое: %s · последнее: %s\n  Шаблон: %s\n' "$source" "$unit" "$count" "$first" "$last" "$normalized"
-                printf '  Примеры:\n    - %s\n    - %s\n    - %s\n' "$e1" "$e2" "$e3"
+                ui_kv "Источник" "$source · $unit" 12
+                ui_kv "Повторов" "$count" 12
+                ui_kv "Первое" "$first" 12
+                ui_kv "Последнее" "$last" 12
+                ui_kv "Шаблон" "$normalized" 12
+                ui_section "Примеры"
+                ui_wrap "    - " "$e1" "      "
+                ui_wrap "    - " "$e2" "      "
+                ui_wrap "    - " "$e3" "      "
                 from="$(date -d "$first - 2 minutes" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 until="$(date -d "$first + 1 minute" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 if [[ $source == Docker || $source == Remnanode ]]; then

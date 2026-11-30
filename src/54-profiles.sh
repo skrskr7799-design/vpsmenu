@@ -264,7 +264,7 @@ profile_apply() { # применяет профиль из массива P
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   hint "Шаги, влияющие на доступ к серверу (запрет root, вход по ключам), как всегда, потребуют подтверждения."
   confirm "Применить профиль?" Y || { info "Отменено."; return 1; }
@@ -274,7 +274,8 @@ profile_apply() { # применяет профиль из массива P
     title=${PLAN_TITLES[$i]}
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     if (( user_failed )) && [[ $id == root || $id == keys ]]; then
       warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
       unverified=$((unverified + 1))
@@ -300,7 +301,10 @@ profile_apply() { # применяет профиль из массива P
     if (( ! STEP_PAUSED )); then pause; fi
   done
   header "Итоги профиля"
-  info "Выполнено: $succeeded/$total · ошибок: $failed · не подтверждено или пропущено: $unverified"
+  ui_section "Результат"
+  ui_kv "Выполнено" "$succeeded/$total" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Не подтверждено или пропущено" "$unverified" 12
   if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
@@ -429,7 +433,7 @@ mod_profile_manual() {
   header "Профиль вручную: итог"
   if (( ${#PLAN_IDS[@]} == 0 )); then warn "Ничего не выбрано."; pause; return 0; fi
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   menu_item 1 "Применить сейчас"
   menu_item 2 "Сохранить как профиль"
@@ -454,7 +458,7 @@ mod_profile_saved() {
     info "Сохранённых профилей пока нет (создай: «Настроить вручную» → «Сохранить»)."
     pause; return 0
   fi
-  for f in "${files[@]}"; do i=$((i + 1)); printf '  %2d  %s\n' "$i" "$(basename "$f" .conf)"; done
+  for f in "${files[@]}"; do i=$((i + 1)); ui_numbered "$i" "$(basename "$f" .conf)"; done
   ask_re "Номер профиля (Enter — отмена)" "" '^[0-9]*$' "Нужен номер из списка."
   [[ -z $ASK_RESULT ]] && return 0
   if (( 10#$ASK_RESULT < 1 || 10#$ASK_RESULT > ${#files[@]} )); then err "Нет такого номера."; pause; return 1; fi
@@ -499,7 +503,7 @@ mod_profile_download() {
   ok "Профиль прочитан и проверен."
   profile_plan
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   install -d -m 0700 "$PROFILE_DIR"
   if confirm "Сохранить локально как '$name'?" Y; then

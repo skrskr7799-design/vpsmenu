@@ -120,14 +120,25 @@ user_is_sudo_admin() { [[ $(user_sudo_status "$1") == yes ]]; }
 user_list_accounts() {
   local name uid home shell sudo_state marker current
   current="$(user_login_name)"
-  printf '  %-18s %-7s %-10s %s\n' "Пользователь" "UID" "sudo" "Домашний каталог"
-  printf '  %-18s %-7s %-10s %s\n' "------------------" "-------" "----------" "----------------"
+  ui_section "Учётные записи"
+  if (( ! UI_COMPACT )); then
+    ui_table_line "$(printf '%-18s %-7s %-10s %s' "Пользователь" "UID" "sudo" "Домашний каталог")"
+    hr
+  fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
     sudo_state="$(user_sudo_status "$name")"; marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="неизвестно" ;; esac
-    printf '  %-18s %-7s %-10s %s%s\n' "$name" "$uid" "$sudo_state" "$home" "$marker"
+    local row
+    row="$(printf '%-18s %-7s %-10s %s%s' "$name" "$uid" "$sudo_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2 > UI_W || ${#name}>18 || ${#uid}>7 )); then
+      ui_wrap "  " "$C_BOLD$name$C_RESET$marker" "    "
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
   done < <(getent passwd)
 }
 

@@ -41,6 +41,7 @@ done
 UI_MENU_ITEMS=()
 menu_item 16 test >/dev/null
 [[ ${UI_MENU_ITEMS[0]} == 16 ]] || fail "key registration"
+plain=""
 [[ $(ui_visible_text "$(ui_service_badge failed)" plain; printf '%s' "$plain") == '● Ошибка' ]] || fail "failed service label"
 [[ $(ui_visible_text "$(ui_enabled_badge enabled-runtime)" plain; printf '%s' "$plain") == '● Включён временно' ]] || fail "runtime enabled"
 [[ $(ui_visible_text "$(ui_service_badge "")" plain; printf '%s' "$plain") == '○ Неизвестно' ]] || fail "unknown service label"
@@ -51,4 +52,14 @@ menu_item 16 test >/dev/null
     assert_width "$(ui_service_rows docker)"
   done
 ) || fail "service rows"
+for width in 24 32 48 64 78; do
+  UI_W=$width; UI_COMPACT=0; (( width >= 64 )) || UI_COMPACT=1
+  assert_width "$(la_render_group 123 99999 error Docker very-long-container-name-for-layout 'long event message with details and repeated text')"
+  assert_width "$(la_render_group 1 4 error SSH sshd 'short event')"
+  assert_width "$(ui_numbered 12 'Очень длинное название сохранённого профиля')"
+  assert_width "$(ui_table_line 'very-long-user-name /very/long/path/to/the/home/directory')"
+done
+UI_MENU_ITEMS=()
+ui_numbered 12 test >/dev/null
+[[ ${#UI_MENU_ITEMS[@]} == 0 ]] || fail "content number became navigation key"
 echo "UI layout tests: OK"

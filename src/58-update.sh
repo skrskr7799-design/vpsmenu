@@ -32,8 +32,10 @@ self_uninstall() {
 menu_self() {
   while true; do
     header "12. Скрипт ${APP_NAME}"
-    info "Версия: $APP_VERSION · источник обновлений: $(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")"
-    if [[ -f $INSTALL_PATH ]]; then info "Установлен: $INSTALL_PATH"; else info "Не установлен в систему."; fi
+    ui_section "Состояние"
+    ui_kv "Версия" "$APP_VERSION" 12
+    ui_kv "Источник" "$(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")" 12
+    if [[ -f $INSTALL_PATH ]]; then ui_kv "Установка" "$INSTALL_PATH" 12; else ui_kv "Установка" "Не установлен в систему" 12; fi
     echo
     menu_item 1 "Обновить скрипт из GitHub"
     menu_item 2 "Откатить на предыдущую версию"

@@ -31,7 +31,8 @@ mod_wizard() {
     title=${entry%%|*}
     fn=${entry##*|}
     header "Мастер: шаг $i из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
       s|ы) skipped=$((skipped + 1)); continue ;;
@@ -51,7 +52,10 @@ mod_wizard() {
     fi
   done
   header "Мастер быстрой настройки"
-  info "Шагов без ошибки: $completed · ошибок: $failed · пропущено: $skipped"
+  ui_section "Результат"
+  ui_kv "Без ошибок" "$completed" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Пропущено" "$skipped" 12
   if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause

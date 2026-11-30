@@ -153,6 +153,13 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
+# Content numbers are not menu keys.
+ui_numbered() {
+  ui_wrap "$(printf '  %s%2s%s  ' "$C_CYAN" "$1" "$C_RESET")" "$2" "      "
+}
+ui_table_line() {
+  ui_wrap "  " "$1" "    "
+}
 ui_service_badge() {
   case ${1:-} in
     active) badge ok "Работает" ;;

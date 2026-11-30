@@ -304,11 +304,25 @@ la_export() {
   chmod 600 "$path" || { rm -f "$path"; return 1; }
   printf '%s\n' "$path"
 }
+la_render_group() {
+  local idx=$1 count=$2 severity=$3 source=$4 unit=$5 normalized=$6 row room
+  row="$(printf '%2d. [%s] %-7s %-10s %-22s ' "$idx" "$count" "$severity" "$source" "$unit")"
+  room=$((UI_W-2-${#row}))
+  if (( UI_COMPACT || room<16 || ${#unit}>22 || ${#source}>10 || ${#severity}>7 )); then
+    ui_numbered "$idx" "[$count] $severity · $source"
+    ui_wrap "    " "$unit" "    "
+    ui_wrap "    " "$(ui_trunc "$normalized" "$(( (UI_W-4)*2 ))")" "    "
+  else
+    ui_table_line "$row$(ui_trunc "$normalized" "$room")"
+  fi
+}
 menu_logs() {
   local page pages index line count source unit first last severity normalized e1 e2 e3 _epoch report start end idx from until group_count
   while true; do
     header "Анализ журналов"
-    printf '  Период: %s · уровень: %s\n\n' "$LA_PERIOD" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)"
+    ui_kv "Период" "$LA_PERIOD" 12
+    ui_kv "Уровень" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)" 12
+    echo
     menu_item 1 "Сканировать журналы"
     menu_item 2 "Период: 1h / 6h / 24h / 3d / 7d"
     menu_item 3 "Ошибки / ошибки + предупреждения"
@@ -319,8 +333,13 @@ menu_logs() {
       1)
         if ! la_scan; then err "Не удалось выполнить сканирование."; pause; continue; fi
         header "Сводка журналов"
-        printf '  Период: %s · приоритет: %s\n' "$LA_PERIOD" "$LA_PRIORITY"
-        printf '  Событий: %s · групп: %s · SSH: %s успешных / %s неудачных\n\n' "$(wc -l <"$LA_RAW")" "$(wc -l <"$LA_GROUP_FILE")" "$LA_SSH_OK" "$LA_SSH_FAIL"
+        ui_section "Сводка"
+        ui_kv "Период" "$LA_PERIOD" 12
+        ui_kv "Приоритет" "$LA_PRIORITY" 12
+        ui_kv "События" "$(wc -l <"$LA_RAW")" 12
+        ui_kv "Группы" "$(wc -l <"$LA_GROUP_FILE")" 12
+        ui_kv "SSH" "$LA_SSH_OK успешных / $LA_SSH_FAIL неудачных" 12
+        echo
         printf '%s' "$LA_STATUS"
         page=1
         group_count="$(wc -l <"$LA_GROUP_FILE")"
@@ -329,11 +348,13 @@ menu_logs() {
           (( pages > 0 )) || pages=1
           start=$(( (page - 1) * 15 + 1 )); end=$(( start + 14 ))
           (( end > group_count )) && end=$group_count
-          printf '\n  Группы %d–%d · страница %d/%d\n\n' "$start" "$end" "$page" "$pages"
+          ui_section "Группы $start–$end"
+          ui_kv "Страница" "$page/$pages" 12
+          echo
           idx=$((start - 1))
           while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
             idx=$((idx + 1))
-            printf '  %2d. [%s] %-7s %-10s %-22s %s\n' "$idx" "$count" "$severity" "$source" "$unit" "$(ui_trunc "$normalized" $(( UI_W - 52 )))"
+            la_render_group "$idx" "$count" "$severity" "$source" "$unit" "$normalized"
           done < <(if (( group_count > 0 )); then sed -n "${start},${end}p;${end}q" "$LA_GROUP_FILE"; fi)
           (( group_count == 0 )) && info "Событий не найдено."
           echo
@@ -352,8 +373,15 @@ menu_logs() {
                 line="$(sed -n "$index"'p' "$LA_GROUP_FILE")"
                 IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch <<<"$line"
                 header "Контекст события"
-                printf '  Источник: %s · %s\n  Повторов: %s · первое: %s · последнее: %s\n  Шаблон: %s\n' "$source" "$unit" "$count" "$first" "$last" "$normalized"
-                printf '  Примеры:\n    - %s\n    - %s\n    - %s\n' "$e1" "$e2" "$e3"
+                ui_kv "Источник" "$source · $unit" 12
+                ui_kv "Повторов" "$count" 12
+                ui_kv "Первое" "$first" 12
+                ui_kv "Последнее" "$last" 12
+                ui_kv "Шаблон" "$normalized" 12
+                ui_section "Примеры"
+                ui_wrap "    - " "$e1" "      "
+                ui_wrap "    - " "$e2" "      "
+                ui_wrap "    - " "$e3" "      "
                 from="$(date -d "$first - 2 minutes" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 until="$(date -d "$first + 1 minute" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 if [[ $source == Docker || $source == Remnanode ]]; then

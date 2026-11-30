@@ -129,10 +129,10 @@ user_list_accounts() {
   local name uid home shell sudo_state password_state marker current index=0
   current="$(user_login_name)"
   if (( UI_COMPACT )); then
-    printf '  #  Пользователь · sudo · пароль · домашний каталог\n'
+    ui_section "Пользователи"
   else
-    printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог"
-    printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "---" "----------------" "------" "-------" "---------------" "----------------"
+    ui_table_line "$(printf '%-3s %-16s %-6s %-7s %-15s %s' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог")"
+    hr
   fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
@@ -142,12 +142,14 @@ user_list_accounts() {
     marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="?" ;; esac
-    if (( UI_COMPACT )); then
-      printf '  %s. %s%s\n' "$index" "$(ui_trunc "$name" $(( UI_W - 8 )))" "$marker"
-      printf '     sudo: %s · пароль: %s\n' "$sudo_state" "$password_state"
-      printf '     дом: %s\n' "$(ui_trunc "$home" $(( UI_W - 9 )))"
+    local row
+    row="$(printf '%-3s %-16s %-6s %-7s %-15s %s%s' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>16 || ${#uid}>6 || ${#password_state}>15 )); then
+      ui_numbered "$index" "$name$marker"
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state · пароль: $password_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
     else
-      printf '  %-3s %-16s %-6s %-7s %-15s %s%s\n' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker"
+      ui_table_line "$row"
     fi
   done < <(getent passwd)
   (( index > 0 ))
@@ -167,20 +169,24 @@ user_pick_account() {
   done < <(getent passwd)
   if (( count == 0 )); then warn "Обычных интерактивных пользователей не найдено."; pause; return 1; fi
   if (( UI_COMPACT )); then
-    printf '  #  Пользователь · sudo · пароль · домашний каталог\n'
+    ui_section "Пользователи"
   else
-    printf '  %-3s %-18s %-8s %-15s %s\n' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог"
-    printf '  %-3s %-18s %-8s %-15s %s\n' "---" "------------------" "--------" "---------------" "----------------"
+    ui_table_line "$(printf '%-3s %-18s %-8s %-15s %s' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог")"
+    hr
   fi
   while (( index < count )); do
     name=${names[$index]}
     case $(user_sudo_status "$name") in yes) choice="да" ;; no) choice="нет" ;; *) choice="?" ;; esac
-    if (( UI_COMPACT )); then
-      printf '  %s. %s\n' "$((index + 1))" "$(ui_trunc "$name" $(( UI_W - 8 )))"
-      printf '     sudo: %s · пароль: %s\n' "$choice" "$(user_password_status "$name")"
-      printf '     дом: %s\n' "$(ui_trunc "$(getent passwd "$name" | cut -d: -f6)" $(( UI_W - 9 )))"
+    local password home row
+    password="$(user_password_status "$name")"
+    home="$(getent passwd "$name" | cut -d: -f6)"
+    row="$(printf '%-3s %-18s %-8s %-15s %s' "$((index + 1))" "$name" "$choice" "$password" "$home")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>18 || ${#password}>15 )); then
+      ui_numbered "$((index + 1))" "$name"
+      ui_wrap "    " "sudo: $choice · пароль: $password" "    "
+      ui_wrap "    " "Дом: $home" "    "
     else
-      printf '  %-3s %-18s %-8s %-15s %s\n' "$((index + 1))" "$name" "$choice" "$(user_password_status "$name")" "$(getent passwd "$name" | cut -d: -f6)"
+      ui_table_line "$row"
     fi
     index=$((index + 1))
   done
