@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Network reliability: reject unknown SSH ports before changes, preserve existing SSH activation mode, validate UFW inputs, require SSH backups and report NetBird rule failures.
+
 - Reliability pass: stop swap removal on failed deactivation, preserve stopped containers during safe Docker cleanup, require a pre-restore backup, report partial profiles and unavailable dashboard data.
 
 - UI-only release: no system commands, configuration logic, security checks, module behavior, or menu actions intentionally changed.

@@ -21,7 +21,7 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)"
+  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
@@ -133,10 +133,17 @@ ufw_apply() { # ufw_apply "порты SSH через пробел" ["доп. п�
   local p
   read -r -a sshp <<<"$1"
   read -r -a extra <<<"${2:-}"
+  if (( ${#sshp[@]} == 0 )); then err "SSH-порты не определены."; return 1; fi
+  for p in "${sshp[@]}"; do valid_port "$p" || { err "Некорректный SSH-порт: $p"; return 1; }; done
+  for p in "${extra[@]}"; do
+    [[ $p =~ ^[0-9]+(/(tcp|udp))?$ ]] && valid_port "${p%%/*}" || { err "Некорректный дополнительный порт: $p"; return 1; }
+  done
+  local status
+  status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; return 1; }
 
-  if ufw_is_active; then
+  if grep -q '^Status: active' <<<"$status"; then
     info "UFW уже включён — только добавляю правила."
-  elif ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
+  elif grep -q '^Status: inactive' <<<"$status" && ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
     ok "Политики по умолчанию: входящие закрыты, исходящие открыты."
   else
     err "Не удалось задать политики."; return 1

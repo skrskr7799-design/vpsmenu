@@ -56,3 +56,7 @@ This pass inspected module layout and command paths across the project, with foc
 ## A3 pass 1 — implementation
 
 Initial fixes: SEC-02 swap removal, SEC-05 required restore backup and exact archive prefix, SEC-06 Docker cleanup, SEC-09 profile result reporting, SEC-10 Dashboard status. Archive staging/type validation, full SSH/firewall rollback, remaining diagnostic correctness and runtime VM verification remain open. No changes to owner-deferred items.
+
+## A3 pass 2 — network reliability
+
+Fix pass-1 CI regressions; fail closed on unknown SSH ports, validate UFW input, preserve SSH activation mode and existing rules, require backups before port changes, verify NetBird rule deletion and report failures. Real VM access verification, complex firewall rule semantics and remaining Fail2ban/IPv6/watchdog/service cases remain open.

@@ -533,11 +533,14 @@ sshd_effective() { # значение параметра sshd с учётом в
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null
-  local p
-  p="$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -un | tr '\n' ' ')"
-  p="${p% }"
-  echo "${p:-22}"
+  install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  local output ports p
+  output="$(sshd -T 2>/dev/null)" || return 1
+  ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
+  ports="$(trim "$ports")"
+  [[ -n $ports ]] || return 1
+  for p in $ports; do valid_port "$p" || return 1; done
+  printf '%s\n' "$ports"
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
@@ -1409,9 +1412,9 @@ ssh_drop_in_ok() {
 ssh_apply_restart() {
   local svc
   svc="$(ssh_service_name)"
-  systemctl daemon-reload
+  systemctl daemon-reload || return 1
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket 2>/dev/null
+    systemctl restart ssh.socket 2>/dev/null || return 1
   fi
   systemctl restart "$svc"
 }
@@ -1429,16 +1432,10 @@ ssh_state_ok() { # слушаются все порты из $1 и не слуш
   return 0
 }
 
-ssh_restart_verify() { # $1 = порты, которые должны слушаться; $2 = порты, которые должны закрыться
-  ssh_apply_restart
+ssh_restart_verify() { # preserve existing service/socket activation mode
+  ssh_apply_restart || return 1
   ssh_state_ok "$1" "${2:-}" && return 0
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    warn "ssh.socket не подхватил порты — перехожу на обычный режим sshd (без socket activation)."
-    systemctl disable --now ssh.socket >/dev/null 2>&1
-    systemctl enable "$(ssh_service_name)" >/dev/null 2>&1
-    systemctl restart "$(ssh_service_name)"
-    ssh_state_ok "$1" "${2:-}" && return 0
-  fi
+  warn "Не удалось подтвердить новые порты в текущем режиме SSH. Выполняется откат."
   return 1
 }
 
@@ -1447,22 +1444,24 @@ ssh_write_port_dropin() { # ssh_write_port_dropin порт…
   {
     printf '# Создано %s\n' "$APP_NAME"
     for p in "$@"; do printf 'Port %s\n' "$p"; done
-  } >"$SSH_DROPIN_PORT"
+  } >"$SSH_DROPIN_PORT" || return 1
   chmod 644 "$SSH_DROPIN_PORT"
 }
 
-ssh_port_rollback() { # ssh_port_rollback БЭКАП_DROPIN UFW_ДОБАВЛЕН ПОРТ
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ ${2:-0} == 1 ]]; then ufw --force delete allow "${3}/tcp" >/dev/null 2>&1; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_port_rollback() { # backup, newly added UFW rule, port
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || { err "Не удалось восстановить SSH drop-in."; return 1; }; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён. Правила UFW сохранены; проверь консоль хостера."; return 1; fi
+  if [[ ${2:-0} == 1 ]]; then
+    ufw --force delete allow "${3}/tcp" >/dev/null 2>&1 || { warn "SSH восстановлен, но новое правило UFW не удалено."; return 1; }
+  fi
+  warn "Конфигурация SSH восстановлена."
 }
 
-ssh_close_rollback() { # ssh_close_rollback БЭКАП_DROPIN БЭКАП_ОСНОВНОГО
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ -n ${2:-} && -f $2 ]]; then cp -a "$2" "$SSHD_CONFIG"; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_close_rollback() {
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || return 1; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if [[ -n ${2:-} ]]; then cp -a "$2" "$SSHD_CONFIG" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён — проверь консоль хостера."; return 1; fi
+  warn "Конфигурация SSH восстановлена."
 }
 
 ssh_auth_rollback() { # ssh_auth_rollback БЭКАП_DROPIN
@@ -1574,7 +1573,7 @@ mod_ssh_port_add() {
     err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
   fi
   local cur new
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -1596,14 +1595,30 @@ mod_ssh_port_add() {
   warn "Если у хостера есть внешний файрвол (в панели VPS) — открой порт $new и там."
   confirm "Открыть порт $new и перезапустить SSH?" Y || { info "Отменено."; pause; return 0; }
 
-  local ufw_added=0
-  if ufw_is_active; then
-    if ufw allow "${new}/tcp" >/dev/null; then ufw_added=1; ok "UFW: открыт порт ${new}/tcp"; else err "Не удалось открыть порт в UFW."; pause; return 1; fi
+  local ufw_added=0 dbak="" out status
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
   fi
-
-  local dbak="" out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
-  ssh_write_port_dropin "${all[@]}"
+  if cmd_exists ufw; then
+    status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; pause; return 1; }
+    if grep -q '^Status: active' <<<"$status"; then
+      if grep -qE "^$new/tcp( \\(v6\\))?[[:space:]]+ALLOW[[:space:]]+Anywhere" <<<"$status"; then
+        info "Правило UFW уже существует — сохраняю."
+      elif ufw allow "${new}/tcp" >/dev/null; then
+        # A pre-existing IPv4/IPv6 rule must never be removed by rollback.
+        ufw_added=1
+        ok "UFW: открыт порт ${new}/tcp"
+      else
+        err "Не удалось открыть порт в UFW."; pause; return 1
+      fi
+    elif ! grep -q '^Status: inactive' <<<"$status"; then
+      err "Статус UFW неизвестен."; pause; return 1
+    fi
+  fi
+  if ! ssh_write_port_dropin "${all[@]}"; then
+    ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
+  fi
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
@@ -1635,7 +1650,7 @@ mod_ssh_port_close_old() {
     err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
   fi
   local cur
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -1658,13 +1673,17 @@ mod_ssh_port_close_old() {
   fi
 
   local dbak="" mbak out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
   mbak="${SSHD_CONFIG}.portbak.$(date +%Y%m%d-%H%M%S)"
-  cp -a "$SSHD_CONFIG" "$mbak" && ok "Резервная копия: $mbak"
+  cp -a "$SSHD_CONFIG" "$mbak" || { err "Не удалось сохранить sshd_config."; pause; return 1; }
+  ok "Резервная копия: $mbak"
 
-  ssh_write_port_dropin "$keep"
+  ssh_write_port_dropin "$keep" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
   # строки Port в основном файле добавили бы старый порт обратно — отключаем их
-  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG"
+  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
@@ -1738,7 +1757,7 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)"
+  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
@@ -1850,10 +1869,17 @@ ufw_apply() { # ufw_apply "порты SSH через пробел" ["доп. п�
   local p
   read -r -a sshp <<<"$1"
   read -r -a extra <<<"${2:-}"
+  if (( ${#sshp[@]} == 0 )); then err "SSH-порты не определены."; return 1; fi
+  for p in "${sshp[@]}"; do valid_port "$p" || { err "Некорректный SSH-порт: $p"; return 1; }; done
+  for p in "${extra[@]}"; do
+    [[ $p =~ ^[0-9]+(/(tcp|udp))?$ ]] && valid_port "${p%%/*}" || { err "Некорректный дополнительный порт: $p"; return 1; }
+  done
+  local status
+  status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; return 1; }
 
-  if ufw_is_active; then
+  if grep -q '^Status: active' <<<"$status"; then
     info "UFW уже включён — только добавляю правила."
-  elif ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
+  elif grep -q '^Status: inactive' <<<"$status" && ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
     ok "Политики по умолчанию: входящие закрыты, исходящие открыты."
   else
     err "Не удалось задать политики."; return 1
@@ -3062,7 +3088,7 @@ swap_remove_apply() { # explicit paths for isolated tests
       err "Отключение swap не подтверждено. Файлы не изменены."; return 1
     fi
   fi
-  if ! sed -i "\|^[[:space:]]*$file[[:space:]]|d" "$fstab"; then
+  if ! sed -i "\|^[[:space:]]*${file}[[:space:]]|d" "$fstab"; then
     err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
   fi
   if ! rm -f -- "$file" "$sysctl_file"; then
@@ -3906,12 +3932,16 @@ profile_step_user() {
 
 profile_step_ufw() {
   if ! cmd_exists ufw; then apt_install ufw || return 1; fi
-  ufw_apply "$(detect_ssh_ports)" "${P[UFW_EXTRA_PORTS]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ufw_apply "$ports" "${P[UFW_EXTRA_PORTS]}"
 }
 
 profile_step_f2b() {
   f2b_install_apply || return 1
-  f2b_write_jail "$(detect_ssh_ports | tr ' ' ',')" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  f2b_write_jail "${ports// /,}" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
 }
 
 profile_step_docker() {
@@ -6114,7 +6144,7 @@ nb_summary() { # печатает «уровень|текст» (для Dashboar
 # ── SSH только через NetBird ────────────────────────────────────────────────
 nb_ssh_rule_present() { # nb_ssh_rule_present ПОРТ ИНТЕРФЕЙС
   local s
-  s="$(ufw_c status 2>/dev/null)"
+  s="$(ufw_c status 2>/dev/null)" || return 1
   grep -qE "^$1/tcp on $2[[:space:]]+(ALLOW|LIMIT)" <<<"$s"
 }
 
@@ -6146,8 +6176,13 @@ nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
 }
 
 nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
-  local iface=$1 p missing=0 s
+  local iface=$1 p missing=0 s act
   shift
+  (( $# > 0 )) || return 1
+  s="$(ufw_c status verbose 2>/dev/null)" || { err "Статус UFW недоступен."; return 1; }
+  if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then
+    err "Нужен активный UFW с политикой deny incoming."; return 1
+  fi
   for p in "$@"; do
     if ! nb_ssh_rule_present "$p" "$iface"; then err "Нет правила NetBird для $p/tcp — сначала шаг 1."; missing=1; fi
   done
@@ -6158,24 +6193,40 @@ nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
   hint "Если у хостера есть внешний файрвол — старый публичный доступ закрой и там."
   if ! confirm_word "Вход через NetBird проверен?" "да"; then info "Отменено. Изменений не вносилось."; return 1; fi
   for p in "$@"; do
-    ufw --force delete allow "${p}/tcp" >/dev/null 2>&1
-    ufw --force delete limit "${p}/tcp" >/dev/null 2>&1
+    for act in allow limit; do
+      s="$(ufw_c status 2>/dev/null)" || { err "Статус UFW недоступен. Проверь правила вручную."; return 1; }
+      if grep -qE "^$p/tcp( \(v6\))?[[:space:]]+${act^^}[[:space:]]+Anywhere" <<<"$s"; then
+        if ! ufw --force delete "$act" "$p/tcp" >/dev/null 2>&1; then
+          err "Не удалось удалить публичное правило $p/tcp. Проверь правила вручную."; return 1
+        fi
+      fi
+    done
   done
-  s="$(ufw_c status 2>/dev/null)"
-  if grep -qE '^OpenSSH[[:space:]]' <<<"$s"; then ufw --force delete allow OpenSSH >/dev/null 2>&1; fi
+  s="$(ufw_c status 2>/dev/null)" || return 1
+  if grep -qE '^OpenSSH[[:space:]]+ALLOW[[:space:]]+Anywhere' <<<"$s"; then
+    ufw --force delete allow OpenSSH >/dev/null 2>&1 || { err "Не удалось удалить правило OpenSSH."; return 1; }
+  fi
+  s="$(ufw_c status verbose 2>/dev/null)" || return 1
+  if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then err "Политика UFW не подтверждена."; return 1; fi
   missing=0
   for p in "$@"; do
-    if nb_ssh_public "$p"; then warn "SSH $p/tcp всё ещё доступен всем — проверь правила: ufw status numbered"; missing=1; fi
+    if nb_ssh_public "$p" || ! nb_ssh_rule_present "$p" "$iface"; then
+      warn "Ограничение SSH $p/tcp не подтверждено — проверь UFW."; missing=1
+    fi
   done
-  if (( ! missing )); then ok "Публичный SSH закрыт. Вход — только через NetBird ($iface)."; fi
-  log INFO "SSH ограничен интерфейсом $iface"
+  (( ! missing )) || return 1
+  ok "Публичные правила SSH не обнаружены; правило NetBird ($iface) сохранено."
+  hint "Проверь доступ извне и через NetBird в отдельных сессиях."
+  log INFO "Проверены правила SSH для интерфейса $iface"
 }
 
 nb_ssh_rollback() { # nb_ssh_rollback ПОРТ…
-  local p
+  local p failed=0
+  (( $# > 0 )) || return 1
   for p in "$@"; do
-    if ufw allow "${p}/tcp" >/dev/null; then ok "UFW: SSH $p/tcp снова открыт для всех."; else err "Не удалось открыть $p/tcp."; fi
+    if ufw allow "${p}/tcp" >/dev/null; then ok "UFW: SSH $p/tcp снова открыт для всех."; else err "Не удалось открыть $p/tcp."; failed=1; fi
   done
+  (( ! failed )) || return 1
   log INFO "Публичный SSH возвращён"
 }
 
@@ -6193,7 +6244,9 @@ mod_nb_ssh() {
     if confirm "Настроить UFW сейчас?" Y; then mod_ufw_setup; fi
     if ! cmd_exists ufw || ! ufw_is_active; then return 1; fi
   fi
-  read -r -a ports <<<"$(detect_ssh_ports)"
+  local detected
+  detected="$(detect_ssh_ports)" || { err "SSH-порты не определены."; pause; return 1; }
+  read -r -a ports <<<"$detected"
   while true; do
     header "SSH только через NetBird"
     ui_kv "NetBird" "$iface · $ip" 11
@@ -6400,7 +6453,9 @@ mod_nb_uninstall() {
   header "NetBird: удаление"
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
+  local detected
+  detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
+  read -r -a sshp <<<"$detected"
   if [[ -n $iface ]]; then
     for p in "${sshp[@]}"; do
       if nb_ssh_rule_present "$p" "$iface" && ! nb_ssh_public "$p"; then restricted=1; fi

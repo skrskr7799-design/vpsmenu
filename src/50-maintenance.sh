@@ -48,7 +48,7 @@ swap_remove_apply() { # explicit paths for isolated tests
       err "Отключение swap не подтверждено. Файлы не изменены."; return 1
     fi
   fi
-  if ! sed -i "\|^[[:space:]]*$file[[:space:]]|d" "$fstab"; then
+  if ! sed -i "\|^[[:space:]]*${file}[[:space:]]|d" "$fstab"; then
     err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
   fi
   if ! rm -f -- "$file" "$sysctl_file"; then

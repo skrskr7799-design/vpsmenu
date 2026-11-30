@@ -14,9 +14,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 file="$TMP/swap"; fstab="$TMP/fstab"; sysctl_file="$TMP/swappiness"
 printf '%s none swap sw 0 0\n' "$file" >"$fstab"
 touch "$file" "$sysctl_file"
-active="$file"; failoff=1
-swapon() { printf '%s\n' "$active"; }
-swapoff() { (( failoff )) && return 1; active=""; }
+MOCK_SWAP_ACTIVE="$file"; failoff=1
+swapon() { printf '%s\n' "$MOCK_SWAP_ACTIVE"; }
+swapoff() { (( failoff )) && return 1; MOCK_SWAP_ACTIVE=""; }
 if swap_remove_apply "$file" "$fstab" "$sysctl_file"; then fail "swapoff failure accepted"; fi
 [[ -e $file && -e $sysctl_file ]] && grep -Fq "$file" "$fstab" || fail "swap files modified after failed swapoff"
 failoff=0
@@ -53,4 +53,13 @@ timeout() { return 124; }
 service_active() { return 1; }
 dash_security_refresh
 [[ -z $DASH_UPD_ALL && -z $DASH_SSH_FAILED ]] || fail "unavailable data reported as zero"
+# The real SSH discovery must not fall back to port 22 on errors.
+install() { return 0; }
+sshd() { return 1; }
+if detect_ssh_ports >/dev/null; then fail "failed SSH discovery accepted"; fi
+sshd() { printf 'port 2222\nport 22\n'; }
+[[ $(detect_ssh_ports) == "22 2222" ]] || fail "SSH port discovery"
+ufw() { fail "UFW invoked before input validation"; }
+if ufw_apply "" ""; then fail "empty SSH ports accepted"; fi
+if ufw_apply "22" "99999"; then fail "invalid extra port accepted"; fi
 echo "Reliability tests: OK"

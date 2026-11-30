@@ -190,9 +190,9 @@ ssh_drop_in_ok() {
 ssh_apply_restart() {
   local svc
   svc="$(ssh_service_name)"
-  systemctl daemon-reload
+  systemctl daemon-reload || return 1
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket 2>/dev/null
+    systemctl restart ssh.socket 2>/dev/null || return 1
   fi
   systemctl restart "$svc"
 }
@@ -210,16 +210,10 @@ ssh_state_ok() { # слушаются все порты из $1 и не слуш
   return 0
 }
 
-ssh_restart_verify() { # $1 = порты, которые должны слушаться; $2 = порты, которые должны закрыться
-  ssh_apply_restart
+ssh_restart_verify() { # preserve existing service/socket activation mode
+  ssh_apply_restart || return 1
   ssh_state_ok "$1" "${2:-}" && return 0
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    warn "ssh.socket не подхватил порты — перехожу на обычный режим sshd (без socket activation)."
-    systemctl disable --now ssh.socket >/dev/null 2>&1
-    systemctl enable "$(ssh_service_name)" >/dev/null 2>&1
-    systemctl restart "$(ssh_service_name)"
-    ssh_state_ok "$1" "${2:-}" && return 0
-  fi
+  warn "Не удалось подтвердить новые порты в текущем режиме SSH. Выполняется откат."
   return 1
 }
 
@@ -228,22 +222,24 @@ ssh_write_port_dropin() { # ssh_write_port_dropin порт…
   {
     printf '# Создано %s\n' "$APP_NAME"
     for p in "$@"; do printf 'Port %s\n' "$p"; done
-  } >"$SSH_DROPIN_PORT"
+  } >"$SSH_DROPIN_PORT" || return 1
   chmod 644 "$SSH_DROPIN_PORT"
 }
 
-ssh_port_rollback() { # ssh_port_rollback БЭКАП_DROPIN UFW_ДОБАВЛЕН ПОРТ
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ ${2:-0} == 1 ]]; then ufw --force delete allow "${3}/tcp" >/dev/null 2>&1; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_port_rollback() { # backup, newly added UFW rule, port
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || { err "Не удалось восстановить SSH drop-in."; return 1; }; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён. Правила UFW сохранены; проверь консоль хостера."; return 1; fi
+  if [[ ${2:-0} == 1 ]]; then
+    ufw --force delete allow "${3}/tcp" >/dev/null 2>&1 || { warn "SSH восстановлен, но новое правило UFW не удалено."; return 1; }
+  fi
+  warn "Конфигурация SSH восстановлена."
 }
 
-ssh_close_rollback() { # ssh_close_rollback БЭКАП_DROPIN БЭКАП_ОСНОВНОГО
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ -n ${2:-} && -f $2 ]]; then cp -a "$2" "$SSHD_CONFIG"; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_close_rollback() {
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || return 1; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if [[ -n ${2:-} ]]; then cp -a "$2" "$SSHD_CONFIG" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён — проверь консоль хостера."; return 1; fi
+  warn "Конфигурация SSH восстановлена."
 }
 
 ssh_auth_rollback() { # ssh_auth_rollback БЭКАП_DROPIN
@@ -355,7 +351,7 @@ mod_ssh_port_add() {
     err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
   fi
   local cur new
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -377,14 +373,30 @@ mod_ssh_port_add() {
   warn "Если у хостера есть внешний файрвол (в панели VPS) — открой порт $new и там."
   confirm "Открыть порт $new и перезапустить SSH?" Y || { info "Отменено."; pause; return 0; }
 
-  local ufw_added=0
-  if ufw_is_active; then
-    if ufw allow "${new}/tcp" >/dev/null; then ufw_added=1; ok "UFW: открыт порт ${new}/tcp"; else err "Не удалось открыть порт в UFW."; pause; return 1; fi
+  local ufw_added=0 dbak="" out status
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
   fi
-
-  local dbak="" out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
-  ssh_write_port_dropin "${all[@]}"
+  if cmd_exists ufw; then
+    status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; pause; return 1; }
+    if grep -q '^Status: active' <<<"$status"; then
+      if grep -qE "^$new/tcp( \\(v6\\))?[[:space:]]+ALLOW[[:space:]]+Anywhere" <<<"$status"; then
+        info "Правило UFW уже существует — сохраняю."
+      elif ufw allow "${new}/tcp" >/dev/null; then
+        # A pre-existing IPv4/IPv6 rule must never be removed by rollback.
+        ufw_added=1
+        ok "UFW: открыт порт ${new}/tcp"
+      else
+        err "Не удалось открыть порт в UFW."; pause; return 1
+      fi
+    elif ! grep -q '^Status: inactive' <<<"$status"; then
+      err "Статус UFW неизвестен."; pause; return 1
+    fi
+  fi
+  if ! ssh_write_port_dropin "${all[@]}"; then
+    ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
+  fi
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
@@ -416,7 +428,7 @@ mod_ssh_port_close_old() {
     err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
   fi
   local cur
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -439,13 +451,17 @@ mod_ssh_port_close_old() {
   fi
 
   local dbak="" mbak out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
   mbak="${SSHD_CONFIG}.portbak.$(date +%Y%m%d-%H%M%S)"
-  cp -a "$SSHD_CONFIG" "$mbak" && ok "Резервная копия: $mbak"
+  cp -a "$SSHD_CONFIG" "$mbak" || { err "Не удалось сохранить sshd_config."; pause; return 1; }
+  ok "Резервная копия: $mbak"
 
-  ssh_write_port_dropin "$keep"
+  ssh_write_port_dropin "$keep" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
   # строки Port в основном файле добавили бы старый порт обратно — отключаем их
-  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG"
+  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"

@@ -83,6 +83,13 @@ printf '22/tcp              ALLOW       Anywhere\n' >"$STUB_UFW_RULES"
 no nb_ssh_step2 wt0 22
 eq 1 "$(grep -c '^22/tcp ' "$STUB_UFW_RULES")" "шаг 2 без шага 1 ничего не удаляет"
 
+# failure to remove an existing public rule must not be reported as success
+printf '22/tcp              ALLOW       Anywhere\n22/tcp on wt0              ALLOW       Anywhere\n' >"$STUB_UFW_RULES"
+ufw() { if [[ $1 == --force ]]; then return 1; else command ufw "$@"; fi; }
+if printf 'да\n' | nb_ssh_step2 wt0 22 >/dev/null 2>&1; then bad_ "NetBird: failed delete reported success"; else ok_; fi
+yes nb_ssh_public 22
+unset -f ufw
+
 # аудит: подсказка про NetBird и подтверждение закрытого SSH
 audit_reset
 audit_check_netbird

@@ -51,11 +51,14 @@ sshd_effective() { # значение параметра sshd с учётом в
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null
-  local p
-  p="$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -un | tr '\n' ' ')"
-  p="${p% }"
-  echo "${p:-22}"
+  install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  local output ports p
+  output="$(sshd -T 2>/dev/null)" || return 1
+  ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
+  ports="$(trim "$ports")"
+  [[ -n $ports ]] || return 1
+  for p in $ports; do valid_port "$p" || return 1; done
+  printf '%s\n' "$ports"
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
