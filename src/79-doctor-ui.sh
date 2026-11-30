@@ -5,6 +5,9 @@ doctor_render() {
   printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
   printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
   echo
+  doctor_render_causes
+  hr
+  printf '  %sОтдельные проверки%s\n' "$C_BOLD" "$C_RESET"
   for state in bad warn unknown ok info; do
     case $state in
       bad) label="ПРОБЛЕМА"; color=$C_RED ;;

@@ -59,6 +59,8 @@ doctor_docker() {
   fi
   if ! rows="$(doctor_query docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)" || ! summary="$(doctor_docker_counts <<<"$rows")"; then
     DOC_FACT[docker]=unknown
+    local unit
+    if unit="$(doctor_unit_state docker.service)"; then DOC_FACT[docker_unit]=$unit; fi
     doctor_add docker services unknown "Docker: состояние контейнеров недоступно" "" "Проверь службу Docker, контекст и доступность daemon."
     return
   fi
@@ -118,7 +120,9 @@ doctor_remna() {
     doctor_add remna services info "Remnanode: Compose не настроен в стандартном каталоге" "" ""
     return
   fi
+  DOC_FACT[remna_configured]=yes
   [[ ! -f $REMNA_STOP_FLAG ]] || stopped=1
+  DOC_FACT[remna_stop_flag]=$stopped
   docker="$(doctor_fact docker)"; state="$(doctor_fact remna_container_state)"
   if [[ $docker != ok ]]; then
     doctor_add remna services unknown "Remnanode: зависит от доступности Docker" "Docker: ${docker:-unknown}." "Сначала установи причину недоступности Docker."

@@ -9,6 +9,7 @@ DOC_ELAPSED=0
 doctor_reset() {
   DOC_IDS=(); DOC_GROUPS=(); DOC_STATUS=(); DOC_TITLES=(); DOC_EVIDENCE=(); DOC_ADVICE=()
   DOC_FACT=(); DOC_COUNTS=([ok]=0 [warn]=0 [bad]=0 [unknown]=0 [info]=0)
+  doctor_causes_reset
 }
 doctor_add() { # stable id, group, status, title, evidence, advice
   local id=$1 state=$3
@@ -47,6 +48,7 @@ doctor_scan() {
     network) doctor_network_collect ;;
     services) doctor_services_collect ;;
   esac
+  doctor_correlate
   DOC_ELAPSED=$((SECONDS-start))
   return 0
 }

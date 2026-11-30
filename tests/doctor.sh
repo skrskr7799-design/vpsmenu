@@ -84,6 +84,48 @@ if doctor_docker_counts <<<"bad output"; then fail "malformed Docker rows"; fi
   doctor_ssh
   [[ $(doctor_fact ssh_active) == yes && ${DOC_COUNTS[ok]} == 1 ]] || fail "SSH socket"
 ) || fail "SSH fixture"
+# Correlation scenarios: no missing-as-zero, no double count, no diagnosis from one weak signal.
+cause_has() { local item; for item in "${DOC_CAUSE_ID[@]}"; do [[ $item != "$1" ]] || return 0; done; return 1; }
+doctor_reset
+doctor_correlate
+[[ ${#DOC_CAUSE_ID[@]} == 0 ]] || fail "missing facts produced cause"
+DOC_FACT[mem_available_pct]=8; DOC_FACT[docker_oom]=1
+DOC_FACT[cpu_iowait]=25; DOC_FACT[psi_io]=34
+DOC_FACT[cpu_steal]=20; DOC_FACT[cpu_busy]=30
+DOC_FACT[disk_max_pct]=97
+doctor_correlate
+for item in memory_pressure io_pressure cpu_steal storage_capacity; do cause_has "$item" || fail "missing cause $item"; done
+[[ ${#DOC_CAUSE_ID[@]} == 4 && ${DOC_COUNTS[bad]} == 0 ]] || fail "hypotheses counted as findings"
+doctor_correlate
+[[ ${#DOC_CAUSE_ID[@]} == 4 ]] || fail "duplicate correlation"
+doctor_reset
+DOC_FACT[docker_oom]=2; DOC_FACT[mem_available_pct]=60
+doctor_correlate
+cause_has memory_oom || fail "historical OOM"
+if cause_has memory_pressure; then fail "historical OOM inferred host shortage"; fi
+doctor_reset
+DOC_FACT[route4]=present; DOC_FACT[dns]=failed; DOC_FACT[https4]=failed; DOC_FACT[https4_rc]=6
+doctor_correlate
+cause_has dns_failure || fail "DNS correlation"
+doctor_reset
+DOC_FACT[https4]=failed; DOC_FACT[https4_rc]=60; DOC_FACT[ntp]=no
+doctor_correlate
+cause_has tls_time || fail "TLS correlation"
+doctor_reset
+DOC_FACT[https4]=failed; DOC_FACT[https4_rc]=7; DOC_FACT[ntp]=no
+doctor_correlate
+if cause_has tls_time; then fail "connection error misclassified as TLS"; fi
+doctor_reset
+DOC_FACT[remna_configured]=yes; DOC_FACT[remna_stop_flag]=0; DOC_FACT[docker]=unknown; DOC_FACT[docker_unit]=inactive
+doctor_correlate
+cause_has docker_dependency || fail "Docker dependency"
+DOC_FACT[remna_stop_flag]=1
+doctor_correlate
+if cause_has docker_dependency; then fail "manual stop treated as incident"; fi
+doctor_reset
+DOC_FACT[route6]=absent; DOC_FACT[tcp_sent]=3; DOC_FACT[tcp_retrans]=2
+doctor_correlate
+[[ ${#DOC_CAUSE_ID[@]} == 0 ]] || fail "optional IPv6 or tiny TCP sample"
 doctor_system_collect() { doctor_add simulated resources ok Test; }
 doctor_network_collect() { :; }
 doctor_services_collect() { :; }
