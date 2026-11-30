@@ -62,4 +62,16 @@ sshd() { printf 'port 2222\nport 22\n'; }
 ufw() { fail "UFW invoked before input validation"; }
 if ufw_apply "" ""; then fail "empty SSH ports accepted"; fi
 if ufw_apply "22" "99999"; then fail "invalid extra port accepted"; fi
+# Failed sources must not masquerade as a healthy audit.
+if audit_apt_security_count >/dev/null; then fail "APT failure accepted"; fi
+service_active() { return 0; }
+audit_reset
+audit_check_docker
+[[ ${AUD_STATUS[0]} == skip ]] || fail "failed Docker port query reported healthy"
+audit_reset
+audit_check_docker_deep
+[[ ${AUD_STATUS[0]} == skip ]] || fail "failed Docker inspect reported healthy"
+conf_set WATCHDOG_INTERVAL invalid
+conf_set WATCHDOG_MAX_ATTEMPTS 999
+[[ $(wd_interval) == 1 && $(wd_max_attempts) == 3 ]] || fail "watchdog invalid config"
 echo "Reliability tests: OK"

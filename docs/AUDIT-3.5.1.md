@@ -60,3 +60,7 @@ Initial fixes: SEC-02 swap removal, SEC-05 required restore backup and exact arc
 ## A3 pass 2 — network reliability
 
 Fix pass-1 CI regressions; fail closed on unknown SSH ports, validate UFW input, preserve SSH activation mode and existing rules, require backups before port changes, verify NetBird rule deletion and report failures. Real VM access verification, complex firewall rule semantics and remaining Fail2ban/IPv6/watchdog/service cases remain open.
+
+## A3 pass 3 — service and diagnostics reliability
+
+Validate nftables configuration, propagate reload failures; restore Fail2ban configuration after failed restart; preserve IPv6 config and original sysctl; bound watchdog operations and skip restart on failed compose status; return failure on non-active service; distinguish failed audit sources from healthy results and clarify Docker API finding. Remaining: full archive staging, atomic config persistence, watchdog/manual-operation locking, comprehensive firewall and VM testing, performance and Debian.

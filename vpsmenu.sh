@@ -1910,7 +1910,7 @@ nft_install_ordering() {
   f="$d/10-before-ufw-docker.conf"
   [[ -f $f ]] && return 0
   install -d "$d" || return 1
-  cat >"$f" <<'EOF'
+  cat >"$f" <<'EOF' || return 1
 [Unit]
 # Создано vpsmenu: nftables.conf делает "flush ruleset", поэтому запускаем его ДО ufw и docker.
 Before=ufw.service docker.service
@@ -1927,42 +1927,46 @@ mod_nft_setup() {
     ok "nftables установлен: $(nft --version 2>/dev/null)"
   fi
 
-  nft_install_ordering
+  nft -c -f /etc/nftables.conf || { err "Конфиг nftables не прошёл проверку."; pause; return 1; }
+  nft_install_ordering || { err "Не удалось настроить порядок запуска."; pause; return 1; }
 
   if service_enabled nftables; then
     ok "Автозапуск уже включён."
   elif systemctl enable nftables >/dev/null 2>&1; then
     ok "Автозапуск включён."
   else
-    err "Не удалось включить автозапуск."
+    err "Не удалось включить автозапуск."; pause; return 1
   fi
 
   if service_active nftables; then
     ok "Служба nftables уже запущена."
   else
-    local ufw_on=0 docker_on=0
+    local ufw_on=0 docker_on=0 failed=0
     ufw_is_active && ufw_on=1
     service_active docker && docker_on=1
     if (( ufw_on || docker_on )); then
       echo
       warn "При запуске nftables читает /etc/nftables.conf, который начинается с «flush ruleset»."
       warn "Это на мгновение сбросит правила UFW/Docker; я перезагружу их сразу после запуска."
-      confirm "Запустить nftables сейчас?" Y || { info "Запуск отложен."; pause; return 0; }
+      if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
+      confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен."; pause; return 1; }
     fi
     if systemctl start nftables; then
       ok "nftables запущен."
       if (( ufw_on )); then
-        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; fi
+        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; failed=1; fi
       fi
       if (( docker_on )); then
         hint "Docker нужно перезапустить, чтобы он заново создал свои правила (контейнеры с restart: always поднимутся сами)."
-        if confirm "Перезапустить Docker?" Y; then
-          if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; fi
-        fi
+        if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; failed=1; fi
       fi
     else
       err "Не удалось запустить nftables. Смотри: journalctl -u nftables"
+      (( ! ufw_on )) || ufw reload >/dev/null || warn "Не удалось восстановить UFW."
+      (( ! docker_on )) || systemctl restart docker || warn "Не удалось восстановить Docker."
+      pause; return 1
     fi
+    if (( failed )); then warn "Правила восстановлены не полностью. Проверь доступ к серверу."; pause; return 1; fi
   fi
 
   step "Статус"
@@ -2164,18 +2168,34 @@ menu_f2b() {
   done
 }
 
-f2b_sync_ports() { # f2b_sync_ports "22 2222" — обновляет порты в jail sshd, если он настроен
-  [[ -f $F2B_JAIL ]] || return 0
-  local list="${1// /,}"
-  sed -i -E "s/^(port[[:space:]]*=).*/\1 ${list}/" "$F2B_JAIL"
-  ok "Fail2ban: порты в $F2B_JAIL → $list"
-  if service_active fail2ban; then
-    if fail2ban-client -t >/dev/null 2>&1 && systemctl restart fail2ban; then
-      ok "fail2ban перезапущен."
-    else
-      warn "Проверь fail2ban вручную: fail2ban-client -t"
-    fi
+f2b_restore_jail() {
+  local file=$1 bak=$2
+  if [[ -n $bak ]]; then cp -a "$bak" "$file" || return 1; else rm -f "$file" || return 1; fi
+  if ! fail2ban-client -t >/dev/null 2>&1 || ! systemctl restart fail2ban; then
+    err "Конфиг восстановлен, но запуск Fail2ban не подтверждён."; return 1
   fi
+  warn "Предыдущая конфигурация Fail2ban восстановлена."
+}
+
+f2b_sync_ports() {
+  [[ -f $F2B_JAIL ]] || return 0
+  local list="${1// /,}" bak
+  bak="$(mktemp)" || return 1
+  cp -a "$F2B_JAIL" "$bak" || { rm -f "$bak"; return 1; }
+  if ! sed -i -E "s/^(port[[:space:]]*=).*/\1 $list/" "$F2B_JAIL"; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    return 1
+  fi
+  if ! fail2ban-client -t >/dev/null 2>&1; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    warn "Новые порты Fail2ban не применены."; return 1
+  fi
+  if service_active fail2ban && ! systemctl restart fail2ban; then
+    f2b_restore_jail "$F2B_JAIL" "$bak" && rm -f "$bak"
+    return 1
+  fi
+  rm -f "$bak"
+  ok "Fail2ban: порты в $F2B_JAIL → $list"
 }
 
 f2b_install_apply() {
@@ -2185,7 +2205,10 @@ f2b_install_apply() {
     apt_install fail2ban python3-systemd || return 1
     ok "fail2ban установлен."
   fi
-  if ! service_enabled fail2ban; then systemctl enable fail2ban >/dev/null 2>&1 && ok "Автозапуск включён."; fi
+  if ! service_enabled fail2ban; then
+    systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
+    ok "Автозапуск включён."
+  fi
   if ! service_active fail2ban; then
     if systemctl start fail2ban; then ok "fail2ban запущен."; else err "Не удалось запустить fail2ban."; return 1; fi
     sleep 2
@@ -2196,9 +2219,10 @@ f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
   local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out
   if [[ -f $F2B_JAIL ]]; then
     bak="${F2B_JAIL}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "$F2B_JAIL" "$bak" && ok "Резервная копия: $bak"
+    cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
+    ok "Резервная копия: $bak"
   fi
-  cat >"$F2B_JAIL" <<EOF
+  if ! cat >"$F2B_JAIL" <<EOF
 # Создано ${APP_NAME} $(date '+%F %T')
 # Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
 [sshd]
@@ -2210,6 +2234,10 @@ findtime = ${findtime}
 bantime  = ${bantime}
 ignoreip = ${ignoreip}
 EOF
+  then
+    if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
+    return 1
+  fi
   ok "Записан $F2B_JAIL"
 
   if ! out="$(fail2ban-client -t 2>&1)"; then
@@ -2220,13 +2248,19 @@ EOF
   ok "Проверка конфигурации (fail2ban-client -t) пройдена."
 
   if ! systemctl restart fail2ban; then
-    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"; return 1
+    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
   fi
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     fail2ban-client ping >/dev/null 2>&1 && break
     sleep 1
   done
-  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else err "fail2ban не отвечает после перезапуска."; return 1; fi
+  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else
+    err "fail2ban не отвечает после перезапуска."
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
+  fi
   echo; fail2ban-client status sshd
 }
 
@@ -2728,13 +2762,15 @@ mod_remna_restore() {
   pause
 }
 
-remna_is_running() {
-  service_active docker || return 1
+remna_running_status() { # 0 running, 1 stopped, 2 query failed
   [[ -s $REMNA_COMPOSE ]] || return 1
-  local n
-  n="$(cd "$REMNA_DIR" && docker compose ps --status running -q 2>/dev/null | wc -l)"
-  (( n > 0 ))
+  service_active docker || return 1
+  local ids
+  ids="$(cd "$REMNA_DIR" && timeout 10 docker compose ps --status running -q 2>/dev/null)" || return 2
+  [[ -n $ids ]]
 }
+
+remna_is_running() { remna_running_status; }
 
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
@@ -2743,7 +2779,7 @@ remna_panel_state() { # печатает «уровень|текст» для п
     return 0
   fi
   local n since st txt
-  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)"
+  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"
@@ -2771,13 +2807,15 @@ wd_autorestart_on() { [[ "$(conf_get WATCHDOG_AUTORESTART)" == 1 ]]; }
 wd_interval() {
   local v
   v="$(conf_get WATCHDOG_INTERVAL)"
-  printf '%s' "${v:-1}"
+  [[ $v =~ ^([1-9]|[1-5][0-9]|60)$ ]] || v=1
+  printf '%s' "$v"
 }
 
 wd_max_attempts() {
   local v
   v="$(conf_get WATCHDOG_MAX_ATTEMPTS)"
-  printf '%s' "${v:-3}"
+  [[ $v =~ ^([1-9]|10)$ ]] || v=3
+  printf '%s' "$v"
 }
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
@@ -2788,7 +2826,7 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   exec 9>"$STATE_DIR/watchdog.lock"
   flock -n 9 || return 0
 
-  local now prev att max
+  local now prev att max probe
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
@@ -2799,7 +2837,13 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   fi
 
   prev="$(wd_state_get status)"
-  if remna_is_running; then
+  probe=0
+  remna_running_status || probe=$?
+  if (( probe == 2 )); then
+    log WARN "Watchdog: состояние Docker не подтверждено, автоперезапуск пропущен."
+    return 1
+  fi
+  if (( probe == 0 )); then
     if [[ $prev == down || $prev == failed ]]; then log INFO "Remnanode снова работает."; fi
     wd_state_set status up
     wd_state_del down_since
@@ -2816,7 +2860,8 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   wd_autorestart_on || return 0
 
   att="$(wd_state_get attempts)"
-  att=${att:-0}
+  [[ $att =~ ^[0-9]{1,2}$ ]] || att=0
+  att=$((10#$att))
   max="$(wd_max_attempts)"
   if (( att >= max )); then
     wd_state_set status failed
@@ -2825,8 +2870,12 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   att=$((att + 1))
   wd_state_set attempts "$att"
   log WARN "Авто-перезапуск Remnanode: попытка $att из $max."
-  service_active docker || systemctl start docker
-  (cd "$REMNA_DIR" && docker compose up -d >/dev/null 2>&1)
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! service_active docker && ! systemctl start docker; then log ERROR "Watchdog: не удалось запустить Docker."; return 1; fi
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! (cd "$REMNA_DIR" && timeout 60 docker compose up -d >/dev/null 2>&1); then
+    log ERROR "Watchdog: compose up завершился ошибкой."; return 1
+  fi
   sleep 5
   if remna_is_running; then
     wd_state_set status up
@@ -2883,9 +2932,9 @@ watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
 }
 
 watchdog_disable() {
-  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1
-  rm -f "$WD_SERVICE" "$WD_TIMER"
-  systemctl daemon-reload
+  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1 || { err "Не удалось выключить таймер."; return 1; }
+  rm -f "$WD_SERVICE" "$WD_TIMER" || return 1
+  systemctl daemon-reload || return 1
   ok "Watchdog выключен."
 }
 
@@ -3434,26 +3483,32 @@ ipv6_status_lines() {
 }
 
 ipv6_disable_apply() {
-  local virt old_all old_default
+  local virt old_all old_default bak=""
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — sysctl IPv6 в контейнере может не применяться."
   fi
-  if ipv6_is_disabled && [[ -f $IPV6_SYSCTL ]]; then
+  if ipv6_is_disabled && [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" == 1 && -f $IPV6_SYSCTL ]]; then
     ok "IPv6 уже выключен через $IPV6_SYSCTL."
     return 0
   fi
   old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
   old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
-  printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
-    "$APP_NAME" >"$IPV6_SYSCTL"
-  if ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled; then
-    rm -f "$IPV6_SYSCTL"
-    [[ $old_all =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" >/dev/null 2>&1 || true
-    [[ $old_default =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || true
-    err "Не удалось отключить IPv6. Настройка отменена, исходные значения восстановлены."
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
+  if [[ -f $IPV6_SYSCTL ]]; then
+    bak="$(mktemp)" || return 1
+    cp -a "$IPV6_SYSCTL" "$bak" || { rm -f "$bak"; return 1; }
+  fi
+  if ! printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+    "$APP_NAME" >"$IPV6_SYSCTL" ||
+     ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 1 ]]; then
+    if [[ -n $bak ]]; then cp -a "$bak" "$IPV6_SYSCTL" && rm -f "$bak" || warn "Не удалось восстановить файл IPv6: $bak"; else rm -f "$IPV6_SYSCTL" || warn "Не удалось удалить новый файл IPv6."; fi
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Не удалось восстановить исходные sysctl."
+    err "Не удалось отключить IPv6. Выполнена попытка отката."
     return 1
   fi
+  [[ -z $bak ]] || rm -f "$bak"
   ok "IPv6 выключен (net.ipv6.conf.all.disable_ipv6=1)."
   if ipv6_has_global; then
     warn "Глобальные IPv6-адреса ещё видны — полный эффект после перезагрузки."
@@ -3463,7 +3518,10 @@ ipv6_disable_apply() {
 }
 
 ipv6_enable_apply() {
-  local ufw_state
+  local ufw_state old_all old_default
+  old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
+  old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
   if cmd_exists ufw && ufw_is_active; then
     ufw_state="$(ipv6_ufw_ipv6)"
     if [[ $ufw_state != yes ]]; then
@@ -3472,13 +3530,15 @@ ipv6_enable_apply() {
       return 1
     fi
   fi
-  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1; then
+  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)" != 0 || "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 0 ]]; then
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
     warn "Не удалось выставить sysctl в 0 (возможно, права или контейнер). Файл постоянной настройки не изменён."
     return 1
   fi
   if [[ -f $IPV6_SYSCTL ]]; then
     if ! rm -f "$IPV6_SYSCTL"; then
-      sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+      sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
       err "Не удалось удалить $IPV6_SYSCTL. Исходное состояние восстановления предпринято."
       return 1
     fi
@@ -5055,6 +5115,7 @@ svc_run() { # svc_run ДЕЙСТВИЕ ЮНИТ — действие с защи
         warn "Состояние после $action: ${st:-?}"
         hint "Последние записи журнала:"
         svc_show_log_tail "$unit" 15
+        return 1
       fi
       ;;
   esac
@@ -5355,8 +5416,8 @@ audit_grade() { # печатает «уровень|слово»
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
   local out
-  out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
-  if [[ -z $out ]]; then echo 0; else grep -c -- '-security' <<<"$out"; fi
+  out="$(timeout 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  awk '/^Inst/ && /-security/ {n++} END {print n+0}' <<<"$out"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)
@@ -5395,7 +5456,7 @@ audit_docker_published() { # «контейнер порт/протокол» д
 audit_docker_inspect() { # «имя|privileged|монтирования|сеть» по запущенным контейнерам
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
   local ids
-  ids="$(timeout 8 docker ps -q 2>/dev/null)"
+  ids="$(timeout 8 docker ps -q 2>/dev/null)" || return 1
   [[ -n $ids ]] || return 0
   # shellcheck disable=SC2086
   timeout 10 docker inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{range .Mounts}}{{.Source}},{{end}}|{{.HostConfig.NetworkMode}}' $ids 2>/dev/null
@@ -5576,28 +5637,30 @@ audit_check_ports() {
 }
 
 audit_check_docker() {
-  local name port clean=1
+  local name port clean=1 rows
   if ! cmd_exists docker || ! service_active docker; then
     audit_skip docker_ports docker "Docker не запущен — проверка портов пропущена"; return 0
   fi
+  rows="$(audit_docker_published)" || { audit_skip docker_ports docker "Docker: список портов недоступен"; return 0; }
   while read -r name port; do
     [[ -n $name ]] || continue
     audit_port_expected "${port%/*}" "${port#*/}" && continue
     audit_issue "dport:$port" docker medium "Docker: порт $port ($name) опубликован наружу" "UFW порты Docker НЕ закрывает. В compose укажи 127.0.0.1:ПОРТ:ПОРТ или отметь порт как ожидаемый." none
     clean=0
-  done < <(audit_docker_published)
+  done <<<"$rows"
   if (( clean )); then audit_ok docker_ports docker "Docker не публикует лишних портов наружу"; fi
 }
 
 audit_check_docker_deep() {
-  local name priv mounts privl="" sockl="" members
+  local name priv mounts privl="" sockl="" members rows
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
+  rows="$(audit_docker_inspect)" || { audit_skip docker_privileged docker "Docker inspect недоступен"; audit_skip docker_sock docker "Docker inspect недоступен"; return 0; }
   while IFS='|' read -r name priv mounts _; do
     name=${name#/}
     [[ -n $name ]] || continue
     if [[ $priv == true ]]; then privl+="$name "; fi
     if [[ $mounts == *docker.sock* ]]; then sockl+="$name "; fi
-  done < <(audit_docker_inspect)
+  done <<<"$rows"
   if [[ -n $privl ]]; then
     audit_issue docker_privileged docker medium "Docker: привилегированные контейнеры: ${privl% }" "privileged даёт контейнеру почти полный доступ к хосту. Используй точечные capabilities." none
   else
@@ -5608,8 +5671,8 @@ audit_check_docker_deep() {
   else
     audit_ok docker_sock docker "Docker: docker.sock в контейнеры не монтируется"
   fi
-  if audit_listen_list | awk '($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
-    audit_issue docker_tcp docker critical "Docker API слушает TCP (2375/2376) на всех интерфейсах" "Это root-доступ для всего интернета. Отключи tcp в daemon.json / docker.service." none
+  if audit_listen_list | awk '$1 == "tcp" && ($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
+    audit_issue docker_tcp docker high "Обнаружен слушающий TCP-порт 2375/2376" "Проверь процесс, адрес привязки, TLS и правила firewall. Незащищённый Docker API даёт root-доступ." none
   fi
   members="$(getent group docker 2>/dev/null | cut -d: -f4 | tr ',' ' ')"
   if [[ -n ${members// /} ]]; then audit_info docker_group docker "В группе docker: ${members% } (это равно root-доступу)"; fi
@@ -5884,8 +5947,9 @@ audit_run_fix() { # audit_run_fix СПЕЦИФИКАЦИЯ — fn:ИМЯ | chmod
       rest=${spec#chmod:}; mode=${rest%%:*}; path=${rest#*:}
       header "Права доступа"
       info "$path: сейчас $(audit_mode "$path"), нужно $mode"
+      if [[ -L $path || ! -e $path ]]; then err "Файл отсутствует или является символьной ссылкой."; pause; return 1; fi
       if confirm "Выставить права $mode на $path?" Y; then
-        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; fi
+        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; pause; return 1; fi
       fi
       pause
       ;;

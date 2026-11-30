@@ -222,6 +222,7 @@ svc_run() { # svc_run ДЕЙСТВИЕ ЮНИТ — действие с защи
         warn "Состояние после $action: ${st:-?}"
         hint "Последние записи журнала:"
         svc_show_log_tail "$unit" 15
+        return 1
       fi
       ;;
   esac

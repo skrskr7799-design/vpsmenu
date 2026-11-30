@@ -46,6 +46,10 @@ ipv6_enable_apply || fail "enable should succeed"
 ALL=0 DEFAULT=0 APPLY_FAIL=1
 if ipv6_disable_apply; then fail "failed sysctl apply must fail"; fi
 [[ ! -f $IPV6_SYSCTL && $ALL == 0 && $DEFAULT == 0 ]] || fail "failed disable rollback"
+printf 'previous config\n' >"$IPV6_SYSCTL"
+if ipv6_disable_apply; then fail "failed sysctl with previous file must fail"; fi
+[[ $(cat "$IPV6_SYSCTL") == "previous config" ]] || fail "previous IPv6 config lost"
+rm -f "$IPV6_SYSCTL"
 APPLY_FAIL=0; ALL=1 DEFAULT=1; UFW_ACTIVE=1; UFW_IPV6=no
 if ipv6_enable_apply; then fail "enable must refuse active UFW without IPv6 support"; fi
 [[ $ALL == 1 && $DEFAULT == 1 ]] || fail "UFW refusal must not change sysctl"

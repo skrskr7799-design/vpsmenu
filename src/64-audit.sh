@@ -101,8 +101,8 @@ audit_grade() { # печатает «уровень|слово»
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
   local out
-  out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
-  if [[ -z $out ]]; then echo 0; else grep -c -- '-security' <<<"$out"; fi
+  out="$(timeout 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  awk '/^Inst/ && /-security/ {n++} END {print n+0}' <<<"$out"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)
@@ -141,7 +141,7 @@ audit_docker_published() { # «контейнер порт/протокол» д
 audit_docker_inspect() { # «имя|privileged|монтирования|сеть» по запущенным контейнерам
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
   local ids
-  ids="$(timeout 8 docker ps -q 2>/dev/null)"
+  ids="$(timeout 8 docker ps -q 2>/dev/null)" || return 1
   [[ -n $ids ]] || return 0
   # shellcheck disable=SC2086
   timeout 10 docker inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{range .Mounts}}{{.Source}},{{end}}|{{.HostConfig.NetworkMode}}' $ids 2>/dev/null
@@ -322,28 +322,30 @@ audit_check_ports() {
 }
 
 audit_check_docker() {
-  local name port clean=1
+  local name port clean=1 rows
   if ! cmd_exists docker || ! service_active docker; then
     audit_skip docker_ports docker "Docker не запущен — проверка портов пропущена"; return 0
   fi
+  rows="$(audit_docker_published)" || { audit_skip docker_ports docker "Docker: список портов недоступен"; return 0; }
   while read -r name port; do
     [[ -n $name ]] || continue
     audit_port_expected "${port%/*}" "${port#*/}" && continue
     audit_issue "dport:$port" docker medium "Docker: порт $port ($name) опубликован наружу" "UFW порты Docker НЕ закрывает. В compose укажи 127.0.0.1:ПОРТ:ПОРТ или отметь порт как ожидаемый." none
     clean=0
-  done < <(audit_docker_published)
+  done <<<"$rows"
   if (( clean )); then audit_ok docker_ports docker "Docker не публикует лишних портов наружу"; fi
 }
 
 audit_check_docker_deep() {
-  local name priv mounts privl="" sockl="" members
+  local name priv mounts privl="" sockl="" members rows
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
+  rows="$(audit_docker_inspect)" || { audit_skip docker_privileged docker "Docker inspect недоступен"; audit_skip docker_sock docker "Docker inspect недоступен"; return 0; }
   while IFS='|' read -r name priv mounts _; do
     name=${name#/}
     [[ -n $name ]] || continue
     if [[ $priv == true ]]; then privl+="$name "; fi
     if [[ $mounts == *docker.sock* ]]; then sockl+="$name "; fi
-  done < <(audit_docker_inspect)
+  done <<<"$rows"
   if [[ -n $privl ]]; then
     audit_issue docker_privileged docker medium "Docker: привилегированные контейнеры: ${privl% }" "privileged даёт контейнеру почти полный доступ к хосту. Используй точечные capabilities." none
   else
@@ -354,8 +356,8 @@ audit_check_docker_deep() {
   else
     audit_ok docker_sock docker "Docker: docker.sock в контейнеры не монтируется"
   fi
-  if audit_listen_list | awk '($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
-    audit_issue docker_tcp docker critical "Docker API слушает TCP (2375/2376) на всех интерфейсах" "Это root-доступ для всего интернета. Отключи tcp в daemon.json / docker.service." none
+  if audit_listen_list | awk '$1 == "tcp" && ($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
+    audit_issue docker_tcp docker high "Обнаружен слушающий TCP-порт 2375/2376" "Проверь процесс, адрес привязки, TLS и правила firewall. Незащищённый Docker API даёт root-доступ." none
   fi
   members="$(getent group docker 2>/dev/null | cut -d: -f4 | tr ',' ' ')"
   if [[ -n ${members// /} ]]; then audit_info docker_group docker "В группе docker: ${members% } (это равно root-доступу)"; fi
@@ -630,8 +632,9 @@ audit_run_fix() { # audit_run_fix СПЕЦИФИКАЦИЯ — fn:ИМЯ | chmod
       rest=${spec#chmod:}; mode=${rest%%:*}; path=${rest#*:}
       header "Права доступа"
       info "$path: сейчас $(audit_mode "$path"), нужно $mode"
+      if [[ -L $path || ! -e $path ]]; then err "Файл отсутствует или является символьной ссылкой."; pause; return 1; fi
       if confirm "Выставить права $mode на $path?" Y; then
-        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; fi
+        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; pause; return 1; fi
       fi
       pause
       ;;

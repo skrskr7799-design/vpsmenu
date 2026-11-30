@@ -7,7 +7,7 @@ nft_install_ordering() {
   f="$d/10-before-ufw-docker.conf"
   [[ -f $f ]] && return 0
   install -d "$d" || return 1
-  cat >"$f" <<'EOF'
+  cat >"$f" <<'EOF' || return 1
 [Unit]
 # Создано vpsmenu: nftables.conf делает "flush ruleset", поэтому запускаем его ДО ufw и docker.
 Before=ufw.service docker.service
@@ -24,42 +24,46 @@ mod_nft_setup() {
     ok "nftables установлен: $(nft --version 2>/dev/null)"
   fi
 
-  nft_install_ordering
+  nft -c -f /etc/nftables.conf || { err "Конфиг nftables не прошёл проверку."; pause; return 1; }
+  nft_install_ordering || { err "Не удалось настроить порядок запуска."; pause; return 1; }
 
   if service_enabled nftables; then
     ok "Автозапуск уже включён."
   elif systemctl enable nftables >/dev/null 2>&1; then
     ok "Автозапуск включён."
   else
-    err "Не удалось включить автозапуск."
+    err "Не удалось включить автозапуск."; pause; return 1
   fi
 
   if service_active nftables; then
     ok "Служба nftables уже запущена."
   else
-    local ufw_on=0 docker_on=0
+    local ufw_on=0 docker_on=0 failed=0
     ufw_is_active && ufw_on=1
     service_active docker && docker_on=1
     if (( ufw_on || docker_on )); then
       echo
       warn "При запуске nftables читает /etc/nftables.conf, который начинается с «flush ruleset»."
       warn "Это на мгновение сбросит правила UFW/Docker; я перезагружу их сразу после запуска."
-      confirm "Запустить nftables сейчас?" Y || { info "Запуск отложен."; pause; return 0; }
+      if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
+      confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен."; pause; return 1; }
     fi
     if systemctl start nftables; then
       ok "nftables запущен."
       if (( ufw_on )); then
-        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; fi
+        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; failed=1; fi
       fi
       if (( docker_on )); then
         hint "Docker нужно перезапустить, чтобы он заново создал свои правила (контейнеры с restart: always поднимутся сами)."
-        if confirm "Перезапустить Docker?" Y; then
-          if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; fi
-        fi
+        if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; failed=1; fi
       fi
     else
       err "Не удалось запустить nftables. Смотри: journalctl -u nftables"
+      (( ! ufw_on )) || ufw reload >/dev/null || warn "Не удалось восстановить UFW."
+      (( ! docker_on )) || systemctl restart docker || warn "Не удалось восстановить Docker."
+      pause; return 1
     fi
+    if (( failed )); then warn "Правила восстановлены не полностью. Проверь доступ к серверу."; pause; return 1; fi
   fi
 
   step "Статус"

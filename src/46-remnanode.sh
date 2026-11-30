@@ -308,13 +308,15 @@ mod_remna_restore() {
   pause
 }
 
-remna_is_running() {
-  service_active docker || return 1
+remna_running_status() { # 0 running, 1 stopped, 2 query failed
   [[ -s $REMNA_COMPOSE ]] || return 1
-  local n
-  n="$(cd "$REMNA_DIR" && docker compose ps --status running -q 2>/dev/null | wc -l)"
-  (( n > 0 ))
+  service_active docker || return 1
+  local ids
+  ids="$(cd "$REMNA_DIR" && timeout 10 docker compose ps --status running -q 2>/dev/null)" || return 2
+  [[ -n $ids ]]
 }
+
+remna_is_running() { remna_running_status; }
 
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
@@ -323,7 +325,7 @@ remna_panel_state() { # печатает «уровень|текст» для п
     return 0
   fi
   local n since st txt
-  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)"
+  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"

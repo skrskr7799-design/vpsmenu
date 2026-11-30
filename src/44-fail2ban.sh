@@ -155,18 +155,34 @@ menu_f2b() {
   done
 }
 
-f2b_sync_ports() { # f2b_sync_ports "22 2222" — обновляет порты в jail sshd, если он настроен
-  [[ -f $F2B_JAIL ]] || return 0
-  local list="${1// /,}"
-  sed -i -E "s/^(port[[:space:]]*=).*/\1 ${list}/" "$F2B_JAIL"
-  ok "Fail2ban: порты в $F2B_JAIL → $list"
-  if service_active fail2ban; then
-    if fail2ban-client -t >/dev/null 2>&1 && systemctl restart fail2ban; then
-      ok "fail2ban перезапущен."
-    else
-      warn "Проверь fail2ban вручную: fail2ban-client -t"
-    fi
+f2b_restore_jail() {
+  local file=$1 bak=$2
+  if [[ -n $bak ]]; then cp -a "$bak" "$file" || return 1; else rm -f "$file" || return 1; fi
+  if ! fail2ban-client -t >/dev/null 2>&1 || ! systemctl restart fail2ban; then
+    err "Конфиг восстановлен, но запуск Fail2ban не подтверждён."; return 1
   fi
+  warn "Предыдущая конфигурация Fail2ban восстановлена."
+}
+
+f2b_sync_ports() {
+  [[ -f $F2B_JAIL ]] || return 0
+  local list="${1// /,}" bak
+  bak="$(mktemp)" || return 1
+  cp -a "$F2B_JAIL" "$bak" || { rm -f "$bak"; return 1; }
+  if ! sed -i -E "s/^(port[[:space:]]*=).*/\1 $list/" "$F2B_JAIL"; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    return 1
+  fi
+  if ! fail2ban-client -t >/dev/null 2>&1; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    warn "Новые порты Fail2ban не применены."; return 1
+  fi
+  if service_active fail2ban && ! systemctl restart fail2ban; then
+    f2b_restore_jail "$F2B_JAIL" "$bak" && rm -f "$bak"
+    return 1
+  fi
+  rm -f "$bak"
+  ok "Fail2ban: порты в $F2B_JAIL → $list"
 }
 
 f2b_install_apply() {
@@ -176,7 +192,10 @@ f2b_install_apply() {
     apt_install fail2ban python3-systemd || return 1
     ok "fail2ban установлен."
   fi
-  if ! service_enabled fail2ban; then systemctl enable fail2ban >/dev/null 2>&1 && ok "Автозапуск включён."; fi
+  if ! service_enabled fail2ban; then
+    systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
+    ok "Автозапуск включён."
+  fi
   if ! service_active fail2ban; then
     if systemctl start fail2ban; then ok "fail2ban запущен."; else err "Не удалось запустить fail2ban."; return 1; fi
     sleep 2
@@ -187,9 +206,10 @@ f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
   local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out
   if [[ -f $F2B_JAIL ]]; then
     bak="${F2B_JAIL}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "$F2B_JAIL" "$bak" && ok "Резервная копия: $bak"
+    cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
+    ok "Резервная копия: $bak"
   fi
-  cat >"$F2B_JAIL" <<EOF
+  if ! cat >"$F2B_JAIL" <<EOF
 # Создано ${APP_NAME} $(date '+%F %T')
 # Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
 [sshd]
@@ -201,6 +221,10 @@ findtime = ${findtime}
 bantime  = ${bantime}
 ignoreip = ${ignoreip}
 EOF
+  then
+    if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
+    return 1
+  fi
   ok "Записан $F2B_JAIL"
 
   if ! out="$(fail2ban-client -t 2>&1)"; then
@@ -211,12 +235,18 @@ EOF
   ok "Проверка конфигурации (fail2ban-client -t) пройдена."
 
   if ! systemctl restart fail2ban; then
-    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"; return 1
+    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
   fi
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     fail2ban-client ping >/dev/null 2>&1 && break
     sleep 1
   done
-  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else err "fail2ban не отвечает после перезапуска."; return 1; fi
+  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else
+    err "fail2ban не отвечает после перезапуска."
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
+  fi
   echo; fail2ban-client status sshd
 }

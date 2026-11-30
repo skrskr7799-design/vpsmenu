@@ -11,13 +11,15 @@ wd_autorestart_on() { [[ "$(conf_get WATCHDOG_AUTORESTART)" == 1 ]]; }
 wd_interval() {
   local v
   v="$(conf_get WATCHDOG_INTERVAL)"
-  printf '%s' "${v:-1}"
+  [[ $v =~ ^([1-9]|[1-5][0-9]|60)$ ]] || v=1
+  printf '%s' "$v"
 }
 
 wd_max_attempts() {
   local v
   v="$(conf_get WATCHDOG_MAX_ATTEMPTS)"
-  printf '%s' "${v:-3}"
+  [[ $v =~ ^([1-9]|10)$ ]] || v=3
+  printf '%s' "$v"
 }
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
@@ -28,7 +30,7 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   exec 9>"$STATE_DIR/watchdog.lock"
   flock -n 9 || return 0
 
-  local now prev att max
+  local now prev att max probe
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
@@ -39,7 +41,13 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   fi
 
   prev="$(wd_state_get status)"
-  if remna_is_running; then
+  probe=0
+  remna_running_status || probe=$?
+  if (( probe == 2 )); then
+    log WARN "Watchdog: состояние Docker не подтверждено, автоперезапуск пропущен."
+    return 1
+  fi
+  if (( probe == 0 )); then
     if [[ $prev == down || $prev == failed ]]; then log INFO "Remnanode снова работает."; fi
     wd_state_set status up
     wd_state_del down_since
@@ -56,7 +64,8 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   wd_autorestart_on || return 0
 
   att="$(wd_state_get attempts)"
-  att=${att:-0}
+  [[ $att =~ ^[0-9]{1,2}$ ]] || att=0
+  att=$((10#$att))
   max="$(wd_max_attempts)"
   if (( att >= max )); then
     wd_state_set status failed
@@ -65,8 +74,12 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   att=$((att + 1))
   wd_state_set attempts "$att"
   log WARN "Авто-перезапуск Remnanode: попытка $att из $max."
-  service_active docker || systemctl start docker
-  (cd "$REMNA_DIR" && docker compose up -d >/dev/null 2>&1)
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! service_active docker && ! systemctl start docker; then log ERROR "Watchdog: не удалось запустить Docker."; return 1; fi
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! (cd "$REMNA_DIR" && timeout 60 docker compose up -d >/dev/null 2>&1); then
+    log ERROR "Watchdog: compose up завершился ошибкой."; return 1
+  fi
   sleep 5
   if remna_is_running; then
     wd_state_set status up
@@ -123,9 +136,9 @@ watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
 }
 
 watchdog_disable() {
-  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1
-  rm -f "$WD_SERVICE" "$WD_TIMER"
-  systemctl daemon-reload
+  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1 || { err "Не удалось выключить таймер."; return 1; }
+  rm -f "$WD_SERVICE" "$WD_TIMER" || return 1
+  systemctl daemon-reload || return 1
   ok "Watchdog выключен."
 }
 
