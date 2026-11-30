@@ -135,7 +135,7 @@ declare -a UI_MENU_ITEMS=()
 declare -A MENU_TITLES=(
   [menu_ssh]="SSH" [menu_ufw]="UFW" [menu_nft]="nftables" [menu_f2b]="Fail2ban" [menu_docker]="Docker"
   [menu_remna]="Remnanode" [menu_watchdog]="Watchdog" [menu_maint]="Обслуживание" [menu_self]="Скрипт"
-  [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
+  [menu_storage]="Хранилище" [mod_user]="Пользователи" [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
 log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
@@ -150,13 +150,13 @@ err()  { printf '%s[✘]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; log ERROR "$*"; }
 
 step() { printf '\n%s%s▶ %s%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; log STEP "$*"; }
 
-hint() { printf '    %s%s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
   local cols
   cols="$(tput cols 2>/dev/null || echo 80)"
-  [[ $cols =~ ^[0-9]+$ ]] || cols=80
+  [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
   UI_W=$(( cols > 78 ? 78 : cols ))
   if (( UI_W < 24 )); then UI_W=24; fi
   if (( cols < 64 )); then UI_COMPACT=1; else UI_COMPACT=0; fi
@@ -189,28 +189,74 @@ ui_pad() { # ui_pad "текст" ширина — дополняет пробе�
 
 ui_trunc() { # ui_trunc "обычный текст" ширина — обрезает с «…» (только текст без цветов)
   local s=$1 w=$2
+  if (( w <= 0 )); then return 0; fi
   if (( ${#s} > w )); then s="${s:0:$(( w - 1 ))}…"; fi
   printf '%s' "$s"
 }
 
 ui_rule() { # ui_rule N [символ]
   local n=$1 ch=${2:-─} s
+  if (( n <= 0 )); then return 0; fi
   printf -v s '%*s' "$n" ''
   printf '%s' "${s// /$ch}"
 }
 
 hr() { printf '  %s%s%s\n' "$C_DIM" "$(ui_rule $(( UI_W - 2 )))" "$C_RESET"; }
 
+# Wrap internal UI text within the logical terminal width. Preserve SGR on short
+# lines; on wrapped values strip SGR rather than split an escape sequence.
+# Width uses Bash UTF-8 characters (Russian/Latin/box drawing), not full wcwidth.
+ui_wrap() { # first prefix, text, continuation prefix
+  local prefix=$1 value=$2 next=$3 plain chunk tail room cut i line
+  ui_visible_text "$value" plain
+  if [[ $plain != *$'\n'* ]] && (( $(ui_vlen "$prefix") + ${#plain} <= UI_W )); then
+    printf '%s%s\n' "$prefix" "$value"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then printf '%s\n' "$prefix"; prefix=$next; continue; fi
+    while [[ -n $line ]]; do
+      room=$((UI_W-$(ui_vlen "$prefix")))
+      if (( room < 1 )); then prefix=""; room=$UI_W; fi
+      if (( ${#line} <= room )); then
+        printf '%s%s\n' "$prefix" "$line"
+        prefix=$next
+        break
+      fi
+      chunk="${line:0:room}"; cut=$room
+      # Prefer a word boundary when it does not waste most of the line.
+      if [[ ${line:room:1} != " " ]]; then
+        for ((i=room-1;i>=room/2 && i>0;i--)); do
+          if [[ ${chunk:i:1} == " " ]]; then cut=$i; break; fi
+        done
+      fi
+      printf '%s%s\n' "$prefix" "${line:0:cut}"
+      tail="${line:cut}"
+      while [[ $tail == " "* ]]; do tail="${tail:1}"; done
+      line=$tail; prefix=$next
+    done
+  done <<<"$plain"
+  return 0
+}
 # ── Блоки интерфейса ────────────────────────────────────────────────────────
 ui_section() { # ui_section "Название" — разделитель с заголовком
   local t=$1 n
+  t="$(ui_trunc "$t" $(( UI_W - 9 )))"
   n=$(( UI_W - ${#t} - 6 ))
-  if (( n < 3 )); then n=3; fi
   printf '\n  %s──%s %s%s%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$t" "$C_RESET" "$C_DIM" "$(ui_rule "$n")" "$C_RESET"
 }
 
 ui_kv() { # ui_kv "Метка" "значение" [ширина метки]
-  printf '  %s %s\n' "$(ui_pad "${C_DIM}$1${C_RESET}" "${3:-9}")" "$2"
+  local label=$1 value=$2 w=${3:-9} prefix
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=9
+  # Long labels and narrow terminals use an indented second line.
+  if (( UI_W < 40 || ${#label} > w || UI_W-w-3 < 16 )); then
+    ui_wrap "  $C_DIM" "$label$C_RESET" "  "
+    ui_wrap "    " "$value" "    "
+  else
+    prefix="  $(ui_pad "$C_DIM$label$C_RESET" "$w") "
+    ui_wrap "$prefix" "$value" "$(ui_rule "$((w+3))" ' ')"
+  fi
 }
 
 ui_line() { # ui_line ok|warn|bad|off "текст" — строка со значком состояния
@@ -221,12 +267,14 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
     bad)  ic="✘"; col=$C_RED ;;
     *)    ic="·"; col=$C_DIM ;;
   esac
-  printf '  %s%s%s %s\n' "$col" "$ic" "$C_RESET" "$2"
+  ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
   local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=1
   if (( pct > 100 )); then pct=100; fi
   filled=$(( (pct * w + 50) / 100 ))
   level=$pct
@@ -241,12 +289,25 @@ ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% з
 }
 
 ui_meter() { # ui_meter "Метка" ПРОЦЕНТ "текст" — строка со шкалой
-  local label=$1 pct=${2:-0} text=${3:-} bw room
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  local label=$1 pct=${2:-0} text=${3:-} bw room prefix
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
   bw=$(( UI_COMPACT ? 10 : 20 ))
-  room=$(( UI_W - 2 - 7 - 1 - bw - 1 - 4 - 2 ))
-  if (( room < 8 )); then room=8; fi
-  printf '  %s %s %s%3d%%%s  %s\n' "$(ui_pad "$label" 7)" "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_trunc "$text" "$room")"
+  if (( UI_W < 40 || ${#label} > 7 || pct > 999 )); then
+    ui_wrap "  " "$label" "    "
+    bw=$((UI_W-15)); (( bw <= 20 )) || bw=20
+    printf '    %s %s%d%%%s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+    return 0
+  fi
+  prefix="  $(ui_pad "$label" 7) $(ui_bar "$pct" "$bw") $(printf '%s%3d%%%s' "$C_BOLD" "$pct" "$C_RESET")  "
+  room=$(( UI_W - $(ui_vlen "$prefix") ))
+  if (( room < 8 )); then
+    printf '%s\n' "$prefix"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+  else
+    ui_wrap "$prefix" "$text" "    "
+  fi
 }
 
 ui_human_kb() { # килобайты → 340K / 512M / 1.2G
@@ -298,7 +359,8 @@ header() { # header "Название экрана"
   left="VPS MENU  v${APP_VERSION}"
   right="${OS_PRETTY} · ${UI_HOST}"
   if (( UI_COMPACT )); then
-    printf '\n  %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "VPS MENU" "$C_RESET" "$C_DIM" "v${APP_VERSION} · ${UI_HOST}" "$C_RESET"
+    echo
+    ui_wrap "  ${C_BOLD}${C_CYAN}VPS MENU${C_RESET} " "${C_DIM}v${APP_VERSION} · ${UI_HOST}${C_RESET}" "  "
   else
     inner=$(( UI_W - 4 ))
     if (( ${#left} + ${#right} + 4 > inner )); then right="$(ui_trunc "$right" $(( inner - ${#left} - 4 )))"; fi
@@ -319,16 +381,16 @@ header() { # header "Название экрана"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
   if [[ -n ${MENU_TITLES[$caller]:-} || $caller == main_menu || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
-  printf '  %svpsmenu%s%s%s\n' "$C_DIM" "$C_RESET" "$path" "$leaf"
+  ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
   hr
 }
 
 menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или буква; 0 («назад/выход») приглушён
   UI_MENU_ITEMS+=("$1")
   if [[ $1 == 0 ]]; then
-    printf '  %s%2s  %s%s\n' "$C_DIM" "$1" "$2" "$C_RESET"
+    ui_wrap "$(printf '  %s%2s%s  ' "$C_DIM" "$1" "$C_RESET")" "$C_DIM$2$C_RESET" "      "
   else
-    printf '  %s%2s%s  %s\n' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET" "$2"
+    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET")" "$2" "      "
   fi
 }
 
@@ -3600,34 +3662,34 @@ ipv6_ufw_ipv6() { # yes|no|? — поддержка IPv6 в UFW
 ipv6_status_lines() {
   local ufw a
   if ipv6_is_disabled; then
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge ok 'выключен (sysctl)')"
+    ui_kv "IPv6 ядро" "$(badge ok 'выключен (sysctl)')" 14
   else
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge warn 'включён в ядре')"
+    ui_kv "IPv6 ядро" "$(badge warn 'включён в ядре')" 14
   fi
   if ipv6_has_public; then
-    printf '  %-14s %s\n' "Публичный IP" "$(badge ok 'адрес обнаружен')"
+    ui_kv "Публичный IP" "$(badge ok 'адрес обнаружен')" 14
     while read -r a; do
-      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && printf '                 %s\n' "$a"
+      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && ui_wrap "    " "$a" "    "
     done < <(ipv6_addrs)
   else
-    printf '  %-14s %s\n' "Публичный IP" "$(badge warn 'не обнаружен')"
+    ui_kv "Публичный IP" "$(badge warn 'не обнаружен')" 14
   fi
   if ipv6_has_default_route; then
-    printf '  %-14s %s\n' "Маршрут" "$(badge ok 'IPv6 default route есть')"
+    ui_kv "Маршрут" "$(badge ok 'IPv6 default route есть')" 14
   else
-    printf '  %-14s %s\n' "Маршрут" "$(badge warn 'IPv6 default route нет')"
+    ui_kv "Маршрут" "$(badge warn 'IPv6 default route нет')" 14
   fi
-  printf '  %-14s %s\n' "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}"
+  ui_kv "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}" 14
   if [[ -f $IPV6_SYSCTL ]]; then
-    printf '  %-14s %s\n' "Файл" "$IPV6_SYSCTL"
+    ui_kv "Файл" "$IPV6_SYSCTL" 14
   else
-    printf '  %-14s %s\n' "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}"
+    ui_kv "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}" 14
   fi
   ufw="$(ipv6_ufw_ipv6)"
   case $ufw in
-    yes) printf '  %-14s %s\n' "UFW IPv6" "$(badge ok 'IPV6=yes')" ;;
-    no)  printf '  %-14s %s\n' "UFW IPv6" "$(badge warn 'IPV6=no')" ;;
-    *)   printf '  %-14s %s\n' "UFW IPv6" "${C_DIM}не определён${C_RESET}" ;;
+    yes) ui_kv "UFW IPv6" "$(badge ok 'IPV6=yes')" 14 ;;
+    no)  ui_kv "UFW IPv6" "$(badge warn 'IPV6=no')" 14 ;;
+    *)   ui_kv "UFW IPv6" "${C_DIM}не определён${C_RESET}" 14 ;;
   esac
 }
 
@@ -3865,8 +3927,8 @@ mod_net_reach() {
     t=${res##* }
     t="${t%"${t#*.??}"}"
     case $code in
-      2??|3??|401|403) printf '  %s %-15s HTTP %s · %s с\n' "${C_GREEN}●${C_RESET}" "$label" "$code" "$t" ;;
-      *)               printf '  %s %-15s %s\n' "${C_RED}●${C_RESET}" "$label" "недоступен (код ${code:-000})" ;;
+      2??|3??|401|403) ui_kv "$label" "$(badge ok "HTTP $code · $t с")" 15 ;;
+      *)               ui_kv "$label" "$(badge bad "недоступен (код ${code:-000})")" 15 ;;
     esac
   done
   echo
@@ -3886,8 +3948,8 @@ mod_net_ip() {
     ip6="$(curl -6 -fsS --max-time 6 "$u" 2>/dev/null)" && [[ -n $ip6 ]] && break
     ip6=""
   done
-  printf '  %-6s %s\n' "IPv4" "${ip4:-не определён}"
-  printf '  %-6s %s\n' "IPv6" "${ip6:-нет или не определён}"
+  ui_kv "IPv4" "${ip4:-не определён}"
+  ui_kv "IPv6" "${ip6:-нет или не определён}"
   info "Локальные адреса: $(hostname -I 2>/dev/null)"
   pause
 }
@@ -8971,47 +9033,47 @@ status_panel() {
     pass="$(sshd_effective passwordauthentication "$ssh_data")"
     if [[ $pass == yes ]]; then pass=да; elif [[ $pass == no ]]; then pass=нет; else pass="?"; fi
     txt="порт ${ports:-?} · пароль: ${pass}"
-    if [[ $s == no ]]; then printf '  %-10s %s\n' "SSH" "$(badge ok "root запрещён · $txt")"
-    elif [[ -n $s ]]; then printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"
-    else printf '  %-10s %s\n' "SSH" "$(badge warn "конфигурация недоступна")"; fi
+    if [[ $s == no ]]; then ui_kv "SSH" "$(badge ok "root запрещён · $txt")" 10
+    elif [[ -n $s ]]; then ui_kv "SSH" "$(badge warn "root разрешён · $txt")" 10
+    else ui_kv "SSH" "$(badge warn "конфигурация недоступна")" 10; fi
   else
-    printf '  %-10s %s\n' "SSH" "$(badge off 'sshd не найден')"
+    ui_kv "SSH" "$(badge off 'sshd не найден')" 10
   fi
 
   local public6=0
   ipv6_has_public && public6=1
   if ipv6_is_disabled; then
-    printf '  %-10s %s\n' "IPv6" "$(badge ok 'выключен')"
+    ui_kv "IPv6" "$(badge ok 'выключен')" 10
   elif (( public6 )) && ipv6_has_default_route; then
-    printf '  %-10s %s\n' "IPv6" "$(badge ok 'публичный адрес и маршрут есть')"
+    ui_kv "IPv6" "$(badge ok 'публичный адрес и маршрут есть')" 10
   elif (( public6 )); then
-    printf '  %-10s %s\n' "IPv6" "$(badge warn 'адрес есть, маршрута нет')"
+    ui_kv "IPv6" "$(badge warn 'адрес есть, маршрута нет')" 10
   else
-    printf '  %-10s %s\n' "IPv6" "$(badge warn 'включён, публичный адрес не найден')"
+    ui_kv "IPv6" "$(badge warn 'включён, публичный адрес не найден')" 10
   fi
 
-  if ! cmd_exists ufw; then printf '  %-10s %s\n' "UFW" "$(badge off 'не установлен')"
-  elif ufw_is_active; then printf '  %-10s %s\n' "UFW" "$(badge ok 'активен')"
-  else printf '  %-10s %s\n' "UFW" "$(badge warn 'установлен, выключен')"; fi
+  if ! cmd_exists ufw; then ui_kv "UFW" "$(badge off 'не установлен')" 10
+  elif ufw_is_active; then ui_kv "UFW" "$(badge ok 'активен')" 10
+  else ui_kv "UFW" "$(badge warn 'установлен, выключен')" 10; fi
 
-  if ! cmd_exists nft; then printf '  %-10s %s\n' "nftables" "$(badge off 'не установлен')"
-  elif service_active nftables; then printf '  %-10s %s\n' "nftables" "$(badge ok 'активен')"
-  else printf '  %-10s %s\n' "nftables" "$(badge warn 'установлен, служба не запущена')"; fi
+  if ! cmd_exists nft; then ui_kv "nftables" "$(badge off 'не установлен')" 10
+  elif service_active nftables; then ui_kv "nftables" "$(badge ok 'активен')" 10
+  else ui_kv "nftables" "$(badge warn 'установлен, служба не запущена')" 10; fi
 
-  if ! cmd_exists fail2ban-client; then printf '  %-10s %s\n' "Fail2ban" "$(badge off 'не установлен')"
-  elif service_active fail2ban; then printf '  %-10s %s\n' "Fail2ban" "$(badge ok 'работает')"
-  else printf '  %-10s %s\n' "Fail2ban" "$(badge warn 'установлен, не запущен')"; fi
+  if ! cmd_exists fail2ban-client; then ui_kv "Fail2ban" "$(badge off 'не установлен')" 10
+  elif service_active fail2ban; then ui_kv "Fail2ban" "$(badge ok 'работает')" 10
+  else ui_kv "Fail2ban" "$(badge warn 'установлен, не запущен')" 10; fi
 
-  if ! cmd_exists docker; then printf '  %-10s %s\n' "Docker" "$(badge off 'не установлен')"
-  elif service_active docker; then printf '  %-10s %s\n' "Docker" "$(badge ok 'работает')"
-  else printf '  %-10s %s\n' "Docker" "$(badge warn 'установлен, не запущен')"; fi
+  if ! cmd_exists docker; then ui_kv "Docker" "$(badge off 'не установлен')" 10
+  elif service_active docker; then ui_kv "Docker" "$(badge ok 'работает')" 10
+  else ui_kv "Docker" "$(badge warn 'установлен, не запущен')" 10; fi
 
   local rs
   rs="$(remna_panel_state)"
-  printf '  %-10s %s\n' "Remnanode" "$(badge "${rs%%|*}" "${rs#*|}")"
+  ui_kv "Remnanode" "$(badge "${rs%%|*}" "${rs#*|}")" 10
 
-  if warp_detected; then printf '  %-10s %s\n' "WARP" "$(badge ok 'обнаружен')"
-  else printf '  %-10s %s\n' "WARP" "$(badge off 'не обнаружен')"; fi
+  if warp_detected; then ui_kv "WARP" "$(badge ok 'обнаружен')" 10
+  else ui_kv "WARP" "$(badge off 'не обнаружен')" 10; fi
 
   local cc swp lvl=ok
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
@@ -9023,16 +9085,16 @@ status_panel() {
   else
     txt+=" · автообновл. выкл"; lvl=warn
   fi
-  printf '  %-10s %s\n' "Оптимизация" "$(badge "$lvl" "$txt")"
+  ui_kv "Оптимизация" "$(badge "$lvl" "$txt")" 10
 }
 
 mod_overview() {
   header "9. Обзор системы"
-  printf '  %-10s %s\n' "Ядро" "$(uname -r)"
-  printf '  %-10s %s\n' "Аптайм" "$(uptime -p 2>/dev/null | sed 's/^up //')"
-  printf '  %-10s %s\n' "IP-адрес" "$(hostname -I 2>/dev/null | awk '{print $1}')"
-  printf '  %-10s %s\n' "Память" "$(free -h | awk '/^Mem:/ {print $3 " / " $2}')"
-  printf '  %-10s %s\n' "Диск /" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 ")"}')"
+  ui_kv "Ядро" "$(uname -r)" 10
+  ui_kv "Аптайм" "$(uptime -p 2>/dev/null | sed 's/^up //')" 10
+  ui_kv "IP-адрес" "$(hostname -I 2>/dev/null | awk '{print $1}')" 10
+  ui_kv "Память" "$(free -h | awk '/^Mem:/ {print $3 " / " $2}')" 10
+  ui_kv "Диск /" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 ")"}')" 10
   hr
   status_panel
   hr

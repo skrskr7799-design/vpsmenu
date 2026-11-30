@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- UI unification A8.1–A8.2: bounded text wrapping, compact key/value and meter layout, aligned status panel, IPv6 and network rows, width regression tests.
+
 - VPS Doctor A7.8: result summary/details, session-specific comparison, SSH listener evidence, snapshot write/validation hardening, explicit budget status, local benchmarks and acceptance checklist.
 
 - VPS Doctor A7.6–A7.7: guided recovery via existing menus, rescan and same-mode snapshot comparison, bounded local history, explicit private TXT/JSON export.

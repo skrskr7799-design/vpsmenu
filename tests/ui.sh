@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Layout regression tests: no actual system operations.
+# shellcheck disable=SC2034
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export VPSMENU_SOURCE_ONLY=1 NO_COLOR=1 VPSMENU_LOG_FILE="$TMP/log"
+export VPSMENU_CONF_FILE="$TMP/conf" VPSMENU_STATE_DIR="$TMP/state"
+# shellcheck source=/dev/null
+source ./vpsmenu.sh
+fail() { echo "FAIL: $*" >&2; exit 1; }
+assert_width() {
+  local line len
+  while IFS= read -r line; do
+    len="$(ui_vlen "$line")"
+    (( len <= UI_W )) || fail "width $UI_W, got $len: $line"
+  done <<<"$1"
+}
+[[ $(ui_trunc abc -1) == "" && $(ui_trunc abc 0) == "" && $(ui_trunc abc 1) == "…" ]] || fail "trunc bounds"
+[[ $(ui_rule -5) == "" ]] || fail "negative rule"
+[[ $(ui_bar 08 10) == '█░░░░░░░░░' ]] || fail "decimal percent"
+C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_CYAN=$'\e[36m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'; C_RESET=$'\e[0m'
+for width in 24 32 48 64 78; do
+  UI_W=$width; UI_COMPACT=0; (( width >= 64 )) || UI_COMPACT=1
+  assert_width "$(ui_section 'Очень длинный заголовок диагностического раздела')"
+  assert_width "$(ui_kv 'Очень длинная метка' '2001:db8:1234:5678:90ab:cdef:1234:5678' 10)"
+  assert_width "$(ui_kv 'Служба' "$(badge ok 'Работает, автозапуск включён, дополнительная информация')" 10)"
+  assert_width "$(ui_line warn 'Длинное предупреждение для проверки переноса текста')"
+  assert_width "$(ui_meter 'CPU' 98 'нагрузка 3.0 / 5.0 · длинное описание')"
+  assert_width "$(ui_meter '/data with spaces' 100 'длинный путь к разделу')"
+  assert_width "$(ui_meter 'test' 999999999 'large percent')"
+  assert_width "$(menu_item 16 'VPS Doctor — поиск причин неисправностей сервера')"
+  assert_width "$(hint 'Длинная подсказка, которая должна переноситься с одинаковым отступом.')"
+  assert_width "$(ui_wrap '  ' $'первая строка\nвторая строка' '    ')"
+  tput() { printf '%s\n' "$width"; }
+  UI_HOST='very-long-hostname-for-layout-testing.example.invalid'
+  OS_PRETTY='Ubuntu 24.04 LTS'
+  assert_width "$(header 'Очень длинный заголовок экрана')"
+done
+UI_MENU_ITEMS=()
+menu_item 16 test >/dev/null
+[[ ${UI_MENU_ITEMS[0]} == 16 ]] || fail "key registration"
+echo "UI layout tests: OK"

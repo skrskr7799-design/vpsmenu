@@ -50,34 +50,34 @@ ipv6_ufw_ipv6() { # yes|no|? — поддержка IPv6 в UFW
 ipv6_status_lines() {
   local ufw a
   if ipv6_is_disabled; then
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge ok 'выключен (sysctl)')"
+    ui_kv "IPv6 ядро" "$(badge ok 'выключен (sysctl)')" 14
   else
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge warn 'включён в ядре')"
+    ui_kv "IPv6 ядро" "$(badge warn 'включён в ядре')" 14
   fi
   if ipv6_has_public; then
-    printf '  %-14s %s\n' "Публичный IP" "$(badge ok 'адрес обнаружен')"
+    ui_kv "Публичный IP" "$(badge ok 'адрес обнаружен')" 14
     while read -r a; do
-      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && printf '                 %s\n' "$a"
+      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && ui_wrap "    " "$a" "    "
     done < <(ipv6_addrs)
   else
-    printf '  %-14s %s\n' "Публичный IP" "$(badge warn 'не обнаружен')"
+    ui_kv "Публичный IP" "$(badge warn 'не обнаружен')" 14
   fi
   if ipv6_has_default_route; then
-    printf '  %-14s %s\n' "Маршрут" "$(badge ok 'IPv6 default route есть')"
+    ui_kv "Маршрут" "$(badge ok 'IPv6 default route есть')" 14
   else
-    printf '  %-14s %s\n' "Маршрут" "$(badge warn 'IPv6 default route нет')"
+    ui_kv "Маршрут" "$(badge warn 'IPv6 default route нет')" 14
   fi
-  printf '  %-14s %s\n' "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}"
+  ui_kv "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}" 14
   if [[ -f $IPV6_SYSCTL ]]; then
-    printf '  %-14s %s\n' "Файл" "$IPV6_SYSCTL"
+    ui_kv "Файл" "$IPV6_SYSCTL" 14
   else
-    printf '  %-14s %s\n' "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}"
+    ui_kv "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}" 14
   fi
   ufw="$(ipv6_ufw_ipv6)"
   case $ufw in
-    yes) printf '  %-14s %s\n' "UFW IPv6" "$(badge ok 'IPV6=yes')" ;;
-    no)  printf '  %-14s %s\n' "UFW IPv6" "$(badge warn 'IPV6=no')" ;;
-    *)   printf '  %-14s %s\n' "UFW IPv6" "${C_DIM}не определён${C_RESET}" ;;
+    yes) ui_kv "UFW IPv6" "$(badge ok 'IPV6=yes')" 14 ;;
+    no)  ui_kv "UFW IPv6" "$(badge warn 'IPV6=no')" 14 ;;
+    *)   ui_kv "UFW IPv6" "${C_DIM}не определён${C_RESET}" 14 ;;
   esac
 }
 

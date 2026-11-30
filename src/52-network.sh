@@ -101,8 +101,8 @@ mod_net_reach() {
     t=${res##* }
     t="${t%"${t#*.??}"}"
     case $code in
-      2??|3??|401|403) printf '  %s %-15s HTTP %s · %s с\n' "${C_GREEN}●${C_RESET}" "$label" "$code" "$t" ;;
-      *)               printf '  %s %-15s %s\n' "${C_RED}●${C_RESET}" "$label" "недоступен (код ${code:-000})" ;;
+      2??|3??|401|403) ui_kv "$label" "$(badge ok "HTTP $code · $t с")" 15 ;;
+      *)               ui_kv "$label" "$(badge bad "недоступен (код ${code:-000})")" 15 ;;
     esac
   done
   echo
@@ -122,8 +122,8 @@ mod_net_ip() {
     ip6="$(curl -6 -fsS --max-time 6 "$u" 2>/dev/null)" && [[ -n $ip6 ]] && break
     ip6=""
   done
-  printf '  %-6s %s\n' "IPv4" "${ip4:-не определён}"
-  printf '  %-6s %s\n' "IPv6" "${ip6:-нет или не определён}"
+  ui_kv "IPv4" "${ip4:-не определён}"
+  ui_kv "IPv6" "${ip6:-нет или не определён}"
   info "Локальные адреса: $(hostname -I 2>/dev/null)"
   pause
 }

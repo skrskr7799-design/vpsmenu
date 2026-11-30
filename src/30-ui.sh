@@ -18,7 +18,7 @@ declare -a UI_MENU_ITEMS=()
 declare -A MENU_TITLES=(
   [menu_ssh]="SSH" [menu_ufw]="UFW" [menu_nft]="nftables" [menu_f2b]="Fail2ban" [menu_docker]="Docker"
   [menu_remna]="Remnanode" [menu_watchdog]="Watchdog" [menu_maint]="Обслуживание" [menu_self]="Скрипт"
-  [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
+  [menu_storage]="Хранилище" [mod_user]="Пользователи" [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
 log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
@@ -33,13 +33,13 @@ err()  { printf '%s[✘]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; log ERROR "$*"; }
 
 step() { printf '\n%s%s▶ %s%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; log STEP "$*"; }
 
-hint() { printf '    %s%s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
   local cols
   cols="$(tput cols 2>/dev/null || echo 80)"
-  [[ $cols =~ ^[0-9]+$ ]] || cols=80
+  [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
   UI_W=$(( cols > 78 ? 78 : cols ))
   if (( UI_W < 24 )); then UI_W=24; fi
   if (( cols < 64 )); then UI_COMPACT=1; else UI_COMPACT=0; fi
@@ -72,28 +72,74 @@ ui_pad() { # ui_pad "текст" ширина — дополняет пробе�
 
 ui_trunc() { # ui_trunc "обычный текст" ширина — обрезает с «…» (только текст без цветов)
   local s=$1 w=$2
+  if (( w <= 0 )); then return 0; fi
   if (( ${#s} > w )); then s="${s:0:$(( w - 1 ))}…"; fi
   printf '%s' "$s"
 }
 
 ui_rule() { # ui_rule N [символ]
   local n=$1 ch=${2:-─} s
+  if (( n <= 0 )); then return 0; fi
   printf -v s '%*s' "$n" ''
   printf '%s' "${s// /$ch}"
 }
 
 hr() { printf '  %s%s%s\n' "$C_DIM" "$(ui_rule $(( UI_W - 2 )))" "$C_RESET"; }
 
+# Wrap internal UI text within the logical terminal width. Preserve SGR on short
+# lines; on wrapped values strip SGR rather than split an escape sequence.
+# Width uses Bash UTF-8 characters (Russian/Latin/box drawing), not full wcwidth.
+ui_wrap() { # first prefix, text, continuation prefix
+  local prefix=$1 value=$2 next=$3 plain chunk tail room cut i line
+  ui_visible_text "$value" plain
+  if [[ $plain != *$'\n'* ]] && (( $(ui_vlen "$prefix") + ${#plain} <= UI_W )); then
+    printf '%s%s\n' "$prefix" "$value"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then printf '%s\n' "$prefix"; prefix=$next; continue; fi
+    while [[ -n $line ]]; do
+      room=$((UI_W-$(ui_vlen "$prefix")))
+      if (( room < 1 )); then prefix=""; room=$UI_W; fi
+      if (( ${#line} <= room )); then
+        printf '%s%s\n' "$prefix" "$line"
+        prefix=$next
+        break
+      fi
+      chunk="${line:0:room}"; cut=$room
+      # Prefer a word boundary when it does not waste most of the line.
+      if [[ ${line:room:1} != " " ]]; then
+        for ((i=room-1;i>=room/2 && i>0;i--)); do
+          if [[ ${chunk:i:1} == " " ]]; then cut=$i; break; fi
+        done
+      fi
+      printf '%s%s\n' "$prefix" "${line:0:cut}"
+      tail="${line:cut}"
+      while [[ $tail == " "* ]]; do tail="${tail:1}"; done
+      line=$tail; prefix=$next
+    done
+  done <<<"$plain"
+  return 0
+}
 # ── Блоки интерфейса ────────────────────────────────────────────────────────
 ui_section() { # ui_section "Название" — разделитель с заголовком
   local t=$1 n
+  t="$(ui_trunc "$t" $(( UI_W - 9 )))"
   n=$(( UI_W - ${#t} - 6 ))
-  if (( n < 3 )); then n=3; fi
   printf '\n  %s──%s %s%s%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$t" "$C_RESET" "$C_DIM" "$(ui_rule "$n")" "$C_RESET"
 }
 
 ui_kv() { # ui_kv "Метка" "значение" [ширина метки]
-  printf '  %s %s\n' "$(ui_pad "${C_DIM}$1${C_RESET}" "${3:-9}")" "$2"
+  local label=$1 value=$2 w=${3:-9} prefix
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=9
+  # Long labels and narrow terminals use an indented second line.
+  if (( UI_W < 40 || ${#label} > w || UI_W-w-3 < 16 )); then
+    ui_wrap "  $C_DIM" "$label$C_RESET" "  "
+    ui_wrap "    " "$value" "    "
+  else
+    prefix="  $(ui_pad "$C_DIM$label$C_RESET" "$w") "
+    ui_wrap "$prefix" "$value" "$(ui_rule "$((w+3))" ' ')"
+  fi
 }
 
 ui_line() { # ui_line ok|warn|bad|off "текст" — строка со значком состояния
@@ -104,12 +150,14 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
     bad)  ic="✘"; col=$C_RED ;;
     *)    ic="·"; col=$C_DIM ;;
   esac
-  printf '  %s%s%s %s\n' "$col" "$ic" "$C_RESET" "$2"
+  ui_wrap "  $col$ic$C_RESET " "$2" "    "
 }
 
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
   local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=1
   if (( pct > 100 )); then pct=100; fi
   filled=$(( (pct * w + 50) / 100 ))
   level=$pct
@@ -124,12 +172,25 @@ ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% з
 }
 
 ui_meter() { # ui_meter "Метка" ПРОЦЕНТ "текст" — строка со шкалой
-  local label=$1 pct=${2:-0} text=${3:-} bw room
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  local label=$1 pct=${2:-0} text=${3:-} bw room prefix
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
   bw=$(( UI_COMPACT ? 10 : 20 ))
-  room=$(( UI_W - 2 - 7 - 1 - bw - 1 - 4 - 2 ))
-  if (( room < 8 )); then room=8; fi
-  printf '  %s %s %s%3d%%%s  %s\n' "$(ui_pad "$label" 7)" "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_trunc "$text" "$room")"
+  if (( UI_W < 40 || ${#label} > 7 || pct > 999 )); then
+    ui_wrap "  " "$label" "    "
+    bw=$((UI_W-15)); (( bw <= 20 )) || bw=20
+    printf '    %s %s%d%%%s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+    return 0
+  fi
+  prefix="  $(ui_pad "$label" 7) $(ui_bar "$pct" "$bw") $(printf '%s%3d%%%s' "$C_BOLD" "$pct" "$C_RESET")  "
+  room=$(( UI_W - $(ui_vlen "$prefix") ))
+  if (( room < 8 )); then
+    printf '%s\n' "$prefix"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+  else
+    ui_wrap "$prefix" "$text" "    "
+  fi
 }
 
 ui_human_kb() { # килобайты → 340K / 512M / 1.2G
@@ -181,7 +242,8 @@ header() { # header "Название экрана"
   left="VPS MENU  v${APP_VERSION}"
   right="${OS_PRETTY} · ${UI_HOST}"
   if (( UI_COMPACT )); then
-    printf '\n  %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "VPS MENU" "$C_RESET" "$C_DIM" "v${APP_VERSION} · ${UI_HOST}" "$C_RESET"
+    echo
+    ui_wrap "  ${C_BOLD}${C_CYAN}VPS MENU${C_RESET} " "${C_DIM}v${APP_VERSION} · ${UI_HOST}${C_RESET}" "  "
   else
     inner=$(( UI_W - 4 ))
     if (( ${#left} + ${#right} + 4 > inner )); then right="$(ui_trunc "$right" $(( inner - ${#left} - 4 )))"; fi
@@ -202,16 +264,16 @@ header() { # header "Название экрана"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
   if [[ -n ${MENU_TITLES[$caller]:-} || $caller == main_menu || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
-  printf '  %svpsmenu%s%s%s\n' "$C_DIM" "$C_RESET" "$path" "$leaf"
+  ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
   hr
 }
 
 menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или буква; 0 («назад/выход») приглушён
   UI_MENU_ITEMS+=("$1")
   if [[ $1 == 0 ]]; then
-    printf '  %s%2s  %s%s\n' "$C_DIM" "$1" "$2" "$C_RESET"
+    ui_wrap "$(printf '  %s%2s%s  ' "$C_DIM" "$1" "$C_RESET")" "$C_DIM$2$C_RESET" "      "
   else
-    printf '  %s%2s%s  %s\n' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET" "$2"
+    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET")" "$2" "      "
   fi
 }
 
