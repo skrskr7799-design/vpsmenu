@@ -87,4 +87,14 @@ kv_del "$TMP/kv" test || fail "kv delete"
 ( flock -x 9 || exit 1
   if flock -n "$TMP/manual.lock" true; then exit 1; fi
 ) 9>"$TMP/manual.lock" || fail "flock exclusivity"
+# Snapshot consumers must not invoke sshd again.
+sshd() { return 1; }
+[[ $(sshd_effective permitrootlogin $'permitrootlogin no\nport 2222') == no ]] || fail "SSH snapshot field"
+[[ $(detect_ssh_ports $'port 2222\nport 22') == "22 2222" ]] || fail "SSH snapshot ports"
+# Subsequent CPU samples must not sleep again.
+DASH_CPU_TOTAL=100; DASH_CPU_IDLE=60
+dash_cpu_sample() { echo '80 150'; }
+sleep() { fail "warm CPU sample slept"; }
+dash_cpu_refresh || fail "warm CPU sample"
+[[ $DASH_CPU_PCT == 60 ]] || fail "warm CPU percentage"
 echo "Reliability tests: OK"

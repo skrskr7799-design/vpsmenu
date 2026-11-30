@@ -311,15 +311,15 @@ menu_logs() {
                 from="$(date -d "$first - 2 minutes" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 until="$(date -d "$first + 1 minute" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 if [[ $source == Docker || $source == Remnanode ]]; then
-                  docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
                 elif [[ $source == SSH ]]; then
-                  journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ $unit == kernel ]]; then
-                  journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ -n $unit ]]; then
-                  journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 else
-                  journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 fi
                 pause
               else warn "Некорректный номер группы."; pause; fi ;;

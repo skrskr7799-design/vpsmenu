@@ -21,7 +21,7 @@ declare -A MENU_TITLES=(
   [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
-log()  { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
+log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
 
 info() { printf '%s[i]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; log INFO "$*"; }
 
@@ -48,17 +48,24 @@ ui_refresh_size() {
 trap ui_refresh_size WINCH
 
 # ── Строки: видимая длина, отступы, обрезка ─────────────────────────────────
-ui_vlen() { # видимая длина строки без ANSI-последовательностей
-  local s=$1 esc=$'\e'
-  while [[ $s == *"${esc}["* ]]; do
-    s="${s%%"${esc}["*}${s#*"${esc}["*m}"
+ui_visible_text() { # return stripped text via caller-local output variable
+  local raw=$1 esc=$'\e'
+  while [[ $raw == *"${esc}["*m* ]]; do
+    raw="${raw%%"${esc}["*}${raw#*"${esc}["*m}"
   done
-  printf '%s' "${#s}"
+  printf -v "$2" '%s' "$raw"
+}
+
+ui_vlen() {
+  local plain
+  ui_visible_text "$1" plain
+  printf '%s' "${#plain}"
 }
 
 ui_pad() { # ui_pad "текст" ширина — дополняет пробелами справа (кириллица считается по символам)
-  local s=$1 w=$2 n
-  n="$(ui_vlen "$s")"
+  local s=$1 w=$2 n plain
+  ui_visible_text "$s" plain
+  n=${#plain}
   printf '%s' "$s"
   if (( n < w )); then printf '%*s' $(( w - n )) ''; fi
 }

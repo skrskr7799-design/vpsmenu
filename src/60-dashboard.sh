@@ -5,6 +5,10 @@
 DASH_PREV_RX=""
 DASH_PREV_TX=""
 DASH_PREV_TS=0
+DASH_PREV_IFACE=""
+DASH_CPU_IDLE=""
+DASH_CPU_TOTAL=""
+DASH_CPU_PCT=0
 DASH_CACHE_TS=0
 DASH_UPD_ALL=""
 DASH_UPD_SEC=""
@@ -27,14 +31,20 @@ dash_uptime() {
 
 dash_cpu_sample() { awk '/^cpu / {idle = $5 + $6; total = 0; for (i = 2; i <= NF; i++) total += $i; print idle, total}' /proc/stat; }
 
-dash_cpu_pct() { # загрузка CPU за короткий интервал по /proc/stat
-  local i1 t1 i2 t2 dt di
-  read -r i1 t1 < <(dash_cpu_sample)
-  sleep 0.25
-  read -r i2 t2 < <(dash_cpu_sample)
-  dt=$(( t2 - t1 )); di=$(( i2 - i1 ))
-  if (( dt > 0 )); then printf '%d' $(( 100 * (dt - di) / dt )); else printf '0'; fi
+dash_cpu_refresh() { # first sample uses 250ms, subsequent samples use elapsed render interval
+  local idle total dt di
+  read -r idle total < <(dash_cpu_sample) || return 1
+  if [[ -z $DASH_CPU_TOTAL ]]; then
+    DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
+    sleep 0.25
+    read -r idle total < <(dash_cpu_sample) || return 1
+  fi
+  dt=$(( total - DASH_CPU_TOTAL )); di=$(( idle - DASH_CPU_IDLE ))
+  if (( dt > 0 && di >= 0 && di <= dt )); then DASH_CPU_PCT=$((100 * (dt-di) / dt)); fi
+  DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
 }
+
+dash_cpu_pct() { dash_cpu_refresh && printf '%s' "$DASH_CPU_PCT"; }
 
 dash_system() {
   local cores l1 l5 l15 cpu mt ma mu mp st sf su sp size used avail pct mnt shown=0 diskhot=0
@@ -43,17 +53,21 @@ dash_system() {
   ui_kv "Ядро" "$(uname -r) · аптайм $(dash_uptime)"
   cores="$(nproc 2>/dev/null || echo 1)"
   read -r l1 l5 l15 _ </proc/loadavg
-  cpu="$(dash_cpu_pct)"
+  dash_cpu_refresh
+  cpu=$DASH_CPU_PCT
   ui_meter "CPU" "$cpu" "нагрузка $l1 / $l5 / $l15 · ядер $cores"
 
-  mt="$(dash_meminfo_kb MemTotal)"; ma="$(dash_meminfo_kb MemAvailable)"
+  read -r mt ma st sf < <(awk '
+    /^MemTotal:/ {mt=$2} /^MemAvailable:/ {ma=$2}
+    /^SwapTotal:/ {st=$2} /^SwapFree:/ {sf=$2}
+    END {print mt+0,ma+0,st+0,sf+0}
+  ' /proc/meminfo)
   mt=${mt:-0}; ma=${ma:-0}
   mu=$(( mt - ma )); mp=0
   if (( mt > 0 )); then mp=$(( 100 * mu / mt )); fi
   ui_meter "RAM" "$mp" "$(ui_human_kb "$mu") / $(ui_human_kb "$mt")"
 
-  st="$(dash_meminfo_kb SwapTotal)"; sf="$(dash_meminfo_kb SwapFree)"
-  st=${st:-0}; sf=${sf:-0}
+   st=${st:-0}; sf=${sf:-0}
   if (( st > 0 )); then
     su=$(( st - sf )); sp=$(( 100 * su / st ))
     ui_meter "Swap" "$sp" "$(ui_human_kb "$su") / $(ui_human_kb "$st")"
@@ -91,7 +105,7 @@ dash_network() {
   if [[ -n $iface ]]; then
     read -r rx tx < <(sed 's/^ *//; s/:/ /' /proc/net/dev | awk -v i="$iface" '$1 == i {print $2, $10}')
     now="$(date +%s)"
-    if [[ -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} ]]; then
+    if [[ $iface == "$DASH_PREV_IFACE" && -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} && -n ${tx:-} ]] && (( rx >= DASH_PREV_RX && tx >= DASH_PREV_TX )); then
       dt=$(( now - DASH_PREV_TS ))
       if (( dt > 0 )); then
         rrx=$(( (rx - DASH_PREV_RX) / dt / 1024 )); rtx=$(( (tx - DASH_PREV_TX) / dt / 1024 ))
@@ -100,7 +114,7 @@ dash_network() {
     fi
     if [[ -n ${rx:-} ]]; then
       ui_kv "Трафик" "$iface: ↓ $(ui_human_kb $(( rx / 1024 ))) ↑ $(ui_human_kb $(( tx / 1024 ))) с загрузки${rate}"
-      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now
+      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now; DASH_PREV_IFACE=$iface
     fi
   fi
 }
@@ -109,8 +123,10 @@ dash_services() {
   local sysstate failed n=0 u
   ui_section "Службы"
   if ! cmd_exists systemctl; then ui_line off "systemd недоступен"; return 0; fi
-  sysstate="$(systemctl is-system-running 2>/dev/null)"
-  failed="$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')"
+  sysstate="$(timeout 4 systemctl is-system-running 2>/dev/null)"
+  if ! failed="$(timeout 4 systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print $1}')"; then
+    ui_line warn "Состояние служб недоступно"; return 0
+  fi
   if [[ -z $failed ]]; then
     ui_line ok "Упавших служб нет ${C_DIM}(состояние системы: ${sysstate:-?})${C_RESET}"
   else
@@ -129,7 +145,9 @@ dash_docker() {
   ui_section "Docker"
   if ! cmd_exists docker; then ui_line off "Docker не установлен"; return 0; fi
   if ! service_active docker; then ui_line bad "Docker не запущен"; return 0; fi
-  rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"
+  if ! rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"; then
+    ui_line warn "Список контейнеров недоступен"; return 0
+  fi
   if [[ -z $rows ]]; then
     ui_line off "Контейнеров нет"
   else
@@ -183,7 +201,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
     fi
   fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
-    out="$(fail2ban-client status sshd 2>/dev/null)"
+    out="$(timeout 4 fail2ban-client status sshd 2>/dev/null)" || out=""
     DASH_BANNED="$(sed -n 's/.*Currently banned:[[:space:]]*//p' <<<"$out")"
     DASH_BANNED_TOTAL="$(sed -n 's/.*Total banned:[[:space:]]*//p' <<<"$out")"
   fi
@@ -191,7 +209,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
 }
 
 dash_security() { # dash_security [force]
-  local force=${1:-0} now who_n who_list lastaudit
+  local force=${1:-0} now who_n who_list lastaudit sessions
   now="$(date +%s)"
   ui_section "Безопасность"
   if (( force )) || (( now - DASH_CACHE_TS > 120 )); then
@@ -200,9 +218,13 @@ dash_security() { # dash_security [force]
     if [[ -t 1 ]]; then printf '\r\e[K'; fi
   fi
 
-  who_n="$(who 2>/dev/null | wc -l)"
-  who_list="$(who 2>/dev/null | awk '{ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}')"
-  ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  if sessions="$(who 2>/dev/null)"; then
+    who_n="$(awk 'NF {n++} END {print n+0}' <<<"$sessions")"
+    who_list="$(awk 'NF {ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}' <<<"$sessions")"
+    ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  else
+    ui_kv "Сессии" "данные недоступны"
+  fi
   lastaudit="$(audit_last_line)"
   if [[ -n $lastaudit ]]; then
     ui_kv "Аудит" "$(badge "${lastaudit%%|*}" "${lastaudit#*|}")  ${C_DIM}(клавиша a в главном меню)${C_RESET}"
@@ -223,7 +245,7 @@ dash_security() { # dash_security [force]
   if [[ -n $DASH_BANNED ]]; then
     ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
   elif cmd_exists fail2ban-client; then
-    ui_line warn "Fail2ban установлен, но не запущен"
+    ui_line warn "Fail2ban: состояние jail sshd не подтверждено"
   else
     ui_line off "Fail2ban не установлен"
   fi

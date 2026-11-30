@@ -45,15 +45,20 @@ download() { # download URL DEST
 
 ssh_service_name() { if systemctl cat ssh.service >/dev/null 2>&1; then echo ssh; else echo sshd; fi; }
 
-sshd_effective() { # значение параметра sshd с учётом всех include-файлов
-  install -d -m 0755 /run/sshd 2>/dev/null
-  sshd -T 2>/dev/null | awk -v k="$1" '$1==k {print $2; exit}'
+sshd_snapshot() {
+  [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  sshd -T 2>/dev/null
+}
+
+sshd_effective() { # optional per-render snapshot; mutations always read live
+  local data
+  if [[ ${2+x} ]]; then data=$2; else data="$(sshd_snapshot)" || return 1; fi
+  awk -v k="$1" '$1==k {print $2; exit}' <<<"$data"
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null || return 1
   local output ports p
-  output="$(sshd -T 2>/dev/null)" || return 1
+  if [[ ${1+x} ]]; then output=$1; else output="$(sshd_snapshot)" || return 1; fi
   ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
   ports="$(trim "$ports")"
   [[ -n $ports ]] || return 1

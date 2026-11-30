@@ -27,3 +27,6 @@ jobs:
 
       - name: Run tests
         run: bash tests/run.sh
+
+      - name: Read-only performance smoke benchmark
+        run: bash tests/benchmark.sh ./vpsmenu.sh 1

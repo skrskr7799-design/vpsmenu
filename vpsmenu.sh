@@ -134,7 +134,7 @@ declare -A MENU_TITLES=(
   [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
-log()  { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
+log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
 
 info() { printf '%s[i]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; log INFO "$*"; }
 
@@ -161,17 +161,24 @@ ui_refresh_size() {
 trap ui_refresh_size WINCH
 
 # ── Строки: видимая длина, отступы, обрезка ─────────────────────────────────
-ui_vlen() { # видимая длина строки без ANSI-последовательностей
-  local s=$1 esc=$'\e'
-  while [[ $s == *"${esc}["* ]]; do
-    s="${s%%"${esc}["*}${s#*"${esc}["*m}"
+ui_visible_text() { # return stripped text via caller-local output variable
+  local raw=$1 esc=$'\e'
+  while [[ $raw == *"${esc}["*m* ]]; do
+    raw="${raw%%"${esc}["*}${raw#*"${esc}["*m}"
   done
-  printf '%s' "${#s}"
+  printf -v "$2" '%s' "$raw"
+}
+
+ui_vlen() {
+  local plain
+  ui_visible_text "$1" plain
+  printf '%s' "${#plain}"
 }
 
 ui_pad() { # ui_pad "текст" ширина — дополняет пробелами справа (кириллица считается по символам)
-  local s=$1 w=$2 n
-  n="$(ui_vlen "$s")"
+  local s=$1 w=$2 n plain
+  ui_visible_text "$s" plain
+  n=${#plain}
   printf '%s' "$s"
   if (( n < w )); then printf '%*s' $(( w - n )) ''; fi
 }
@@ -527,15 +534,20 @@ download() { # download URL DEST
 
 ssh_service_name() { if systemctl cat ssh.service >/dev/null 2>&1; then echo ssh; else echo sshd; fi; }
 
-sshd_effective() { # значение параметра sshd с учётом всех include-файлов
-  install -d -m 0755 /run/sshd 2>/dev/null
-  sshd -T 2>/dev/null | awk -v k="$1" '$1==k {print $2; exit}'
+sshd_snapshot() {
+  [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  sshd -T 2>/dev/null
+}
+
+sshd_effective() { # optional per-render snapshot; mutations always read live
+  local data
+  if [[ ${2+x} ]]; then data=$2; else data="$(sshd_snapshot)" || return 1; fi
+  awk -v k="$1" '$1==k {print $2; exit}' <<<"$data"
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null || return 1
   local output ports p
-  output="$(sshd -T 2>/dev/null)" || return 1
+  if [[ ${1+x} ]]; then output=$1; else output="$(sshd_snapshot)" || return 1; fi
   ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
   ports="$(trim "$ports")"
   [[ -n $ports ]] || return 1
@@ -2817,7 +2829,7 @@ remna_panel_state() { # печатает «уровень|текст» для п
     return 0
   fi
   local n since st txt
-  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
+  n="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"
@@ -4661,6 +4673,10 @@ update_check_cached() { # раз в сутки тихо проверяет ре�
 DASH_PREV_RX=""
 DASH_PREV_TX=""
 DASH_PREV_TS=0
+DASH_PREV_IFACE=""
+DASH_CPU_IDLE=""
+DASH_CPU_TOTAL=""
+DASH_CPU_PCT=0
 DASH_CACHE_TS=0
 DASH_UPD_ALL=""
 DASH_UPD_SEC=""
@@ -4683,14 +4699,20 @@ dash_uptime() {
 
 dash_cpu_sample() { awk '/^cpu / {idle = $5 + $6; total = 0; for (i = 2; i <= NF; i++) total += $i; print idle, total}' /proc/stat; }
 
-dash_cpu_pct() { # загрузка CPU за короткий интервал по /proc/stat
-  local i1 t1 i2 t2 dt di
-  read -r i1 t1 < <(dash_cpu_sample)
-  sleep 0.25
-  read -r i2 t2 < <(dash_cpu_sample)
-  dt=$(( t2 - t1 )); di=$(( i2 - i1 ))
-  if (( dt > 0 )); then printf '%d' $(( 100 * (dt - di) / dt )); else printf '0'; fi
+dash_cpu_refresh() { # first sample uses 250ms, subsequent samples use elapsed render interval
+  local idle total dt di
+  read -r idle total < <(dash_cpu_sample) || return 1
+  if [[ -z $DASH_CPU_TOTAL ]]; then
+    DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
+    sleep 0.25
+    read -r idle total < <(dash_cpu_sample) || return 1
+  fi
+  dt=$(( total - DASH_CPU_TOTAL )); di=$(( idle - DASH_CPU_IDLE ))
+  if (( dt > 0 && di >= 0 && di <= dt )); then DASH_CPU_PCT=$((100 * (dt-di) / dt)); fi
+  DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
 }
+
+dash_cpu_pct() { dash_cpu_refresh && printf '%s' "$DASH_CPU_PCT"; }
 
 dash_system() {
   local cores l1 l5 l15 cpu mt ma mu mp st sf su sp size used avail pct mnt shown=0 diskhot=0
@@ -4699,17 +4721,21 @@ dash_system() {
   ui_kv "Ядро" "$(uname -r) · аптайм $(dash_uptime)"
   cores="$(nproc 2>/dev/null || echo 1)"
   read -r l1 l5 l15 _ </proc/loadavg
-  cpu="$(dash_cpu_pct)"
+  dash_cpu_refresh
+  cpu=$DASH_CPU_PCT
   ui_meter "CPU" "$cpu" "нагрузка $l1 / $l5 / $l15 · ядер $cores"
 
-  mt="$(dash_meminfo_kb MemTotal)"; ma="$(dash_meminfo_kb MemAvailable)"
+  read -r mt ma st sf < <(awk '
+    /^MemTotal:/ {mt=$2} /^MemAvailable:/ {ma=$2}
+    /^SwapTotal:/ {st=$2} /^SwapFree:/ {sf=$2}
+    END {print mt+0,ma+0,st+0,sf+0}
+  ' /proc/meminfo)
   mt=${mt:-0}; ma=${ma:-0}
   mu=$(( mt - ma )); mp=0
   if (( mt > 0 )); then mp=$(( 100 * mu / mt )); fi
   ui_meter "RAM" "$mp" "$(ui_human_kb "$mu") / $(ui_human_kb "$mt")"
 
-  st="$(dash_meminfo_kb SwapTotal)"; sf="$(dash_meminfo_kb SwapFree)"
-  st=${st:-0}; sf=${sf:-0}
+   st=${st:-0}; sf=${sf:-0}
   if (( st > 0 )); then
     su=$(( st - sf )); sp=$(( 100 * su / st ))
     ui_meter "Swap" "$sp" "$(ui_human_kb "$su") / $(ui_human_kb "$st")"
@@ -4747,7 +4773,7 @@ dash_network() {
   if [[ -n $iface ]]; then
     read -r rx tx < <(sed 's/^ *//; s/:/ /' /proc/net/dev | awk -v i="$iface" '$1 == i {print $2, $10}')
     now="$(date +%s)"
-    if [[ -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} ]]; then
+    if [[ $iface == "$DASH_PREV_IFACE" && -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} && -n ${tx:-} ]] && (( rx >= DASH_PREV_RX && tx >= DASH_PREV_TX )); then
       dt=$(( now - DASH_PREV_TS ))
       if (( dt > 0 )); then
         rrx=$(( (rx - DASH_PREV_RX) / dt / 1024 )); rtx=$(( (tx - DASH_PREV_TX) / dt / 1024 ))
@@ -4756,7 +4782,7 @@ dash_network() {
     fi
     if [[ -n ${rx:-} ]]; then
       ui_kv "Трафик" "$iface: ↓ $(ui_human_kb $(( rx / 1024 ))) ↑ $(ui_human_kb $(( tx / 1024 ))) с загрузки${rate}"
-      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now
+      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now; DASH_PREV_IFACE=$iface
     fi
   fi
 }
@@ -4765,8 +4791,10 @@ dash_services() {
   local sysstate failed n=0 u
   ui_section "Службы"
   if ! cmd_exists systemctl; then ui_line off "systemd недоступен"; return 0; fi
-  sysstate="$(systemctl is-system-running 2>/dev/null)"
-  failed="$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')"
+  sysstate="$(timeout 4 systemctl is-system-running 2>/dev/null)"
+  if ! failed="$(timeout 4 systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print $1}')"; then
+    ui_line warn "Состояние служб недоступно"; return 0
+  fi
   if [[ -z $failed ]]; then
     ui_line ok "Упавших служб нет ${C_DIM}(состояние системы: ${sysstate:-?})${C_RESET}"
   else
@@ -4785,7 +4813,9 @@ dash_docker() {
   ui_section "Docker"
   if ! cmd_exists docker; then ui_line off "Docker не установлен"; return 0; fi
   if ! service_active docker; then ui_line bad "Docker не запущен"; return 0; fi
-  rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"
+  if ! rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"; then
+    ui_line warn "Список контейнеров недоступен"; return 0
+  fi
   if [[ -z $rows ]]; then
     ui_line off "Контейнеров нет"
   else
@@ -4839,7 +4869,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
     fi
   fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
-    out="$(fail2ban-client status sshd 2>/dev/null)"
+    out="$(timeout 4 fail2ban-client status sshd 2>/dev/null)" || out=""
     DASH_BANNED="$(sed -n 's/.*Currently banned:[[:space:]]*//p' <<<"$out")"
     DASH_BANNED_TOTAL="$(sed -n 's/.*Total banned:[[:space:]]*//p' <<<"$out")"
   fi
@@ -4847,7 +4877,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
 }
 
 dash_security() { # dash_security [force]
-  local force=${1:-0} now who_n who_list lastaudit
+  local force=${1:-0} now who_n who_list lastaudit sessions
   now="$(date +%s)"
   ui_section "Безопасность"
   if (( force )) || (( now - DASH_CACHE_TS > 120 )); then
@@ -4856,9 +4886,13 @@ dash_security() { # dash_security [force]
     if [[ -t 1 ]]; then printf '\r\e[K'; fi
   fi
 
-  who_n="$(who 2>/dev/null | wc -l)"
-  who_list="$(who 2>/dev/null | awk '{ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}')"
-  ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  if sessions="$(who 2>/dev/null)"; then
+    who_n="$(awk 'NF {n++} END {print n+0}' <<<"$sessions")"
+    who_list="$(awk 'NF {ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}' <<<"$sessions")"
+    ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  else
+    ui_kv "Сессии" "данные недоступны"
+  fi
   lastaudit="$(audit_last_line)"
   if [[ -n $lastaudit ]]; then
     ui_kv "Аудит" "$(badge "${lastaudit%%|*}" "${lastaudit#*|}")  ${C_DIM}(клавиша a в главном меню)${C_RESET}"
@@ -4879,7 +4913,7 @@ dash_security() { # dash_security [force]
   if [[ -n $DASH_BANNED ]]; then
     ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
   elif cmd_exists fail2ban-client; then
-    ui_line warn "Fail2ban установлен, но не запущен"
+    ui_line warn "Fail2ban: состояние jail sshd не подтверждено"
   else
     ui_line off "Fail2ban не установлен"
   fi
@@ -5510,7 +5544,9 @@ audit_docker_inspect() { # «имя|privileged|монтирования|сеть
 }
 
 audit_ufw_allows() { # audit_ufw_allows ПОРТ ПРОТОКОЛ — есть ли в UFW правило «разрешить всем» для порта
-  ufw_c status 2>/dev/null | sed 's/ (v6)//g' | awk -v port="$1" -v proto="$2" '
+  local rules
+  if [[ ${3+x} ]]; then rules=$3; else rules="$(ufw_c status 2>/dev/null)" || return 1; fi
+  sed 's/ (v6)//g' <<<"$rules" | awk -v port="$1" -v proto="$2" '
     {
       spec = $1
       if (spec == "Anywhere") next
@@ -5667,19 +5703,24 @@ audit_check_sudo() {
 }
 
 audit_check_ports() {
-  local proto port name sshp dp found=0
+  local proto port name sshp dp found=0 ufw_active=0 rules="" listeners
   sshp=" $(detect_ssh_ports) "
   dp=" $(audit_docker_published | awk '{print $2}' | tr '\n' ' ') "
+  if ufw_is_active; then
+    ufw_active=1
+    rules="$(ufw_c status 2>/dev/null)" || { audit_skip ports_ok ports "Не удалось получить правила UFW"; return 0; }
+  fi
+  listeners="$(audit_listen_list)" || { audit_skip ports_ok ports "Список слушающих портов недоступен"; return 0; }
   while read -r proto port name; do
     [[ -n $proto ]] || continue
     [[ $sshp == *" $port "* ]] && continue
     [[ $proto == udp && $port == 68 ]] && continue                      # DHCP-клиент
     [[ $dp == *" $port/$proto "* || $name == docker-proxy ]] && continue # порты Docker проверяются отдельно
     audit_port_expected "$port" "$proto" && continue
-    if ufw_is_active && ! audit_ufw_allows "$port" "$proto"; then continue; fi   # слушает, но закрыт UFW
+    if (( ufw_active )) && ! audit_ufw_allows "$port" "$proto" "$rules"; then continue; fi   # слушает, но закрыт UFW
     audit_issue "port:$port/$proto" ports medium "Порт $port/$proto ($name) доступен снаружи" "Закрой в UFW или отметь порт как ожидаемый (принять риск)" fn:menu_ufw
     found=1
-  done < <(audit_listen_list)
+  done <<<"$listeners"
   if (( ! found )); then audit_ok ports_ok ports "Лишних открытых портов нет"; fi
 }
 
@@ -7634,15 +7675,15 @@ menu_logs() {
                 from="$(date -d "$first - 2 minutes" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 until="$(date -d "$first + 1 minute" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 if [[ $source == Docker || $source == Remnanode ]]; then
-                  docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
                 elif [[ $source == SSH ]]; then
-                  journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ $unit == kernel ]]; then
-                  journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ -n $unit ]]; then
-                  journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 else
-                  journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 fi
                 pause
               else warn "Некорректный номер группы."; pause; fi ;;
@@ -7671,25 +7712,29 @@ menu_logs() {
 # ══════════════════════════ Панель статусов и обзор системы ══════════════════════════
 
 status_panel() {
-  local s ports pass txt
+  local s ports pass txt ssh_data
 
   if cmd_exists sshd; then
-    s="$(sshd_effective permitrootlogin)"
-    ports="$(detect_ssh_ports)"
-    pass="$(sshd_effective passwordauthentication)"
+    ssh_data="$(sshd_snapshot)" || ssh_data=""
+    s="$(sshd_effective permitrootlogin "$ssh_data")"
+    ports="$(detect_ssh_ports "$ssh_data")"
+    pass="$(sshd_effective passwordauthentication "$ssh_data")"
     if [[ $pass == yes ]]; then pass=да; elif [[ $pass == no ]]; then pass=нет; else pass="?"; fi
-    txt="порт ${ports} · пароль: ${pass}"
+    txt="порт ${ports:-?} · пароль: ${pass}"
     if [[ $s == no ]]; then printf '  %-10s %s\n' "SSH" "$(badge ok "root запрещён · $txt")"
-    else printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"; fi
+    elif [[ -n $s ]]; then printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"
+    else printf '  %-10s %s\n' "SSH" "$(badge warn "конфигурация недоступна")"; fi
   else
     printf '  %-10s %s\n' "SSH" "$(badge off 'sshd не найден')"
   fi
 
+  local public6=0
+  ipv6_has_public && public6=1
   if ipv6_is_disabled; then
     printf '  %-10s %s\n' "IPv6" "$(badge ok 'выключен')"
-  elif ipv6_has_public && ipv6_has_default_route; then
+  elif (( public6 )) && ipv6_has_default_route; then
     printf '  %-10s %s\n' "IPv6" "$(badge ok 'публичный адрес и маршрут есть')"
-  elif ipv6_has_public; then
+  elif (( public6 )); then
     printf '  %-10s %s\n' "IPv6" "$(badge warn 'адрес есть, маршрута нет')"
   else
     printf '  %-10s %s\n' "IPv6" "$(badge warn 'включён, публичный адрес не найден')"

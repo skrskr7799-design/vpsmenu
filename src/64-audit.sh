@@ -148,7 +148,9 @@ audit_docker_inspect() { # «имя|privileged|монтирования|сеть
 }
 
 audit_ufw_allows() { # audit_ufw_allows ПОРТ ПРОТОКОЛ — есть ли в UFW правило «разрешить всем» для порта
-  ufw_c status 2>/dev/null | sed 's/ (v6)//g' | awk -v port="$1" -v proto="$2" '
+  local rules
+  if [[ ${3+x} ]]; then rules=$3; else rules="$(ufw_c status 2>/dev/null)" || return 1; fi
+  sed 's/ (v6)//g' <<<"$rules" | awk -v port="$1" -v proto="$2" '
     {
       spec = $1
       if (spec == "Anywhere") next
@@ -305,19 +307,24 @@ audit_check_sudo() {
 }
 
 audit_check_ports() {
-  local proto port name sshp dp found=0
+  local proto port name sshp dp found=0 ufw_active=0 rules="" listeners
   sshp=" $(detect_ssh_ports) "
   dp=" $(audit_docker_published | awk '{print $2}' | tr '\n' ' ') "
+  if ufw_is_active; then
+    ufw_active=1
+    rules="$(ufw_c status 2>/dev/null)" || { audit_skip ports_ok ports "Не удалось получить правила UFW"; return 0; }
+  fi
+  listeners="$(audit_listen_list)" || { audit_skip ports_ok ports "Список слушающих портов недоступен"; return 0; }
   while read -r proto port name; do
     [[ -n $proto ]] || continue
     [[ $sshp == *" $port "* ]] && continue
     [[ $proto == udp && $port == 68 ]] && continue                      # DHCP-клиент
     [[ $dp == *" $port/$proto "* || $name == docker-proxy ]] && continue # порты Docker проверяются отдельно
     audit_port_expected "$port" "$proto" && continue
-    if ufw_is_active && ! audit_ufw_allows "$port" "$proto"; then continue; fi   # слушает, но закрыт UFW
+    if (( ufw_active )) && ! audit_ufw_allows "$port" "$proto" "$rules"; then continue; fi   # слушает, но закрыт UFW
     audit_issue "port:$port/$proto" ports medium "Порт $port/$proto ($name) доступен снаружи" "Закрой в UFW или отметь порт как ожидаемый (принять риск)" fn:menu_ufw
     found=1
-  done < <(audit_listen_list)
+  done <<<"$listeners"
   if (( ! found )); then audit_ok ports_ok ports "Лишних открытых портов нет"; fi
 }
 

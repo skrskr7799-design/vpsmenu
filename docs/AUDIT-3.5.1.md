@@ -68,3 +68,7 @@ Validate nftables configuration, propagate reload failures; restore Fail2ban con
 ## A3 pass 4 — persistence and operation coordination
 
 Atomic locked config/state writes, literal values, private backup creation and whitespace-safe retention; shared Remnanode/watchdog lock for start/stop/restart/update/restore; staged restore with regular-file/directory restriction and Compose checks before and after copying; CLI status propagation and wizard failure reporting. Existing files outside archive are preserved. Restore is not a fully atomic directory transaction: failed copies can leave partial changes and require backup recovery. Live bind mounts, full VM tests and complete module command inventory remain open. Owner-deferred updater trust changes are not made.
+
+## A4 pass 1 — performance
+
+See docs/PERFORMANCE.md. Changes reduce repeated read-only queries and eliminate the deliberate CPU sampling delay on warm Dashboard refresh. CI smoke benchmark added; representative VPS measurements and remaining profiling are open.

@@ -1,25 +1,29 @@
 # ══════════════════════════ Панель статусов и обзор системы ══════════════════════════
 
 status_panel() {
-  local s ports pass txt
+  local s ports pass txt ssh_data
 
   if cmd_exists sshd; then
-    s="$(sshd_effective permitrootlogin)"
-    ports="$(detect_ssh_ports)"
-    pass="$(sshd_effective passwordauthentication)"
+    ssh_data="$(sshd_snapshot)" || ssh_data=""
+    s="$(sshd_effective permitrootlogin "$ssh_data")"
+    ports="$(detect_ssh_ports "$ssh_data")"
+    pass="$(sshd_effective passwordauthentication "$ssh_data")"
     if [[ $pass == yes ]]; then pass=да; elif [[ $pass == no ]]; then pass=нет; else pass="?"; fi
-    txt="порт ${ports} · пароль: ${pass}"
+    txt="порт ${ports:-?} · пароль: ${pass}"
     if [[ $s == no ]]; then printf '  %-10s %s\n' "SSH" "$(badge ok "root запрещён · $txt")"
-    else printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"; fi
+    elif [[ -n $s ]]; then printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"
+    else printf '  %-10s %s\n' "SSH" "$(badge warn "конфигурация недоступна")"; fi
   else
     printf '  %-10s %s\n' "SSH" "$(badge off 'sshd не найден')"
   fi
 
+  local public6=0
+  ipv6_has_public && public6=1
   if ipv6_is_disabled; then
     printf '  %-10s %s\n' "IPv6" "$(badge ok 'выключен')"
-  elif ipv6_has_public && ipv6_has_default_route; then
+  elif (( public6 )) && ipv6_has_default_route; then
     printf '  %-10s %s\n' "IPv6" "$(badge ok 'публичный адрес и маршрут есть')"
-  elif ipv6_has_public; then
+  elif (( public6 )); then
     printf '  %-10s %s\n' "IPv6" "$(badge warn 'адрес есть, маршрута нет')"
   else
     printf '  %-10s %s\n' "IPv6" "$(badge warn 'включён, публичный адрес не найден')"
