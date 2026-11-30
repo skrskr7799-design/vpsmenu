@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 SCRIPT = r'''
 source ./vpsmenu.sh
+set -e
 clear() { :; }
 UI_HOST=very-long-hostname-for-layout-testing.example.invalid
 OS_PRETTY="Ubuntu 24.04 LTS"
@@ -69,6 +70,7 @@ for width in (24, 32, 48, 64, 78):
             assert bool(SGR.search(output)) == color, (width, color, output)
             plain = SGR.sub("", output)
             assert f"WIDTH={width} KEYS=1 16 0" in plain, plain
+            assert "bad array subscript" not in plain, plain
             for line in plain.splitlines():
                 assert len(line) <= width, (width, line)
 print("PTY layout: 10 cases OK")

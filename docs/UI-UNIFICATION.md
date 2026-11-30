@@ -19,3 +19,7 @@ Dashboard container rows and navigation hints, Service Manager list/filter, inte
 ## A8.5–A8.6
 
 Completed remaining storage cleanup/list rows, network ping presentation and main menu/pause/navigation hints. Fixed ShellCheck SC1087 for color variables followed by brackets and updated profile result regression for new layout. Added real pseudo-terminal rendering tests at 24/32/48/64/78 columns with colors and NO_COLOR; validates dimensions and registered menu keys, not actual interactive keystrokes. No changes to confirmation logic or system operations. Earlier functional and lint failures addressed in source, pending new CI. Automated coverage is not visual acceptance on physical/mobile SSH clients. External outputs remain unmodified; arbitrary Unicode cell widths not guaranteed. A9 final verification next.
+
+## A9.1 regression
+
+The first PTY CI run failed: stdout was a terminal but stdin was redirected, and tput reported its fallback size. A top-level header also indexed the breadcrumb array with an empty caller. Capture stdout through a dedicated fd and use stty size, retaining tput fallback for non-TTY output; skip empty stack entries and guard the caller. Keep the redirected-stdin PTY fixture; fail on shell errors. New CI pending.

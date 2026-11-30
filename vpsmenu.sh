@@ -154,13 +154,19 @@ hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
-  local cols
-  cols="$(tput cols 2>/dev/null || echo 80)"
+  local cols="" size
+  # fd 3 captures stdout before command substitution changes fd 1.
+  if [[ -t 3 ]] && size="$(stty size <&3 2>/dev/null)"; then
+    cols="${size##* }"
+  fi
+  if [[ ! $cols =~ ^[1-9][0-9]{0,3}$ ]]; then
+    cols="$(tput cols 2>/dev/null || echo 80)"
+  fi
   [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
   UI_W=$(( cols > 78 ? 78 : cols ))
   if (( UI_W < 24 )); then UI_W=24; fi
   if (( cols < 64 )); then UI_COMPACT=1; else UI_COMPACT=0; fi
-}
+} 3>&1
 
 trap ui_refresh_size WINCH
 
@@ -410,13 +416,14 @@ header() { # header "Название экрана"
 
   # путь по вложенным меню берём из стека вызовов
   for (( i = ${#FUNCNAME[@]} - 1; i >= 1; i-- )); do
-    fn=${FUNCNAME[$i]}
+    fn=${FUNCNAME[$i]:-}
+    [[ -n $fn ]] || continue
     t=${MENU_TITLES[$fn]:-}
     if [[ -n $t ]]; then path+=" ${C_DIM}›${C_RESET} $t"; lastmenu=$t; fi
   done
   leaf="${title#[0-9]*. }"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
-  if [[ -n ${MENU_TITLES[$caller]:-} || $caller == main_menu || -z $leaf ]]; then leaf=""; fi
+  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
   ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
   hr

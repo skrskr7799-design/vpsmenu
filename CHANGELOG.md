@@ -1,4 +1,6 @@
-## 3.5.1 — Cosmetic UI Update
+## 3.5.1 — Reliability, diagnostics and UI unification
+
+- Final verification: detect terminal width from the output TTY even when stdin is redirected; guard empty breadcrumb context. PTY tests detect rendering errors.
 
 - A8.5–A8.6: remaining storage/network rows, navigation hints and PTY layout regression coverage; fix profile fixture and ANSI interpolation lint.
 
@@ -42,7 +44,7 @@
 
 - Reliability pass: stop swap removal on failed deactivation, preserve stopped containers during safe Docker cleanup, require a pre-restore backup, report partial profiles and unavailable dashboard data.
 
-- UI-only release: no system commands, configuration logic, security checks, module behavior, or menu actions intentionally changed.
+- Initial cosmetic work preserved menu keys and behavior; subsequent reliability, compatibility and diagnostic changes are listed above.
 - Improved layout resilience on narrow terminals by lowering the UI width floor from 40 to 24 columns.
 - Unified pause prompt wording for interactive and non-interactive use.
 - Preserve the locale-independent ASCII `delete` confirmation for account removal; test cancellation and confirmed deletion.

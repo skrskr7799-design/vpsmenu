@@ -1,0 +1,24 @@
+# VPSMenu 3.5.1 — A9 final verification
+
+Status: IN PROGRESS. No merge or GitHub release authorized by this audit.
+
+## Baseline
+
+- Main: f1230ed68375fe68189e8a304f3513756430d726 (3.5.0).
+- Reviewed baseline: fa2b2cef1fcd0537bb01a387043d36da2f3ed7c8; 70 commits ahead, 0 behind, 66 changed files (compare API).
+- Lint at baseline: success, run 46423016627.
+- Functional CI at baseline: failure, run 46423016669, all five environments. Unit/NetBird/Storage/Log suites passed in inspected Ubuntu 22.04 job, but PTY regression failed.
+- A9.1 fix: derive width from stdout TTY when stdin redirected; guard empty breadcrumb keys; retain strict PTY width checks. Reconcile release name and remove misleading UI-only changelog claim.
+- New CI pending; do not mark passed until exact candidate SHA is verified.
+
+## Release gates
+
+1. Build artifact matches sorted src files; syntax and ShellCheck.
+2. Functional CI green on Ubuntu 22.04/24.04 runners and Debian 12/13, Ubuntu 26.04 containers.
+3. Recheck diagnostic fact producers, correlation, fixed action routes and history privacy; baseline source review shows keys consistent and route names match.
+4. Review outstanding audit findings and owner-accepted exceptions in AUDIT-3.5.1.md. Do not reintroduce deferred scope without agreement.
+5. Review README/CHANGELOG, CLI contracts, backup/restore, watchdog, failure handling, and benchmark evidence.
+6. Real VM/SSH acceptance in VM-ACCEPTANCE.md remains NOT RUN. New OS support remains candidate, no claim of remote SSH/firewall or end-to-end Xray verification.
+7. Obtain owner approval before main merge; no tags or GitHub Release required.
+
+This document records evidence, not a guarantee of absence of defects. New feature work is frozen for A9.
