@@ -254,7 +254,12 @@ dash_security() { # dash_security [force]
   else
     ui_line off "Обновления: данные недоступны"
   fi
-  if [[ -f /var/run/reboot-required ]]; then ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)"; fi
+  local reboot_rc=0
+  reboot_state /var/run/reboot-required "$OS_ID" || reboot_rc=$?
+  case $reboot_rc in
+    0) ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)" ;;
+    2) if [[ $OS_ID == debian ]]; then ui_line off "Перезагрузка: маркер отсутствует, необходимость не подтверждена"; fi ;;
+  esac
 }
 
 dash_render() { # dash_render [force] — выводит весь экран один раз

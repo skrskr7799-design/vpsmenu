@@ -44,6 +44,7 @@ user_set_sudo() {
   status="$(user_sudo_status "$name")"
   groups="$(id -nG "$name" 2>/dev/null || true)"
   if [[ $status != yes ]]; then
+    ensure_sudo || return 1
     group="$(user_sudo_group)"
     if ! getent group "$group" >/dev/null 2>&1; then err "Группа $group не найдена."; return 1; fi
     if usermod -aG "$group" "$name"; then

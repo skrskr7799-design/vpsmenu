@@ -591,22 +591,49 @@ os_apt_endpoint() {
   esac
 }
 
-os_pretty_init() { os_read || true; }
+os_pretty_init() { os_read /etc/os-release || true; }
+
+host_missing_commands() {
+  local tool
+  for tool in apt-get dpkg-query systemctl flock timeout ip ss awk sed grep find sort tar gzip df du; do
+    if ! cmd_exists "$tool"; then printf '%s\n' "$tool"; fi
+  done
+  return 0
+}
+
+ensure_sudo() {
+  if ! cmd_exists sudo; then
+    info "sudo отсутствует — устанавливаю пакет sudo."
+    apt_install sudo || return 1
+  fi
+  cmd_exists sudo && getent group sudo >/dev/null 2>&1 || {
+    err "sudo или группа sudo недоступны."; return 1
+  }
+}
+
+reboot_state() { # 0 required, 1 no marker on Ubuntu, 2 unknown
+  local marker=${1:-/var/run/reboot-required} distro=${2:-$OS_ID}
+  [[ ! -f $marker ]] || return 0
+  [[ $distro == ubuntu ]] && return 1
+  return 2
+}
 
 check_os() {
-  local support=0
-  os_read || true
+  local support=0 missing
+  os_read /etc/os-release || true
   os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
-  if ! cmd_exists apt-get || ! cmd_exists dpkg-query; then
-    err "Для системных операций требуются APT и dpkg."
+  missing="$(host_missing_commands)"
+  if [[ -n $missing ]]; then
+    err "Отсутствуют обязательные системные команды: ${missing//$'\n'/, }"
+    hint "На минимальном образе установи недостающие базовые пакеты (iproute2, util-linux, coreutils и др.)."
     exit 1
   fi
   case $support in
-    1) hint "$OS_PRETTY — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    1) hint "$OS_PRETTY (${OS_CODENAME:-?}) — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
     2) warn "Совместимость с $OS_PRETTY не подтверждена."
        confirm "Продолжить на свой риск?" N || exit 1 ;;
   esac
@@ -762,6 +789,8 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   if [[ $user == root ]]; then err "root — не новый пользователь."; return 1; fi
   if [[ ! $user =~ $USERNAME_RE ]]; then err "Недопустимое имя пользователя: $user"; return 1; fi
 
+  ensure_sudo || return 1
+  if ! cmd_exists adduser; then apt_install adduser || return 1; fi
   step "Создание пользователя"
   if id "$user" >/dev/null 2>&1; then
     warn "Пользователь '$user' уже существует — создание пропущено."
@@ -773,7 +802,7 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   fi
 
   local pst
-  pst="$(passwd -S "$user" 2>/dev/null | awk '{print $2}')"
+  pst="$(LC_ALL=C passwd -S "$user" 2>/dev/null | awk '{print $2}')"
   if [[ $pst != P ]]; then
     warn "У '$user' не задан пароль (статус: ${pst:-?}); для sudo он обычно нужен."
     if confirm "Задать пароль сейчас?" Y; then passwd "$user"; fi
@@ -793,11 +822,11 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   step "Проверка"
   id "$user"
   echo "  groups: $(groups "$user")"
-  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; fi
-  if grep -q 'may run the following' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then
+  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
+  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
     ok "sudoers подтверждает права sudo."
   else
-    warn "sudoers не показывает прав sudo для '$user' — проверь /etc/sudoers."
+    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
   fi
 
   local home grp do_copy=0
@@ -1010,6 +1039,7 @@ user_set_sudo() {
   status="$(user_sudo_status "$name")"
   groups="$(id -nG "$name" 2>/dev/null || true)"
   if [[ $status != yes ]]; then
+    ensure_sudo || return 1
     group="$(user_sudo_group)"
     if ! getent group "$group" >/dev/null 2>&1; then err "Группа $group не найдена."; return 1; fi
     if usermod -aG "$group" "$name"; then
@@ -2260,6 +2290,7 @@ f2b_install_apply() {
     apt_install fail2ban python3-systemd || return 1
     ok "fail2ban установлен."
   fi
+  if ! is_pkg_installed python3-systemd; then apt_install python3-systemd || return 1; fi
   if ! service_enabled fail2ban; then
     systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
     ok "Автозапуск включён."
@@ -2276,7 +2307,12 @@ f2b_install_apply() {
 }
 
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
-  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out
+  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
+  local -a jail_ports=()
+  read -r -a jail_ports <<<"${port//,/ }"
+  (( ${#jail_ports[@]} > 0 )) || return 1
+  for p in "${jail_ports[@]}"; do valid_port "$p" || { err "Недопустимый SSH-порт: $p"; return 1; }; done
+  install -d -m 0755 "$(dirname "$F2B_JAIL")" || return 1
   if [[ -f $F2B_JAIL ]]; then
     bak="${F2B_JAIL}.bak.$(date +%Y%m%d-%H%M%S)"
     cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
@@ -3367,7 +3403,7 @@ sys_update_run() {
     err "apt upgrade завершился с ошибкой."; return 1
   fi
   step "apt autoremove"
-  apt_run autoremove -y -q
+  apt_run autoremove -y -q || { err "Обновление выполнено, но autoremove завершился ошибкой."; return 1; }
   ok "Система обновлена."
 }
 
@@ -3384,7 +3420,7 @@ tz_ntp_apply() { # tz_ntp_apply ЧАСОВОЙ_ПОЯС (пусто — не м�
   step "Синхронизация времени (NTP)"
   if is_pkg_installed chrony; then
     info "Используется chrony — синхронизация идёт через него."
-    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1
+    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1 || { err "Не удалось запустить chrony."; return 1; }
   elif timedatectl set-ntp true 2>/dev/null; then
     ok "NTP включён."
   else
@@ -3482,18 +3518,18 @@ autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
   if [[ -f $f ]] && grep -q 'Unattended-Upgrade "1"' "$f"; then
     ok "Автообновления уже включены."
   else
-    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f"
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f" || return 1
     ok "Автообновления включены. Набор обновлений определяется настройками Allowed-Origins/Origins-Pattern."
   fi
   if ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
     err "Не удалось включить таймеры APT."; return 1
   fi
   if [[ $reboot == 1 ]]; then
-    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf"
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf" || return 1
     ok "Автоперезагрузка включена (04:00)."
   else
-    rm -f "$rf"
-    info "Автоперезагрузка выключена — перезагружай вручную, когда пишет «Требуется перезагрузка»."
+    printf 'Unattended-Upgrade::Automatic-Reboot "false";\n' >"$rf" || return 1
+    info "Автоперезагрузка отключена в конфигурации VPSMenu; учитывай другие настройки APT."
   fi
 }
 
@@ -3798,7 +3834,7 @@ mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
   local entry label url code t res apt_endpoint
-  apt_endpoint="$(os_apt_endpoint)" || apt_endpoint=""
+  apt_endpoint="$(os_apt_endpoint "$OS_ID")" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \
@@ -4438,7 +4474,7 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0 user_failed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
@@ -4450,10 +4486,15 @@ mod_wizard() {
       s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
+    if (( user_failed )) && [[ $fn == mod_ssh_disable_root || $fn == mod_ssh_keys_only ]]; then
+      warn "Шаг пропущен: настройка администратора не завершилась успешно."
+      skipped=$((skipped + 1)); continue
+    fi
     if "$fn"; then
       completed=$((completed + 1))
     else
       failed=$((failed + 1))
+      [[ $fn != mod_user_create ]] || user_failed=1
       warn "Шаг завершился ошибкой."
       confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
     fi
@@ -4971,7 +5012,12 @@ dash_security() { # dash_security [force]
   else
     ui_line off "Обновления: данные недоступны"
   fi
-  if [[ -f /var/run/reboot-required ]]; then ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)"; fi
+  local reboot_rc=0
+  reboot_state /var/run/reboot-required "$OS_ID" || reboot_rc=$?
+  case $reboot_rc in
+    0) ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)" ;;
+    2) if [[ $OS_ID == debian ]]; then ui_line off "Перезагрузка: маркер отсутствует, необходимость не подтверждена"; fi ;;
+  esac
 }
 
 dash_render() { # dash_render [force] — выводит весь экран один раз
@@ -5827,8 +5873,10 @@ audit_check_updates() {
 audit_check_reboot() {
   if [[ -f $AUDIT_REBOOT_FLAG ]]; then
     audit_issue reboot system low "Нужна перезагрузка (обновлены ядро или библиотеки)" "Перезагрузи сервер в удобное время" fn:reboot_prompt
+  elif [[ $OS_ID == debian ]]; then
+    audit_skip reboot system "Маркер перезагрузки отсутствует; на Debian это не подтверждает актуальность ядра"
   else
-    audit_ok reboot system "Перезагрузка не требуется"
+    audit_ok reboot system "Маркер необходимости перезагрузки отсутствует"
   fi
 }
 

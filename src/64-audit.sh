@@ -388,8 +388,10 @@ audit_check_updates() {
 audit_check_reboot() {
   if [[ -f $AUDIT_REBOOT_FLAG ]]; then
     audit_issue reboot system low "Нужна перезагрузка (обновлены ядро или библиотеки)" "Перезагрузи сервер в удобное время" fn:reboot_prompt
+  elif [[ $OS_ID == debian ]]; then
+    audit_skip reboot system "Маркер перезагрузки отсутствует; на Debian это не подтверждает актуальность ядра"
   else
-    audit_ok reboot system "Перезагрузка не требуется"
+    audit_ok reboot system "Маркер необходимости перезагрузки отсутствует"
   fi
 }
 

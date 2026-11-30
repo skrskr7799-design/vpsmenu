@@ -85,7 +85,7 @@ mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
   local entry label url code t res apt_endpoint
-  apt_endpoint="$(os_apt_endpoint)" || apt_endpoint=""
+  apt_endpoint="$(os_apt_endpoint "$OS_ID")" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \

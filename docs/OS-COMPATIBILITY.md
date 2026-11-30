@@ -21,3 +21,7 @@ Container tests verify parsing, stubs, build, GNU tools and package availability
 - Profiles/wizard: exercise fresh host and partial failures.
 
 Next: minimal image preflight, sudo package handling, apt/reboot semantics, systemd/SSH integration test plan, real VM acceptance. No change to updater or third-party trust model.
+
+## A5.2 — minimal images and operational preflight
+
+A5.1 CI passed all five jobs (Ubuntu 22.04/24.04 runners, Debian 12/13 and Ubuntu 26.04 containers). Lint found three OS helper warnings, addressed here. Added mandatory command discovery before interactive operations; optional sudo/adduser installation only on administrator setup, sudoers postcondition, Fail2ban journal dependency and port validation, APT/timer and NTP failure reporting, Debian reboot-marker uncertainty, wizard dependency gate after failed administrator creation. User home-path threat-model deferral remains unchanged. No real SSH reconnect or firewall/systemd VM verification yet; sudo and command preflight are mocked in CI. Debian reboot detection is deliberately unknown without a marker rather than a guarantee.

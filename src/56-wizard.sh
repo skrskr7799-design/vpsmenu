@@ -25,7 +25,7 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0 user_failed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
@@ -37,10 +37,15 @@ mod_wizard() {
       s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
+    if (( user_failed )) && [[ $fn == mod_ssh_disable_root || $fn == mod_ssh_keys_only ]]; then
+      warn "Шаг пропущен: настройка администратора не завершилась успешно."
+      skipped=$((skipped + 1)); continue
+    fi
     if "$fn"; then
       completed=$((completed + 1))
     else
       failed=$((failed + 1))
+      [[ $fn != mod_user_create ]] || user_failed=1
       warn "Шаг завершился ошибкой."
       confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
     fi

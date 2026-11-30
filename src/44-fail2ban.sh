@@ -192,6 +192,7 @@ f2b_install_apply() {
     apt_install fail2ban python3-systemd || return 1
     ok "fail2ban установлен."
   fi
+  if ! is_pkg_installed python3-systemd; then apt_install python3-systemd || return 1; fi
   if ! service_enabled fail2ban; then
     systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
     ok "Автозапуск включён."
@@ -208,7 +209,12 @@ f2b_install_apply() {
 }
 
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
-  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out
+  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
+  local -a jail_ports=()
+  read -r -a jail_ports <<<"${port//,/ }"
+  (( ${#jail_ports[@]} > 0 )) || return 1
+  for p in "${jail_ports[@]}"; do valid_port "$p" || { err "Недопустимый SSH-порт: $p"; return 1; }; done
+  install -d -m 0755 "$(dirname "$F2B_JAIL")" || return 1
   if [[ -f $F2B_JAIL ]]; then
     bak="${F2B_JAIL}.bak.$(date +%Y%m%d-%H%M%S)"
     cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }

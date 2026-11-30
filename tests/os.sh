@@ -42,5 +42,29 @@ EOF
 )"
 [[ $stats == '3 2' ]] || fail "APT security stats: $stats"
 [[ $(apt_security_stats </dev/null) == '0 0' ]] || fail "empty simulation"
-os_read || fail "host os-release"
+# Reboot marker is positive evidence, but its absence is not sufficient on Debian.
+touch "$TMP/reboot"
+reboot_state "$TMP/reboot" debian || fail "reboot marker"
+rm -f "$TMP/reboot"
+reboot_state "$TMP/reboot" debian; [[ $? == 2 ]] || fail "Debian reboot unknown"
+reboot_state "$TMP/reboot" ubuntu; [[ $? == 1 ]] || fail "Ubuntu marker absent"
+# Simulate minimal image without sudo; installation is mocked, never runs apt.
+(
+  installed=0
+  cmd_exists() { [[ $1 != sudo || $installed == 1 ]]; }
+  getent() { [[ $* == "group sudo" && $installed == 1 ]]; }
+  apt_install() { [[ $* == sudo ]] || return 1; installed=1; }
+  ensure_sudo || fail "sudo bootstrap"
+  [[ $installed == 1 ]] || fail "sudo not installed"
+) || fail "sudo fixture"
+(
+  cmd_exists() { [[ $1 != sudo ]]; }
+  apt_install() { return 1; }
+  if ensure_sudo; then fail "failed sudo install accepted"; fi
+) || fail "sudo failure fixture"
+(
+  cmd_exists() { [[ $1 != ip && $1 != flock ]]; }
+  [[ $(host_missing_commands) == $'flock\nip' ]] || fail "missing tool detection"
+) || fail "preflight fixture"
+os_read /etc/os-release || fail "host os-release"
 echo "OS tests: OK (host $OS_ID $OS_VERSION)"

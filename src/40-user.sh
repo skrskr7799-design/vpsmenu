@@ -18,6 +18,8 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   if [[ $user == root ]]; then err "root — не новый пользователь."; return 1; fi
   if [[ ! $user =~ $USERNAME_RE ]]; then err "Недопустимое имя пользователя: $user"; return 1; fi
 
+  ensure_sudo || return 1
+  if ! cmd_exists adduser; then apt_install adduser || return 1; fi
   step "Создание пользователя"
   if id "$user" >/dev/null 2>&1; then
     warn "Пользователь '$user' уже существует — создание пропущено."
@@ -29,7 +31,7 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   fi
 
   local pst
-  pst="$(passwd -S "$user" 2>/dev/null | awk '{print $2}')"
+  pst="$(LC_ALL=C passwd -S "$user" 2>/dev/null | awk '{print $2}')"
   if [[ $pst != P ]]; then
     warn "У '$user' не задан пароль (статус: ${pst:-?}); для sudo он обычно нужен."
     if confirm "Задать пароль сейчас?" Y; then passwd "$user"; fi
@@ -49,11 +51,11 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   step "Проверка"
   id "$user"
   echo "  groups: $(groups "$user")"
-  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; fi
-  if grep -q 'may run the following' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then
+  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
+  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
     ok "sudoers подтверждает права sudo."
   else
-    warn "sudoers не показывает прав sudo для '$user' — проверь /etc/sudoers."
+    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
   fi
 
   local home grp do_copy=0

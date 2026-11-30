@@ -99,22 +99,49 @@ os_apt_endpoint() {
   esac
 }
 
-os_pretty_init() { os_read || true; }
+os_pretty_init() { os_read /etc/os-release || true; }
+
+host_missing_commands() {
+  local tool
+  for tool in apt-get dpkg-query systemctl flock timeout ip ss awk sed grep find sort tar gzip df du; do
+    if ! cmd_exists "$tool"; then printf '%s\n' "$tool"; fi
+  done
+  return 0
+}
+
+ensure_sudo() {
+  if ! cmd_exists sudo; then
+    info "sudo отсутствует — устанавливаю пакет sudo."
+    apt_install sudo || return 1
+  fi
+  cmd_exists sudo && getent group sudo >/dev/null 2>&1 || {
+    err "sudo или группа sudo недоступны."; return 1
+  }
+}
+
+reboot_state() { # 0 required, 1 no marker on Ubuntu, 2 unknown
+  local marker=${1:-/var/run/reboot-required} distro=${2:-$OS_ID}
+  [[ ! -f $marker ]] || return 0
+  [[ $distro == ubuntu ]] && return 1
+  return 2
+}
 
 check_os() {
-  local support=0
-  os_read || true
+  local support=0 missing
+  os_read /etc/os-release || true
   os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
-  if ! cmd_exists apt-get || ! cmd_exists dpkg-query; then
-    err "Для системных операций требуются APT и dpkg."
+  missing="$(host_missing_commands)"
+  if [[ -n $missing ]]; then
+    err "Отсутствуют обязательные системные команды: ${missing//$'\n'/, }"
+    hint "На минимальном образе установи недостающие базовые пакеты (iproute2, util-linux, coreutils и др.)."
     exit 1
   fi
   case $support in
-    1) hint "$OS_PRETTY — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    1) hint "$OS_PRETTY (${OS_CODENAME:-?}) — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
     2) warn "Совместимость с $OS_PRETTY не подтверждена."
        confirm "Продолжить на свой риск?" N || exit 1 ;;
   esac

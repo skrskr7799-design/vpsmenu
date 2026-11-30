@@ -182,7 +182,7 @@ sys_update_run() {
     err "apt upgrade завершился с ошибкой."; return 1
   fi
   step "apt autoremove"
-  apt_run autoremove -y -q
+  apt_run autoremove -y -q || { err "Обновление выполнено, но autoremove завершился ошибкой."; return 1; }
   ok "Система обновлена."
 }
 
@@ -199,7 +199,7 @@ tz_ntp_apply() { # tz_ntp_apply ЧАСОВОЙ_ПОЯС (пусто — не м�
   step "Синхронизация времени (NTP)"
   if is_pkg_installed chrony; then
     info "Используется chrony — синхронизация идёт через него."
-    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1
+    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1 || { err "Не удалось запустить chrony."; return 1; }
   elif timedatectl set-ntp true 2>/dev/null; then
     ok "NTP включён."
   else
@@ -297,17 +297,17 @@ autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
   if [[ -f $f ]] && grep -q 'Unattended-Upgrade "1"' "$f"; then
     ok "Автообновления уже включены."
   else
-    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f"
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f" || return 1
     ok "Автообновления включены. Набор обновлений определяется настройками Allowed-Origins/Origins-Pattern."
   fi
   if ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
     err "Не удалось включить таймеры APT."; return 1
   fi
   if [[ $reboot == 1 ]]; then
-    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf"
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf" || return 1
     ok "Автоперезагрузка включена (04:00)."
   else
-    rm -f "$rf"
-    info "Автоперезагрузка выключена — перезагружай вручную, когда пишет «Требуется перезагрузка»."
+    printf 'Unattended-Upgrade::Automatic-Reboot "false";\n' >"$rf" || return 1
+    info "Автоперезагрузка отключена в конфигурации VPSMenu; учитывай другие настройки APT."
   fi
 }
