@@ -37,11 +37,26 @@ mod_bbr() {
   pause
 }
 
-swap_remove() {
-  swapoff "$SWAPFILE" 2>/dev/null
-  sed -i "\|^${SWAPFILE}[[:space:]]|d" /etc/fstab
-  rm -f "$SWAPFILE" "$SWAP_SYSCTL"
+swap_remove_apply() { # explicit paths for isolated tests
+  local file=$1 fstab=$2 sysctl_file=$3 active
+  if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)"; then
+    err "Не удалось проверить активную подкачку — удаление отменено."; return 1
+  fi
+  if grep -Fxq -- "$file" <<<"$active"; then
+    if ! swapoff "$file"; then err "Не удалось отключить swap. Файлы не изменены."; return 1; fi
+    if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)" || grep -Fxq -- "$file" <<<"$active"; then
+      err "Отключение swap не подтверждено. Файлы не изменены."; return 1
+    fi
+  fi
+  if ! sed -i "\|^[[:space:]]*$file[[:space:]]|d" "$fstab"; then
+    err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
+  fi
+  if ! rm -f -- "$file" "$sysctl_file"; then
+    err "Не удалось удалить все файлы swap."; return 1
+  fi
 }
+
+swap_remove() { swap_remove_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL"; }
 
 mod_swap() {
   header "Swap (файл подкачки)"
@@ -59,7 +74,7 @@ mod_swap() {
     if [[ $active == *"$SWAPFILE"* ]]; then
       ok "Swap уже настроен ($SWAPFILE)."
       if confirm "Удалить этот swap?" N; then
-        swap_remove && ok "Swap удалён."
+        if swap_remove; then ok "Swap удалён."; else pause; return 1; fi
       fi
     else
       info "Swap уже есть (создан не этим скриптом) — не трогаю."
@@ -70,7 +85,7 @@ mod_swap() {
   if [[ -e $SWAPFILE ]]; then
     warn "Файл $SWAPFILE уже существует, но не подключён."
     confirm "Удалить его и создать заново?" N || { info "Отменено."; pause; return 0; }
-    swap_remove
+    swap_remove || { pause; return 1; }
   fi
 
   local mem_mb def size

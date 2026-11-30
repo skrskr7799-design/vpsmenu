@@ -264,20 +264,36 @@ mod_remna_backup() {
   pause
 }
 
+remna_archive_paths_ok() {
+  local listing
+  listing="$(tar -tzf "$1" 2>/dev/null)" || return 1
+  [[ -n $listing ]] || return 1
+  awk '
+    $0 !~ /^opt\/remnanode(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ {bad=1}
+    END {exit bad ? 1 : 0}
+  ' <<<"$listing"
+}
+
+remna_restore_backup() {
+  local dir=$1
+  [[ -d $dir ]] || return 0
+  if ! backup_create prerestore-remnanode "$dir"; then
+    err "Не удалось сохранить текущее состояние — восстановление отменено."; return 1
+  fi
+  ok "Текущее состояние сохранено: $BACKUP_RESULT"
+}
+
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
   backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
-  local f=$BACKUP_PICKED listing
-  listing="$(tar -tzf "$f" 2>/dev/null)"
-  if [[ -z $listing ]] || grep -qv '^opt/remnanode' <<<"$listing"; then
+  local f=$BACKUP_PICKED
+  if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
     pause; return 1
   fi
   warn "Файлы в $REMNA_DIR будут перезаписаны содержимым архива."
   confirm "Восстановить из $(basename "$f")?" N || { info "Отменено."; pause; return 0; }
-  if [[ -d $REMNA_DIR ]]; then
-    if backup_create prerestore-remnanode "$REMNA_DIR"; then ok "Текущее состояние сохранено: $BACKUP_RESULT"; fi
-  fi
+  remna_restore_backup "$REMNA_DIR" || { pause; return 1; }
   if tar -xzf "$f" -C /; then
     ok "Файлы восстановлены."
     if cmd_exists docker && [[ -s $REMNA_COMPOSE ]] && remna_validate; then
@@ -286,7 +302,8 @@ mod_remna_restore() {
       fi
     fi
   else
-    err "Не удалось распаковать архив."
+    err "Не удалось распаковать архив. Возможны частичные изменения; используй сохранённый бэкап."
+    pause; return 1
   fi
   pause
 }

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Regression tests: system mutations use temporary files or stubs.
+# shellcheck disable=SC2034
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export VPSMENU_SOURCE_ONLY=1 NO_COLOR=1
+export VPSMENU_LOG_FILE="$TMP/log" VPSMENU_CONF_FILE="$TMP/conf" VPSMENU_BACKUP_DIR="$TMP/backups"
+export VPSMENU_STATE_DIR="$TMP/state" VPSMENU_PROFILE_DIR="$TMP/profiles"
+# shellcheck source=/dev/null
+source ./vpsmenu.sh
+fail() { echo "FAIL: $*" >&2; exit 1; }
+file="$TMP/swap"; fstab="$TMP/fstab"; sysctl_file="$TMP/swappiness"
+printf '%s none swap sw 0 0\n' "$file" >"$fstab"
+touch "$file" "$sysctl_file"
+active="$file"; failoff=1
+swapon() { printf '%s\n' "$active"; }
+swapoff() { (( failoff )) && return 1; active=""; }
+if swap_remove_apply "$file" "$fstab" "$sysctl_file"; then fail "swapoff failure accepted"; fi
+[[ -e $file && -e $sysctl_file ]] && grep -Fq "$file" "$fstab" || fail "swap files modified after failed swapoff"
+failoff=0
+swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
+[[ ! -e $file && ! -e $sysctl_file && ! -s $fstab ]] || fail "swap removal incomplete"
+calls="$TMP/docker.calls"; faildocker=0
+docker() { printf '%s\n' "$*" >>"$calls"; (( ! faildocker )); }
+docker_cleanup_apply safe || fail "safe Docker cleanup"
+[[ $(cat "$calls") == $'image prune -f\nbuilder prune -f' ]] || fail "unexpected Docker command"
+: >"$calls"; faildocker=1
+if docker_cleanup_apply safe; then fail "Docker failure ignored"; fi
+[[ $(cat "$calls") == "image prune -f" ]] || fail "cleanup continued after failure"
+tar() { printf '%s\n' "${LISTING:-opt/remnanode/docker-compose.yml}"; return "${TAR_RC:-0}"; }
+remna_archive_paths_ok dummy || fail "valid archive path"
+LISTING=opt/remnanode-other/file
+if remna_archive_paths_ok dummy; then fail "invalid sibling accepted"; fi
+LISTING=opt/remnanode/../other
+if remna_archive_paths_ok dummy; then fail "parent path accepted"; fi
+LISTING=opt/remnanode/file; TAR_RC=2
+if remna_archive_paths_ok dummy; then fail "tar failure accepted"; fi
+backup_create() { return 1; }
+if remna_restore_backup "$TMP"; then fail "backup failure accepted"; fi
+header() { :; }
+pause() { :; }
+confirm() { return 0; }
+reboot_prompt() { :; }
+profile_plan() { PLAN_IDS=(user root keys bbr); PLAN_TITLES=(user root keys bbr); }
+profile_step() { STEP_PAUSED=0; printf '%s\n' "$1" >>"$TMP/steps"; [[ $1 != user ]]; }
+if profile_apply >"$TMP/profile.out"; then fail "partial profile reported success"; fi
+[[ $(cat "$TMP/steps") == $'user\nbbr' ]] || fail "dependent SSH steps ran after user failure"
+grep -Fq 'ошибок: 1' "$TMP/profile.out" || fail "profile error count"
+cmd_exists() { return 0; }
+timeout() { return 124; }
+service_active() { return 1; }
+dash_security_refresh
+[[ -z $DASH_UPD_ALL && -z $DASH_SSH_FAILED ]] || fail "unavailable data reported as zero"
+echo "Reliability tests: OK"

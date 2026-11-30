@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Reliability pass: stop swap removal on failed deactivation, preserve stopped containers during safe Docker cleanup, require a pre-restore backup, report partial profiles and unavailable dashboard data.
+
 - UI-only release: no system commands, configuration logic, security checks, module behavior, or menu actions intentionally changed.
 - Improved layout resilience on narrow terminals by lowering the UI width floor from 40 to 24 columns.
 - Unified pause prompt wording for interactive and non-interactive use.

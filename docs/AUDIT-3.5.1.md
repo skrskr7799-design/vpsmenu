@@ -52,3 +52,7 @@ Keep Ubuntu 22.04/24.04; target Debian 12 and 13 with systemd, subject to real i
 ## Audit completeness gate
 
 This pass inspected module layout and command paths across the project, with focused source checks for findings above; it did not validate every command branch, perform runtime exploitation, run real OS benchmarks, or fully test failure injection. Before closing A1/A2, produce per-module inventory of privileged commands, inputs, side effects, preconditions, failure handling, verification/rollback and tests, including both CLI/TUI and profiles. Add isolated integration tests for high-risk operations and repeat CI. Keep release branch unchanged until review.
+
+## A3 pass 1 — implementation
+
+Initial fixes: SEC-02 swap removal, SEC-05 required restore backup and exact archive prefix, SEC-06 Docker cleanup, SEC-09 profile result reporting, SEC-10 Dashboard status. Archive staging/type validation, full SSH/firewall rollback, remaining diagnostic correctness and runtime VM verification remain open. No changes to owner-deferred items.

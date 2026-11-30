@@ -2254,23 +2254,33 @@ mod_docker_logrotate() {
   pause
 }
 
+docker_cleanup_apply() {
+  case $1 in
+    safe) docker image prune -f && docker builder prune -f ;;
+    deep) docker system prune -a -f ;;
+    *) return 1 ;;
+  esac
+}
+
 mod_docker_cleanup() {
   header "Docker: очистка места"
   if ! cmd_exists docker || ! service_active docker; then err "Docker не установлен или не запущен."; pause; return 1; fi
   docker system df
   echo
-  menu_item 1 "Безопасная: остановленные контейнеры, неиспользуемые сети, «висячие» образы, кэш сборки"
-  menu_item 2 "Глубокая: плюс ВСЕ образы, которые не используются контейнерами"
+  menu_item 1 "Безопасная: «висячие» образы и кэш сборки"
+  menu_item 2 "Глубокая: остановленные контейнеры, сети и неиспользуемые образы"
   menu_item 0 "Назад"
   echo; read_choice
   case $CHOICE in
     1)
-      warn "Тома (volumes) не затрагиваются."
-      if confirm "Выполнить безопасную очистку?" Y; then docker system prune -f; ok "Готово."; fi
+      warn "Контейнеры, сети и тома не удаляются."
+      confirm "Выполнить безопасную очистку?" N || return 0
+      if docker_cleanup_apply safe; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     2)
-      warn "Удалятся все образы, не привязанные к существующим контейнерам (в т.ч. образ остановленной ноды — он скачается заново)."
-      if confirm_word "Выполнить глубокую очистку?" "да"; then docker system prune -a -f; ok "Готово."; fi
+      warn "Удалятся остановленные контейнеры (включая их записываемые слои), неиспользуемые сети, образы и кэш. Тома не затрагиваются."
+      confirm_word "Выполнить глубокую очистку?" "да" || return 0
+      if docker_cleanup_apply deep; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     *) return 0 ;;
   esac
@@ -2648,20 +2658,36 @@ mod_remna_backup() {
   pause
 }
 
+remna_archive_paths_ok() {
+  local listing
+  listing="$(tar -tzf "$1" 2>/dev/null)" || return 1
+  [[ -n $listing ]] || return 1
+  awk '
+    $0 !~ /^opt\/remnanode(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ {bad=1}
+    END {exit bad ? 1 : 0}
+  ' <<<"$listing"
+}
+
+remna_restore_backup() {
+  local dir=$1
+  [[ -d $dir ]] || return 0
+  if ! backup_create prerestore-remnanode "$dir"; then
+    err "Не удалось сохранить текущее состояние — восстановление отменено."; return 1
+  fi
+  ok "Текущее состояние сохранено: $BACKUP_RESULT"
+}
+
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
   backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
-  local f=$BACKUP_PICKED listing
-  listing="$(tar -tzf "$f" 2>/dev/null)"
-  if [[ -z $listing ]] || grep -qv '^opt/remnanode' <<<"$listing"; then
+  local f=$BACKUP_PICKED
+  if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
     pause; return 1
   fi
   warn "Файлы в $REMNA_DIR будут перезаписаны содержимым архива."
   confirm "Восстановить из $(basename "$f")?" N || { info "Отменено."; pause; return 0; }
-  if [[ -d $REMNA_DIR ]]; then
-    if backup_create prerestore-remnanode "$REMNA_DIR"; then ok "Текущее состояние сохранено: $BACKUP_RESULT"; fi
-  fi
+  remna_restore_backup "$REMNA_DIR" || { pause; return 1; }
   if tar -xzf "$f" -C /; then
     ok "Файлы восстановлены."
     if cmd_exists docker && [[ -s $REMNA_COMPOSE ]] && remna_validate; then
@@ -2670,7 +2696,8 @@ mod_remna_restore() {
       fi
     fi
   else
-    err "Не удалось распаковать архив."
+    err "Не удалось распаковать архив. Возможны частичные изменения; используй сохранённый бэкап."
+    pause; return 1
   fi
   pause
 }
@@ -3024,11 +3051,26 @@ mod_bbr() {
   pause
 }
 
-swap_remove() {
-  swapoff "$SWAPFILE" 2>/dev/null
-  sed -i "\|^${SWAPFILE}[[:space:]]|d" /etc/fstab
-  rm -f "$SWAPFILE" "$SWAP_SYSCTL"
+swap_remove_apply() { # explicit paths for isolated tests
+  local file=$1 fstab=$2 sysctl_file=$3 active
+  if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)"; then
+    err "Не удалось проверить активную подкачку — удаление отменено."; return 1
+  fi
+  if grep -Fxq -- "$file" <<<"$active"; then
+    if ! swapoff "$file"; then err "Не удалось отключить swap. Файлы не изменены."; return 1; fi
+    if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)" || grep -Fxq -- "$file" <<<"$active"; then
+      err "Отключение swap не подтверждено. Файлы не изменены."; return 1
+    fi
+  fi
+  if ! sed -i "\|^[[:space:]]*$file[[:space:]]|d" "$fstab"; then
+    err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
+  fi
+  if ! rm -f -- "$file" "$sysctl_file"; then
+    err "Не удалось удалить все файлы swap."; return 1
+  fi
 }
+
+swap_remove() { swap_remove_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL"; }
 
 mod_swap() {
   header "Swap (файл подкачки)"
@@ -3046,7 +3088,7 @@ mod_swap() {
     if [[ $active == *"$SWAPFILE"* ]]; then
       ok "Swap уже настроен ($SWAPFILE)."
       if confirm "Удалить этот swap?" N; then
-        swap_remove && ok "Swap удалён."
+        if swap_remove; then ok "Swap удалён."; else pause; return 1; fi
       fi
     else
       info "Swap уже есть (создан не этим скриптом) — не трогаю."
@@ -3057,7 +3099,7 @@ mod_swap() {
   if [[ -e $SWAPFILE ]]; then
     warn "Файл $SWAPFILE уже существует, но не подключён."
     confirm "Удалить его и создать заново?" N || { info "Отменено."; pause; return 0; }
-    swap_remove
+    swap_remove || { pause; return 1; }
   fi
 
   local mem_mb def size
@@ -3887,10 +3929,10 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     update)    sys_update_run ;;
     tz)        tz_ntp_apply "${P[TIMEZONE]}" ;;
     user)      profile_step_user ;;
-    root)      mod_ssh_disable_root; STEP_PAUSED=1 ;;
-    keys)      mod_ssh_keys_only; STEP_PAUSED=1 ;;
+    root) STEP_PAUSED=1; mod_ssh_disable_root || return 1; [[ "$(sshd_effective permitrootlogin)" == no ]] || return 2 ;;
+    keys) STEP_PAUSED=1; mod_ssh_keys_only || return 1; [[ "$(sshd_effective passwordauthentication)" == no && "$(sshd_effective kbdinteractiveauthentication)" == no ]] || return 2 ;;
     ufw)       profile_step_ufw ;;
-    nft)       mod_nft_setup; STEP_PAUSED=1 ;;
+    nft) STEP_PAUSED=1; mod_nft_setup || return 1; service_active nftables && service_enabled nftables || return 2 ;;
     f2b)       profile_step_f2b ;;
     docker)    profile_step_docker ;;
     bbr)       bbr_apply ;;
@@ -3898,16 +3940,16 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     autoupd)   autoupdates_apply "${P[AUTOREBOOT]}" ;;
     speedtest) speedtest_install ;;
     netbird)   nb_install_apply ;;
-    remna)     mod_remna_setup; STEP_PAUSED=1 ;;
+    remna) STEP_PAUSED=1; mod_remna_setup || return 1; remna_is_running || return 2 ;;
     watchdog)  watchdog_enable "${P[WATCHDOG_AUTORESTART]}" ;;
-    warp)      mod_warp; STEP_PAUSED=1 ;;
+    warp) STEP_PAUSED=1; mod_warp || return 1; warp_detected || return 2 ;;
     *)         err "Неизвестный шаг: $1"; return 1 ;;
   esac
 }
 
 profile_apply() { # применяет профиль из массива P
   profile_plan
-  local total=${#PLAN_IDS[@]} i n=0 id title
+  local total=${#PLAN_IDS[@]} i n=0 id title rc failed=0 unverified=0 succeeded=0 user_failed=0
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
@@ -3922,21 +3964,36 @@ profile_apply() { # применяет профиль из массива P
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
     printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    if (( user_failed )) && [[ $id == root || $id == keys ]]; then
+      warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
+      unverified=$((unverified + 1))
+      continue
+    fi
     if profile_step "$id"; then
+      succeeded=$((succeeded + 1))
       log INFO "Профиль: шаг «$title» выполнен"
     else
-      warn "Шаг «$title» завершился с ошибкой."
+      rc=$?
+      if (( rc == 2 )) && (( STEP_PAUSED )); then
+        unverified=$((unverified + 1))
+        warn "Шаг «$title»: итоговое состояние не подтверждено."
+      else
+        failed=$((failed + 1))
+        [[ $id != user ]] || user_failed=1
+        warn "Шаг «$title» завершился с ошибкой."
+      fi
       if (( ! STEP_PAUSED )); then pause; fi
-      confirm "Продолжить со следующим шагом?" Y || { info "Применение остановлено."; return 1; }
+      confirm "Продолжить со следующим шагом?" N || { info "Применение остановлено."; return 1; }
       continue
     fi
     if (( ! STEP_PAUSED )); then pause; fi
   done
-  header "Профиль применён"
-  ok "Все шаги выполнены."
+  header "Итоги профиля"
+  info "Выполнено: $succeeded/$total · ошибок: $failed · не подтверждено или пропущено: $unverified"
+  if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
-  return 0
+  (( failed == 0 && unverified == 0 ))
 }
 
 pq_bool() { # pq_bool КЛЮЧ "Вопрос"
@@ -4624,8 +4681,8 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get; then
-    out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
+  if cmd_exists apt-get && out="$(timeout 15 apt-get -s upgrade 2>/dev/null)"; then
+    out="$(grep '^Inst' <<<"$out")"
     if [[ -z $out ]]; then
       DASH_UPD_ALL=0; DASH_UPD_SEC=0
     else
@@ -4633,15 +4690,16 @@ dash_security_refresh() { # тяжёлые проверки — результа
       DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
     fi
   fi
-  logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null | grep -E 'Failed password|Invalid user|authentication failure')"
-  if [[ -z $logtxt && -r /var/log/auth.log ]]; then
-    logtxt="$(grep -E 'Failed password|Invalid user' /var/log/auth.log | tail -n 5000)"
-  fi
-  if [[ -z $logtxt ]]; then
-    DASH_SSH_FAILED=0
-  else
-    DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
-    DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | head -n 3 | awk '{printf "%s (%s)  ", $2, $1}')"
+  if logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
+    if [[ -n $logtxt ]]; then
+      logtxt="$(grep -E 'Failed password|Invalid user|authentication failure' <<<"$logtxt")"
+      if [[ -z $logtxt ]]; then
+        DASH_SSH_FAILED=0
+      else
+        DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
+        DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | awk 'NR <= 3 {printf "%s (%s)  ", $2, $1}')"
+      fi
+    fi
   fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
     out="$(fail2ban-client status sshd 2>/dev/null)"
@@ -4678,6 +4736,8 @@ dash_security() { # dash_security [force]
       ui_line bad "Неудачных входов по SSH за 24 ч: $DASH_SSH_FAILED"
     fi
     if [[ -n $DASH_SSH_TOP ]]; then printf '      %sчаще всего: %s%s\n' "$C_DIM" "$DASH_SSH_TOP" "$C_RESET"; fi
+  else
+    ui_line off "Неудачные входы SSH: нет подтверждённых данных за 24 ч"
   fi
   if [[ -n $DASH_BANNED ]]; then
     ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
@@ -4694,6 +4754,8 @@ dash_security() { # dash_security [force]
     else
       ui_line ok "Система обновлена"
     fi
+  else
+    ui_line off "Обновления: данные недоступны"
   fi
   if [[ -f /var/run/reboot-required ]]; then ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)"; fi
 }

@@ -236,10 +236,10 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     update)    sys_update_run ;;
     tz)        tz_ntp_apply "${P[TIMEZONE]}" ;;
     user)      profile_step_user ;;
-    root)      mod_ssh_disable_root; STEP_PAUSED=1 ;;
-    keys)      mod_ssh_keys_only; STEP_PAUSED=1 ;;
+    root) STEP_PAUSED=1; mod_ssh_disable_root || return 1; [[ "$(sshd_effective permitrootlogin)" == no ]] || return 2 ;;
+    keys) STEP_PAUSED=1; mod_ssh_keys_only || return 1; [[ "$(sshd_effective passwordauthentication)" == no && "$(sshd_effective kbdinteractiveauthentication)" == no ]] || return 2 ;;
     ufw)       profile_step_ufw ;;
-    nft)       mod_nft_setup; STEP_PAUSED=1 ;;
+    nft) STEP_PAUSED=1; mod_nft_setup || return 1; service_active nftables && service_enabled nftables || return 2 ;;
     f2b)       profile_step_f2b ;;
     docker)    profile_step_docker ;;
     bbr)       bbr_apply ;;
@@ -247,16 +247,16 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     autoupd)   autoupdates_apply "${P[AUTOREBOOT]}" ;;
     speedtest) speedtest_install ;;
     netbird)   nb_install_apply ;;
-    remna)     mod_remna_setup; STEP_PAUSED=1 ;;
+    remna) STEP_PAUSED=1; mod_remna_setup || return 1; remna_is_running || return 2 ;;
     watchdog)  watchdog_enable "${P[WATCHDOG_AUTORESTART]}" ;;
-    warp)      mod_warp; STEP_PAUSED=1 ;;
+    warp) STEP_PAUSED=1; mod_warp || return 1; warp_detected || return 2 ;;
     *)         err "Неизвестный шаг: $1"; return 1 ;;
   esac
 }
 
 profile_apply() { # применяет профиль из массива P
   profile_plan
-  local total=${#PLAN_IDS[@]} i n=0 id title
+  local total=${#PLAN_IDS[@]} i n=0 id title rc failed=0 unverified=0 succeeded=0 user_failed=0
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
@@ -271,21 +271,36 @@ profile_apply() { # применяет профиль из массива P
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
     printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    if (( user_failed )) && [[ $id == root || $id == keys ]]; then
+      warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
+      unverified=$((unverified + 1))
+      continue
+    fi
     if profile_step "$id"; then
+      succeeded=$((succeeded + 1))
       log INFO "Профиль: шаг «$title» выполнен"
     else
-      warn "Шаг «$title» завершился с ошибкой."
+      rc=$?
+      if (( rc == 2 )) && (( STEP_PAUSED )); then
+        unverified=$((unverified + 1))
+        warn "Шаг «$title»: итоговое состояние не подтверждено."
+      else
+        failed=$((failed + 1))
+        [[ $id != user ]] || user_failed=1
+        warn "Шаг «$title» завершился с ошибкой."
+      fi
       if (( ! STEP_PAUSED )); then pause; fi
-      confirm "Продолжить со следующим шагом?" Y || { info "Применение остановлено."; return 1; }
+      confirm "Продолжить со следующим шагом?" N || { info "Применение остановлено."; return 1; }
       continue
     fi
     if (( ! STEP_PAUSED )); then pause; fi
   done
-  header "Профиль применён"
-  ok "Все шаги выполнены."
+  header "Итоги профиля"
+  info "Выполнено: $succeeded/$total · ошибок: $failed · не подтверждено или пропущено: $unverified"
+  if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
-  return 0
+  (( failed == 0 && unverified == 0 ))
 }
 
 pq_bool() { # pq_bool КЛЮЧ "Вопрос"

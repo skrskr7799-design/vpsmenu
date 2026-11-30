@@ -162,8 +162,8 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get; then
-    out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
+  if cmd_exists apt-get && out="$(timeout 15 apt-get -s upgrade 2>/dev/null)"; then
+    out="$(grep '^Inst' <<<"$out")"
     if [[ -z $out ]]; then
       DASH_UPD_ALL=0; DASH_UPD_SEC=0
     else
@@ -171,15 +171,16 @@ dash_security_refresh() { # тяжёлые проверки — результа
       DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
     fi
   fi
-  logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null | grep -E 'Failed password|Invalid user|authentication failure')"
-  if [[ -z $logtxt && -r /var/log/auth.log ]]; then
-    logtxt="$(grep -E 'Failed password|Invalid user' /var/log/auth.log | tail -n 5000)"
-  fi
-  if [[ -z $logtxt ]]; then
-    DASH_SSH_FAILED=0
-  else
-    DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
-    DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | head -n 3 | awk '{printf "%s (%s)  ", $2, $1}')"
+  if logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
+    if [[ -n $logtxt ]]; then
+      logtxt="$(grep -E 'Failed password|Invalid user|authentication failure' <<<"$logtxt")"
+      if [[ -z $logtxt ]]; then
+        DASH_SSH_FAILED=0
+      else
+        DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
+        DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | awk 'NR <= 3 {printf "%s (%s)  ", $2, $1}')"
+      fi
+    fi
   fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
     out="$(fail2ban-client status sshd 2>/dev/null)"
@@ -216,6 +217,8 @@ dash_security() { # dash_security [force]
       ui_line bad "Неудачных входов по SSH за 24 ч: $DASH_SSH_FAILED"
     fi
     if [[ -n $DASH_SSH_TOP ]]; then printf '      %sчаще всего: %s%s\n' "$C_DIM" "$DASH_SSH_TOP" "$C_RESET"; fi
+  else
+    ui_line off "Неудачные входы SSH: нет подтверждённых данных за 24 ч"
   fi
   if [[ -n $DASH_BANNED ]]; then
     ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
@@ -232,6 +235,8 @@ dash_security() { # dash_security [force]
     else
       ui_line ok "Система обновлена"
     fi
+  else
+    ui_line off "Обновления: данные недоступны"
   fi
   if [[ -f /var/run/reboot-required ]]; then ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)"; fi
 }
