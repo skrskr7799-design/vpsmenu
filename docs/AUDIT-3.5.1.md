@@ -6,6 +6,17 @@ Baseline: 3.5.1, commit 5841e054bd89bd129cd96aef4d6b370c66d3e861. CI and Lint su
 
 A1 architecture, A2 security and command audit, A3 fixes and regression tests, A4 performance, A5 OS support, A6 owner-proposed module extension, A7 VPS Doctor, A8 discuss UI consistency (main menu as reference; no redesign assumed), A9 final verification and release. Keep Bash single-file distribution. Do not merge into main before review.
 
+## Owner scope decisions (2026-11-30)
+
+Threat model: personal administration on trusted servers, with trusted administrators and selected upstream installers. The owner accepts the residual risks below. Preserve the findings for future review if deployment becomes multi-user or public-facing. Accepted risk is not a claim that the issue cannot occur.
+
+- SEC-01: deferred — no new SSH/user home-path anti-tampering implementation.
+- SEC-04: deferred — keep the existing self-update mechanism; no signing, atomic install or other updater redesign in this cycle.
+- SEC-07 (Storage Analyzer path-race portion): deferred — retain existing canonical-path and symlink guards. The separate Security Audit permission-fix portion remains in scope.
+- SEC-08: accepted — keep current trusted upstream installer sources and execution model; no signature/pinning redesign.
+
+All other findings remain in scope, including SSH/firewall access preservation (SEC-03), restore backups, swap failure handling, truthful operation status, and performance/OS compatibility. Do not reintroduce the deferred items as mandatory release blockers without owner agreement. Normal regression tests and existing safety protections remain intact.
+
 ## Architecture
 
 31 concatenated Bash modules, shared global state, root execution, source-only test mode, shared helpers, CLI and TUI entrypoints. Keep modular sources and generated single-file delivery. Separate collection, validation, changes and reporting by function; consolidate destructive operation contracts, status reporting and OS capability probes. Introduce explicit results (success, cancelled, failed, partial, unavailable), preflight, preview, backup, apply, verify, rollback as appropriate. Avoid introducing heavyweight runtime dependencies without justification.
