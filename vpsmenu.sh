@@ -85,6 +85,7 @@ ${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
   ${APP_NAME} --watchdog   разовая проверка Remnanode (вызывается таймером systemd)
   ${APP_NAME} --dashboard  показать Dashboard один раз и выйти (работает и без терминала)
   ${APP_NAME} --audit [quick|full]  проверка безопасности; код выхода 0 — порядок, 1 — есть высокие, 2 — критичные
+  ${APP_NAME} --doctor [quick|full]  диагностика ресурсов; 0 — без находок, 1 — предупреждения, 2 — проблемы, 3 — неполные данные
   ${APP_NAME} --version    показать версию
   ${APP_NAME} --help       эта справка
 EOF
@@ -104,7 +105,7 @@ if [[ -z ${VPSMENU_SOURCE_ONLY:-} && $EUID -ne 0 ]]; then
   exit 1
 fi
 
-if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ( ! -t 0 || ! -t 1 ) ]]; then
+if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ${1:-} != --doctor && ( ! -t 0 || ! -t 1 ) ]]; then
   echo "Скрипту нужен интерактивный терминал." >&2
   exit 1
 fi
@@ -134,7 +135,7 @@ declare -a UI_MENU_ITEMS=()
 declare -A MENU_TITLES=(
   [menu_ssh]="SSH" [menu_ufw]="UFW" [menu_nft]="nftables" [menu_f2b]="Fail2ban" [menu_docker]="Docker"
   [menu_remna]="Remnanode" [menu_watchdog]="Watchdog" [menu_maint]="Обслуживание" [menu_self]="Скрипт"
-  [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
+  [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
 log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
@@ -7978,6 +7979,238 @@ menu_toolkit() {
   done
 }
 
+# ══════════════════════════ VPS Doctor: diagnostic engine ══════════════════════════
+# Read-only collectors, explicit unknown state, no automatic repair or external scripts.
+declare -a DOC_IDS=() DOC_GROUPS=() DOC_STATUS=() DOC_TITLES=() DOC_EVIDENCE=() DOC_ADVICE=()
+declare -A DOC_FACT=() DOC_COUNTS=()
+DOC_MODE=quick
+DOC_DEADLINE=0
+DOC_ELAPSED=0
+
+doctor_reset() {
+  DOC_IDS=(); DOC_GROUPS=(); DOC_STATUS=(); DOC_TITLES=(); DOC_EVIDENCE=(); DOC_ADVICE=()
+  DOC_FACT=(); DOC_COUNTS=([ok]=0 [warn]=0 [bad]=0 [unknown]=0 [info]=0)
+}
+doctor_add() { # stable id, group, status, title, evidence, advice
+  local id=$1 state=$3
+  [[ $id =~ ^[a-z0-9_]+$ ]] || return 1
+  case $state in ok|warn|bad|unknown|info) ;; *) return 1 ;; esac
+  local existing
+  for existing in "${DOC_IDS[@]}"; do [[ $existing != "$id" ]] || return 1; done
+  DOC_IDS+=("$id"); DOC_GROUPS+=("$2"); DOC_STATUS+=("$state"); DOC_TITLES+=("$4")
+  DOC_EVIDENCE+=("${5:-}"); DOC_ADVICE+=("${6:-}")
+  DOC_COUNTS[$state]=$((DOC_COUNTS[$state]+1))
+}
+doctor_query() {
+  local remaining=$((DOC_DEADLINE-SECONDS)) limit=5
+  (( remaining > 0 )) || return 124
+  (( remaining >= limit )) || limit=$remaining
+  LC_ALL=C timeout -k 1 "$limit" "$@"
+}
+doctor_uint() { [[ $1 =~ ^(0|[1-9][0-9]{0,12})$ ]]; }
+doctor_exit_status() {
+  if (( DOC_COUNTS[bad] )); then return 2; fi
+  if (( DOC_COUNTS[warn] )); then return 1; fi
+  if (( DOC_COUNTS[unknown] )); then return 3; fi
+  return 0
+}
+doctor_scan() {
+  case $1 in quick|full|resources) ;; *) return 64 ;; esac
+  doctor_reset
+  DOC_MODE=$1
+  local start=$SECONDS budget=10
+  [[ $DOC_MODE != full ]] || budget=35
+  DOC_DEADLINE=$((start+budget))
+  doctor_system_collect
+  DOC_ELAPSED=$((SECONDS-start))
+  return 0
+}
+
+# ══════════════════════════ VPS Doctor: system resources ══════════════════════════
+
+doctor_cpu_delta() { # two /proc/stat aggregate lines, guest already included in user/nice
+  awk -v first="$1" -v second="$2" 'BEGIN {
+    na=split(first,a); nb=split(second,b)
+    if (na<9 || nb<9 || a[1]!="cpu" || b[1]!="cpu") exit 1
+    for(i=2;i<=9;i++) {
+      if(a[i]!~/^[0-9]+$/ || b[i]!~/^[0-9]+$/ || b[i]<a[i]) exit 1
+      d[i]=b[i]-a[i]; total+=d[i]
+    }
+    if(total<=0) exit 1
+    printf "%d %d %d\n",100*(total-d[5]-d[6]-d[9])/total,100*d[6]/total,100*d[9]/total
+  }'
+}
+doctor_cpu() {
+  local a b busy wait steal sample
+  if ! read -r a </proc/stat; then
+    doctor_add cpu resources unknown "CPU: нет данных" "" "Проверь /proc/stat."
+    return
+  fi
+  sleep 1
+  if ! read -r b </proc/stat || ! sample="$(doctor_cpu_delta "$a" "$b")"; then
+    doctor_add cpu resources unknown "CPU: измерение не удалось" "" "Повтори замер."
+    return
+  fi
+  read -r busy wait steal <<<"$sample"
+  DOC_FACT[cpu_busy]=$busy; DOC_FACT[cpu_iowait]=$wait; DOC_FACT[cpu_steal]=$steal
+  local state=ok advice="Наблюдай при повторении симптомов."
+  if (( steal >= 15 )); then state=warn; advice="Повтори замеры под нагрузкой; возможна конкуренция за CPU гипервизора."
+  elif (( wait >= 15 )); then state=warn; advice="Проверь задержки диска и процессы с интенсивным I/O."
+  elif (( busy >= 90 )); then state=warn; advice="Проверь наиболее активные процессы."
+  fi
+  doctor_add cpu resources "$state" "CPU: короткий замер" "Загрузка $busy%, I/O wait $wait%, steal $steal% (окно 1 с)" "$advice"
+}
+doctor_memory_values() {
+  awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2; seen=1} /^SwapTotal:/ {s=$2; st=1} /^SwapFree:/ {f=$2; sf=1}
+    END {if(t<=0 || !seen || a<0 || a>t || !st || !sf || f<0 || f>s) exit 1; printf "%d %d %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
+}
+doctor_memory() {
+  local values available swap swap_pct state=ok advice="Резерв памяти достаточен по текущему снимку."
+  if ! values="$(doctor_memory_values /proc/meminfo)"; then
+    doctor_add memory resources unknown "RAM: данные недоступны" "" "Проверь /proc/meminfo."
+    return
+  fi
+  read -r available swap swap_pct <<<"$values"
+  DOC_FACT[mem_available_pct]=$available; DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+  if (( available <= 5 )); then state=bad; advice="Проверь потребителей RAM, OOM и давление памяти; не отключай swap."
+  elif (( available <= 15 )); then state=warn; advice="Проверь потребителей RAM и динамику давления памяти."
+  fi
+  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; swap $swap KiB, занят $swap_pct%" "$advice"
+}
+doctor_load() {
+  local load cores ratio state=ok
+  if ! read -r load _ </proc/loadavg || ! cores="$(doctor_query nproc 2>/dev/null)" || ! doctor_uint "$cores" || (( cores == 0 )); then
+    doctor_add load resources unknown "Load Average недоступен" "" ""
+    return
+  fi
+  if ! ratio="$(awk -v l="$load" -v c="$cores" 'BEGIN {if(l!~/^[0-9]+([.][0-9]+)?$/) exit 1; printf "%d",100*l/c}')"; then
+    doctor_add load resources unknown "Load Average недоступен" "" ""
+    return
+  fi
+  DOC_FACT[load_per_cpu_pct]=$ratio
+  (( ratio < 150 )) || state=warn
+  doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
+}
+doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
+  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; seen=1}}
+    END {if(!seen || !root) exit 1; print max,mount}'
+}
+doctor_disks() {
+  local kind data value pct mount state
+  for kind in disk inode; do
+    local -a options=(-P -k)
+    [[ $kind != inode ]] || options=(-P -i)
+    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_summary <<<"$data")"; then
+      doctor_add "$kind" resources unknown "$kind: данные недоступны" "" "Проверь df и точки монтирования."
+      continue
+    fi
+    read -r pct mount <<<"$value"
+    DOC_FACT["${kind}_max_pct"]=$pct
+    state=ok
+    if (( pct >= 95 )); then state=bad; elif (( pct >= 85 )); then state=warn; fi
+    doctor_add "$kind" resources "$state" "$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')" "Максимум $pct% (локальная точка $mount)" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
+  done
+}
+doctor_pressure() {
+  local kind path v state
+  for kind in cpu memory io; do
+    path="/proc/pressure/$kind"
+    if [[ ! -r $path ]] || ! v="$(awk '$1=="some" {for(i=2;i<=NF;i++) if($i~/^avg10=[0-9]+([.][0-9]+)?$/){sub(/^avg10=/,"",$i); print int($i); found=1}} END{if(!found)exit 1}' "$path")"; then
+      doctor_add "psi_$kind" resources unknown "PSI $kind недоступен" "" "Ядро или виртуализация могут не предоставлять PSI."
+      continue
+    fi
+    DOC_FACT["psi_$kind"]=$v
+    state=ok
+    (( v < 20 )) || state=warn
+    doctor_add "psi_$kind" resources "$state" "Давление ресурсов: $kind" "some avg10 ≈ $v%" "PSI отражает время ожидания ресурсов; оценивай вместе с другими измерениями."
+  done
+}
+doctor_kernel() {
+  local data oom io
+  if ! cmd_exists journalctl || ! data="$(doctor_query journalctl -k --since '1 hour ago' -n 2000 --no-pager -o cat 2>/dev/null)"; then
+    doctor_add kernel system unknown "Журнал ядра недоступен" "" "Проверь доступ к systemd journal."
+    return
+  fi
+  if [[ -z $data || $data == '-- No entries --' ]]; then
+    doctor_add kernel system unknown "Нет записей ядра в выборке" "" "Отсутствие записей не доказывает отсутствие ошибок."
+    return
+  fi
+  oom="$(awk 'tolower($0) ~ /out of memory:|oom-kill:|killed process [0-9]+/ {n++} END{print n+0}' <<<"$data")"
+  io="$(awk 'tolower($0) ~ /i\/o error|buffer i\/o|ext4-fs error|xfs.*corruption/ {n++} END{print n+0}' <<<"$data")"
+  DOC_FACT[oom_records]=$oom; DOC_FACT[io_error_records]=$io
+  if (( oom || io )); then
+    doctor_add kernel system bad "В журнале ядра обнаружены ошибки" "OOM-записей $oom; I/O/FS-записей $io (до 2000 строк за час)" "Открой Log Analyzer; не считай число записей количеством отдельных инцидентов."
+  else
+    doctor_add kernel system ok "Известные признаки OOM/I/O не найдены" "Ограниченная выборка: до 2000 строк за час" "При повторении симптома расширь анализ журналов."
+  fi
+}
+doctor_system_collect() {
+  doctor_cpu
+  doctor_memory
+  doctor_load
+  doctor_disks
+  if [[ $DOC_MODE == full || $DOC_MODE == resources ]]; then
+    doctor_pressure
+    doctor_kernel
+  fi
+}
+
+# ══════════════════════════ VPS Doctor: interface ══════════════════════════
+
+doctor_render() {
+  local i state label color
+  printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
+  printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
+  echo
+  for state in bad warn unknown ok info; do
+    case $state in
+      bad) label="ПРОБЛЕМА"; color=$C_RED ;;
+      warn) label="ВНИМАНИЕ"; color=$C_YELLOW ;;
+      unknown) label="НЕИЗВЕСТНО"; color=$C_DIM ;;
+      ok) label="OK"; color=$C_GREEN ;;
+      info) label="ИНФО"; color=$C_CYAN ;;
+    esac
+    for i in "${!DOC_IDS[@]}"; do
+      [[ ${DOC_STATUS[i]} == "$state" ]] || continue
+      printf '  %s[%s]%s %s\n' "$color" "$label" "$C_RESET" "${DOC_TITLES[i]}"
+      [[ -z ${DOC_EVIDENCE[i]} ]] || printf '    %s\n' "${DOC_EVIDENCE[i]}"
+      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then printf '    → %s\n' "${DOC_ADVICE[i]}"; fi
+    done
+  done
+  echo
+  hint "Диагностика ресурсов: снимок, не постоянный мониторинг. Сеть и службы будут добавлены следующими этапами."
+}
+doctor_cli() {
+  case $1 in quick|full) ;; *) err "Режим Doctor: quick или full"; return 64 ;; esac
+  doctor_scan "$1" || return $?
+  doctor_render
+  doctor_exit_status
+}
+mod_doctor_scan() {
+  header "VPS Doctor — диагностика"
+  info "Собираю системные данные (без изменения настроек)…"
+  # A subshell confines an interrupted scan; menu remains active.
+  run_interruptible bash -c 'VPSMENU_SOURCE_ONLY=1 source "$1"; os_pretty_init; doctor_cli "$2"' _ "$SELF" "$1"
+  pause
+}
+menu_doctor() {
+  while true; do
+    header "VPS Doctor"
+    hint "Диагностика и поиск причин неисправностей · системный этап"
+    echo
+    menu_item 1 "Быстрая проверка ресурсов"
+    menu_item 2 "Расширенная проверка ресурсов и ядра"
+    menu_item 0 "Назад"
+    echo; read_choice
+    case $CHOICE in
+      1) mod_doctor_scan quick ;;
+      2) mod_doctor_scan full ;;
+      0) return 0 ;;
+      *) warn "Нет такого пункта."; sleep 1 ;;
+    esac
+  done
+}
+
 # ══════════════════════════ Панель статусов и обзор системы ══════════════════════════
 
 status_panel() {
@@ -8094,6 +8327,7 @@ main_menu() {
     menu_item 13 "Профили серверов"
     menu_item 14 "Диагностика сети (speedtest, ping)"
     menu_item 15 "VPS Toolkit — расширенная диагностика"
+    menu_item 16 "VPS Doctor — поиск причин неисправностей"
     menu_item 0 "Выход"
     echo; read_choice
     case $CHOICE in
@@ -8118,6 +8352,7 @@ main_menu() {
       13) menu_profiles ;;
       14) menu_net ;;
       15) menu_toolkit ;;
+      16) menu_doctor ;;
       0|q|Q) echo; ok "Пока!"; exit 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
@@ -8131,6 +8366,7 @@ main() {
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    --doctor)   os_pretty_init; doctor_cli "${2:-quick}"; exit $? ;;
     "") ;;
     *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac

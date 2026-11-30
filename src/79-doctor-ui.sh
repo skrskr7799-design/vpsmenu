@@ -1,0 +1,55 @@
+# ══════════════════════════ VPS Doctor: interface ══════════════════════════
+
+doctor_render() {
+  local i state label color
+  printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
+  printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
+  echo
+  for state in bad warn unknown ok info; do
+    case $state in
+      bad) label="ПРОБЛЕМА"; color=$C_RED ;;
+      warn) label="ВНИМАНИЕ"; color=$C_YELLOW ;;
+      unknown) label="НЕИЗВЕСТНО"; color=$C_DIM ;;
+      ok) label="OK"; color=$C_GREEN ;;
+      info) label="ИНФО"; color=$C_CYAN ;;
+    esac
+    for i in "${!DOC_IDS[@]}"; do
+      [[ ${DOC_STATUS[i]} == "$state" ]] || continue
+      printf '  %s[%s]%s %s\n' "$color" "$label" "$C_RESET" "${DOC_TITLES[i]}"
+      [[ -z ${DOC_EVIDENCE[i]} ]] || printf '    %s\n' "${DOC_EVIDENCE[i]}"
+      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then printf '    → %s\n' "${DOC_ADVICE[i]}"; fi
+    done
+  done
+  echo
+  hint "Диагностика ресурсов: снимок, не постоянный мониторинг. Сеть и службы будут добавлены следующими этапами."
+}
+doctor_cli() {
+  case $1 in quick|full) ;; *) err "Режим Doctor: quick или full"; return 64 ;; esac
+  doctor_scan "$1" || return $?
+  doctor_render
+  doctor_exit_status
+}
+mod_doctor_scan() {
+  header "VPS Doctor — диагностика"
+  info "Собираю системные данные (без изменения настроек)…"
+  # A subshell confines an interrupted scan; menu remains active.
+  run_interruptible bash -c 'VPSMENU_SOURCE_ONLY=1 source "$1"; os_pretty_init; doctor_cli "$2"' _ "$SELF" "$1"
+  pause
+}
+menu_doctor() {
+  while true; do
+    header "VPS Doctor"
+    hint "Диагностика и поиск причин неисправностей · системный этап"
+    echo
+    menu_item 1 "Быстрая проверка ресурсов"
+    menu_item 2 "Расширенная проверка ресурсов и ядра"
+    menu_item 0 "Назад"
+    echo; read_choice
+    case $CHOICE in
+      1) mod_doctor_scan quick ;;
+      2) mod_doctor_scan full ;;
+      0) return 0 ;;
+      *) warn "Нет такого пункта."; sleep 1 ;;
+    esac
+  done
+}

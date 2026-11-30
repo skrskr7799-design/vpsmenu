@@ -33,6 +33,7 @@ main_menu() {
     menu_item 13 "Профили серверов"
     menu_item 14 "Диагностика сети (speedtest, ping)"
     menu_item 15 "VPS Toolkit — расширенная диагностика"
+    menu_item 16 "VPS Doctor — поиск причин неисправностей"
     menu_item 0 "Выход"
     echo; read_choice
     case $CHOICE in
@@ -57,6 +58,7 @@ main_menu() {
       13) menu_profiles ;;
       14) menu_net ;;
       15) menu_toolkit ;;
+      16) menu_doctor ;;
       0|q|Q) echo; ok "Пока!"; exit 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
@@ -70,6 +72,7 @@ main() {
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    --doctor)   os_pretty_init; doctor_cli "${2:-quick}"; exit $? ;;
     "") ;;
     *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac

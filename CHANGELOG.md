@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- VPS Doctor A7.1–A7.2 initial core and read-only system diagnostics, CLI, quick/extended scans and deterministic fixtures.
+
 - VPS Toolkit: five on-demand upstream diagnostics, interactive output, optional iPerf3 client dependencies, download/exit handling and isolated regression tests.
 
 - Platform regression tests: SSH service/socket sequence, nftables cancellation, Compose dependency, Remnanode manual state; disposable VPS acceptance matrix.

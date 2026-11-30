@@ -67,7 +67,7 @@ hint() { :; }
     if toolkit_fetch_run https://example.invalid >/dev/null 2>&1; then fail "accepted $MODE"; fi
     [[ ! -e $TOOLKIT_TEST_OUTPUT && ! -e $(cat "$TMP/download-path") ]] || fail "unexpected execution or temp leak"
   done
-  MODE=exit
+  MODE='exit'
   toolkit_fetch_run https://example.invalid >/dev/null; [[ $? == 7 ]] || fail "child status"
   MODE=int
   toolkit_fetch_run https://example.invalid >/dev/null; [[ $? == 130 ]] || fail "interrupt status"
