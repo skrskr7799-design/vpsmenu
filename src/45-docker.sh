@@ -119,6 +119,9 @@ docker_install_apply() {
     if ! service_active docker; then
       if systemctl enable --now docker >/dev/null 2>&1; then ok "Docker запущен."; else err "Не удалось запустить Docker."; return 1; fi
     fi
+    if ! docker compose version >/dev/null 2>&1; then
+      err "Docker установлен, но отсутствует Compose v2. Установи совместимый плагин из репозитория Docker или дистрибутива."; return 1
+    fi
     return 0
   fi
   ensure_curl || return 1
@@ -137,7 +140,8 @@ docker_install_apply() {
   systemctl enable --now docker >/dev/null 2>&1
   if cmd_exists docker && service_active docker; then
     ok "Docker установлен: $(docker --version)"
-    docker compose version >/dev/null 2>&1 && ok "Compose: $(docker compose version)"
+    if docker compose version >/dev/null 2>&1; then ok "Compose: $(docker compose version)"
+    else err "Docker установлен, но Compose v2 недоступен."; return 1; fi
   else
     err "Docker установлен, но служба не запущена. Смотри: journalctl -u docker"; return 1
   fi

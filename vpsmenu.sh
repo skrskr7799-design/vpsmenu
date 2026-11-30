@@ -1495,11 +1495,20 @@ ssh_drop_in_ok() {
 }
 
 ssh_apply_restart() {
-  local svc
+  local svc socket="" candidate
   svc="$(ssh_service_name)"
+  # Capture activation mode before reload; do not enable a different unit.
+  for candidate in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$candidate" 2>/dev/null; then socket=$candidate; break; fi
+  done
   systemctl daemon-reload || return 1
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket 2>/dev/null || return 1
+  if [[ -n $socket ]]; then
+    systemctl restart "$socket" || return 1
+    # A socket-only server can legitimately have no running ssh service.
+    if ! service_active "$svc"; then
+      service_active "$socket"
+      return $?
+    fi
   fi
   systemctl restart "$svc"
 }
@@ -2013,6 +2022,15 @@ mod_nft_setup() {
   fi
 
   nft -c -f /etc/nftables.conf || { err "Конфиг nftables не прошёл проверку."; pause; return 1; }
+  local ufw_on=0 docker_on=0 failed=0 nft_on=0
+  if service_active nftables; then nft_on=1; fi
+  ufw_is_active && ufw_on=1
+  service_active docker && docker_on=1
+  if (( ! nft_on && (ufw_on || docker_on) )); then
+    warn "При запуске nftables могут быть сброшены правила UFW/Docker."
+    if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
+    confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен; порядок загрузки и автозапуск не изменены."; pause; return 1; }
+  fi
   nft_install_ordering || { err "Не удалось настроить порядок запуска."; pause; return 1; }
 
   if service_enabled nftables; then
@@ -2023,19 +2041,9 @@ mod_nft_setup() {
     err "Не удалось включить автозапуск."; pause; return 1
   fi
 
-  if service_active nftables; then
+  if (( nft_on )); then
     ok "Служба nftables уже запущена."
   else
-    local ufw_on=0 docker_on=0 failed=0
-    ufw_is_active && ufw_on=1
-    service_active docker && docker_on=1
-    if (( ufw_on || docker_on )); then
-      echo
-      warn "При запуске nftables читает /etc/nftables.conf, который начинается с «flush ruleset»."
-      warn "Это на мгновение сбросит правила UFW/Docker; я перезагружу их сразу после запуска."
-      if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
-      confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен."; pause; return 1; }
-    fi
     if systemctl start nftables; then
       ok "nftables запущен."
       if (( ufw_on )); then
@@ -2481,6 +2489,9 @@ docker_install_apply() {
     if ! service_active docker; then
       if systemctl enable --now docker >/dev/null 2>&1; then ok "Docker запущен."; else err "Не удалось запустить Docker."; return 1; fi
     fi
+    if ! docker compose version >/dev/null 2>&1; then
+      err "Docker установлен, но отсутствует Compose v2. Установи совместимый плагин из репозитория Docker или дистрибутива."; return 1
+    fi
     return 0
   fi
   ensure_curl || return 1
@@ -2499,7 +2510,8 @@ docker_install_apply() {
   systemctl enable --now docker >/dev/null 2>&1
   if cmd_exists docker && service_active docker; then
     ok "Docker установлен: $(docker --version)"
-    docker compose version >/dev/null 2>&1 && ok "Compose: $(docker compose version)"
+    if docker compose version >/dev/null 2>&1; then ok "Compose: $(docker compose version)"
+    else err "Docker установлен, но Compose v2 недоступен."; return 1; fi
   else
     err "Docker установлен, но служба не запущена. Смотри: journalctl -u docker"; return 1
   fi
@@ -2957,7 +2969,7 @@ watchdog_run() ( # lock is held only while this check executes
   exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
-  local now prev att max probe
+  local now prev att max probe restarts
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
@@ -3013,7 +3025,9 @@ watchdog_run() ( # lock is held only while this check executes
     wd_state_del down_since
     wd_state_set attempts 0
     wd_state_set last_restart "$now"
-    wd_state_set restarts_total "$(( $(wd_state_get restarts_total || echo 0) + 1 ))"
+    restarts="$(wd_state_get restarts_total)"
+    [[ $restarts =~ ^[0-9]{1,9}$ ]] || restarts=0
+    wd_state_set restarts_total "$((10#$restarts + 1))"
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."

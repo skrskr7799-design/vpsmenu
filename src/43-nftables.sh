@@ -25,6 +25,15 @@ mod_nft_setup() {
   fi
 
   nft -c -f /etc/nftables.conf || { err "Конфиг nftables не прошёл проверку."; pause; return 1; }
+  local ufw_on=0 docker_on=0 failed=0 nft_on=0
+  if service_active nftables; then nft_on=1; fi
+  ufw_is_active && ufw_on=1
+  service_active docker && docker_on=1
+  if (( ! nft_on && (ufw_on || docker_on) )); then
+    warn "При запуске nftables могут быть сброшены правила UFW/Docker."
+    if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
+    confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен; порядок загрузки и автозапуск не изменены."; pause; return 1; }
+  fi
   nft_install_ordering || { err "Не удалось настроить порядок запуска."; pause; return 1; }
 
   if service_enabled nftables; then
@@ -35,19 +44,9 @@ mod_nft_setup() {
     err "Не удалось включить автозапуск."; pause; return 1
   fi
 
-  if service_active nftables; then
+  if (( nft_on )); then
     ok "Служба nftables уже запущена."
   else
-    local ufw_on=0 docker_on=0 failed=0
-    ufw_is_active && ufw_on=1
-    service_active docker && docker_on=1
-    if (( ufw_on || docker_on )); then
-      echo
-      warn "При запуске nftables читает /etc/nftables.conf, который начинается с «flush ruleset»."
-      warn "Это на мгновение сбросит правила UFW/Docker; я перезагружу их сразу после запуска."
-      if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
-      confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен."; pause; return 1; }
-    fi
     if systemctl start nftables; then
       ok "nftables запущен."
       if (( ufw_on )); then

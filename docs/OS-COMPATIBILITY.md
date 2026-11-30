@@ -25,3 +25,7 @@ Next: minimal image preflight, sudo package handling, apt/reboot semantics, syst
 ## A5.2 — minimal images and operational preflight
 
 A5.1 CI passed all five jobs (Ubuntu 22.04/24.04 runners, Debian 12/13 and Ubuntu 26.04 containers). Lint found three OS helper warnings, addressed here. Added mandatory command discovery before interactive operations; optional sudo/adduser installation only on administrator setup, sudoers postcondition, Fail2ban journal dependency and port validation, APT/timer and NTP failure reporting, Debian reboot-marker uncertainty, wizard dependency gate after failed administrator creation. User home-path threat-model deferral remains unchanged. No real SSH reconnect or firewall/systemd VM verification yet; sudo and command preflight are mocked in CI. Debian reboot detection is deliberately unknown without a marker rather than a guarantee.
+
+## A5.3 — platform sequence regression and acceptance
+
+A5.2 CI and ShellCheck passed. A5.3 adds mock command-order tests for SSH service/socket, nftables cancellation before enable/ordering, Compose presence and manual Remnanode stop/start flag lifecycle. Watchdog restart counter handles empty/invalid stored values. See [VM-ACCEPTANCE.md](VM-ACCEPTANCE.md) for actual host acceptance; no VM cases have been run. Initial nftables package installation may invoke distro post-install hooks; this is outside the cancellation test. New OS support remains candidate until live integration checks are completed. Development can proceed to the owner module without claiming release acceptance.

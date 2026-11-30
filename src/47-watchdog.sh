@@ -30,7 +30,7 @@ watchdog_run() ( # lock is held only while this check executes
   exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
-  local now prev att max probe
+  local now prev att max probe restarts
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
@@ -86,7 +86,9 @@ watchdog_run() ( # lock is held only while this check executes
     wd_state_del down_since
     wd_state_set attempts 0
     wd_state_set last_restart "$now"
-    wd_state_set restarts_total "$(( $(wd_state_get restarts_total || echo 0) + 1 ))"
+    restarts="$(wd_state_get restarts_total)"
+    [[ $restarts =~ ^[0-9]{1,9}$ ]] || restarts=0
+    wd_state_set restarts_total "$((10#$restarts + 1))"
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."

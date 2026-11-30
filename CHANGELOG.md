@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Platform regression tests: SSH service/socket sequence, nftables cancellation, Compose dependency, Remnanode manual state; disposable VPS acceptance matrix.
+
 - Minimal-image compatibility: command preflight, sudo bootstrap, Fail2ban journal dependency, conservative Debian reboot diagnostics and wizard dependency checks.
 
 - Compatibility groundwork: Debian 12/13 and Ubuntu 26.04 detection, APT diagnostics, Fail2ban journal startup and cross-distribution test matrix.

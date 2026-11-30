@@ -188,11 +188,20 @@ ssh_drop_in_ok() {
 }
 
 ssh_apply_restart() {
-  local svc
+  local svc socket="" candidate
   svc="$(ssh_service_name)"
+  # Capture activation mode before reload; do not enable a different unit.
+  for candidate in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$candidate" 2>/dev/null; then socket=$candidate; break; fi
+  done
   systemctl daemon-reload || return 1
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket 2>/dev/null || return 1
+  if [[ -n $socket ]]; then
+    systemctl restart "$socket" || return 1
+    # A socket-only server can legitimately have no running ssh service.
+    if ! service_active "$svc"; then
+      service_active "$socket"
+      return $?
+    fi
   fi
   systemctl restart "$svc"
 }
