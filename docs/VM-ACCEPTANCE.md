@@ -21,3 +21,7 @@ Status: NOT RUN. Use disposable VPS/VM snapshots and provider console; never run
 Use test accounts, disposable containers and separate SSH sessions. Capture console before any firewall/SSH operation. If a case fails, restore snapshot and record the failure before proceeding. These acceptance criteria are not a claim that tests have passed.
 
 Container CI and command stubs are useful regression gates but cannot validate kernel firewall behavior, real systemd activation or remote SSH accessibility. Full new OS support is conditional on this matrix.
+
+## Doctor acceptance (A7)
+
+Not run. For each target OS verify quick/full/targeted modes, timeout and missing tools, Ctrl+C return to menu, SSH service/socket listeners and a separate real login, Docker unavailable/healthy/manual-stop, known disk pressure and memory pressure using disposable fixtures, repeated scans and history/export with permissions. Confirm no network probes in quick, no config changes from any scan, no raw secrets in reports. Compare before/after known changes, including unknown states; benchmark five repetitions on a real VPS. Exercise recovery routing and confirmations separately. Verify Xray using a real client connection outside Doctor; running container alone is insufficient.

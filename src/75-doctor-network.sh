@@ -78,7 +78,7 @@ doctor_external() {
       continue
     fi
     rc=0
-    doctor_query curl "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
+    doctor_query curl --disable "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
     if (( rc == 0 )); then
       DOC_FACT["https$family"]=ok
       doctor_add "https$family" network ok "HTTPS IPv$family: контрольный ресурс доступен" "example.com, прямое соединение, проверка TLS включена." ""

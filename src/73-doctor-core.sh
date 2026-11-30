@@ -48,6 +48,9 @@ doctor_scan() {
     network) doctor_network_collect ;;
     services) doctor_services_collect ;;
   esac
+  if (( SECONDS >= DOC_DEADLINE )); then
+    doctor_add budget system unknown "Лимит времени диагностики достигнут" "Некоторые внешние проверки могли не выполниться." "Повтори нужную целевую диагностику."
+  fi
   doctor_correlate
   DOC_ELAPSED=$((SECONDS-start))
   return 0

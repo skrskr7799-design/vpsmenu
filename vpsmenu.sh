@@ -8029,6 +8029,9 @@ doctor_scan() {
     network) doctor_network_collect ;;
     services) doctor_services_collect ;;
   esac
+  if (( SECONDS >= DOC_DEADLINE )); then
+    doctor_add budget system unknown "Лимит времени диагностики достигнут" "Некоторые внешние проверки могли не выполниться." "Повтори нужную целевую диагностику."
+  fi
   doctor_correlate
   DOC_ELAPSED=$((SECONDS-start))
   return 0
@@ -8100,7 +8103,7 @@ doctor_load() {
   doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
 }
 doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
-  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; seen=1}}
+  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; for(i=7;i<=NF;i++)mount=mount " " $i; gsub(/[[:cntrl:]]/,"?",mount); seen=1}}
     END {if(!seen || !root) exit 1; print max,mount}'
 }
 doctor_disks() {
@@ -8243,7 +8246,7 @@ doctor_external() {
       continue
     fi
     rc=0
-    doctor_query curl "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
+    doctor_query curl --disable "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
     if (( rc == 0 )); then
       DOC_FACT["https$family"]=ok
       doctor_add "https$family" network ok "HTTPS IPv$family: контрольный ресурс доступен" "example.com, прямое соединение, проверка TLS включена." ""
@@ -8303,9 +8306,26 @@ doctor_ssh() {
   if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
     if cmd_exists sshd && config="$(doctor_query sshd -T 2>/dev/null)" && ports="$(detect_ssh_ports "$config")"; then
       doctor_add ssh_config services info "SSH: эффективная конфигурация прочитана" "Порты sshd -T: $ports; фактическая доступность не подтверждена." ""
+      doctor_ssh_listeners "$ports"
     else
       doctor_add ssh_config services unknown "SSH: конфигурация недоступна" "" "Проверь sshd -t вручную; Doctor не создаёт /run/sshd."
     fi
+  fi
+}
+doctor_ssh_missing_ports() { # expected list, ss -H -ltn rows; no process identity inferred
+  awk -v expected="$1" '
+    BEGIN {n=split(expected,p,/ +/);if(n==0)exit 1}
+    NF {if(NF<5 || $1!="LISTEN"){bad=1;next}; addr=$4;sub(/^.*:/,"",addr);if(addr!~/^[0-9]+$/){bad=1;next};seen[addr]=1}
+    END {if(bad)exit 1; for(i=1;i<=n;i++)if(!(p[i] in seen))printf "%s%s",(out++?" ":""),p[i]}' <<<"$2"
+}
+doctor_ssh_listeners() {
+  local rows missing
+  if ! rows="$(doctor_query ss -H -ltn 2>/dev/null)" || ! missing="$(doctor_ssh_missing_ports "$1" "$rows")"; then
+    doctor_add ssh_listeners services unknown "SSH: слушающие порты не подтверждены" "" ""
+  elif [[ -n $missing ]]; then
+    doctor_add ssh_listeners services warn "SSH: часть настроенных портов не слушается" "Не найдены TCP listener: $missing." "В socket-режиме проверь ListenStream и фактические порты. Не закрывай текущую SSH-сессию."
+  else
+    doctor_add ssh_listeners services info "TCP listener найдены для настроенных SSH-портов" "Не проверено, какой процесс владеет сокетом, и доступен ли он извне." ""
   fi
 }
 doctor_docker_counts() {
@@ -8671,18 +8691,20 @@ doctor_fact_keys() {
 }
 doctor_snapshot_write() {
   local i key value
-  printf 'schema\t1\nmode\t%s\ntime\t%s\n' "$DOC_MODE" "$(date -u +%FT%TZ)"
+  local stamp
+  stamp="$(date -u +%FT%TZ)" || return 1
+  printf 'schema\t1\nmode\t%s\ntime\t%s\n' "$DOC_MODE" "$stamp" || return 1
   for i in "${!DOC_IDS[@]}"; do
     [[ ${DOC_IDS[i]} =~ ^[a-z0-9_]+$ ]] || continue
-    case ${DOC_STATUS[i]} in ok|warn|bad|unknown|info) printf 'finding\t%s\t%s\n' "${DOC_IDS[i]}" "${DOC_STATUS[i]}" ;; esac
+    case ${DOC_STATUS[i]} in ok|warn|bad|unknown|info) printf 'finding\t%s\t%s\n' "${DOC_IDS[i]}" "${DOC_STATUS[i]}" || return 1 ;; esac
   done
   for i in "${!DOC_CAUSE_ID[@]}"; do
     [[ ${DOC_CAUSE_ID[i]} =~ ^[a-z0-9_]+$ ]] || continue
-    printf 'cause\t%s\t%s\t%s\n' "${DOC_CAUSE_ID[i]}" "${DOC_CAUSE_PRIORITY[i]}" "${DOC_CAUSE_CONF[i]}"
+    printf 'cause\t%s\t%s\t%s\n' "${DOC_CAUSE_ID[i]}" "${DOC_CAUSE_PRIORITY[i]}" "${DOC_CAUSE_CONF[i]}" || return 1
   done
   while IFS= read -r key; do
     value="$(doctor_fact "$key")"
-    if doctor_uint "$value"; then printf 'fact\t%s\t%s\n' "$key" "$value"; fi
+    if doctor_uint "$value"; then printf 'fact\t%s\t%s\n' "$key" "$value" || return 1; fi
   done < <(doctor_fact_keys)
   return 0
 }
@@ -8702,12 +8724,13 @@ doctor_history_save_locked() {
   local dir tmp stamp path i
   doctor_history_prepare || return 1
   dir="$(doctor_history_dir)"
+  [[ ! -L $dir/.lock ]] || return 1
   exec 8>"$dir/.lock" || return 1
   flock -x -w 5 8 || return 1
   stamp="$(date -u +%Y%m%dT%H%M%SZ-%N)" || return 1
   path="$dir/$stamp-$DOC_MODE.tsv"
   tmp="$(mktemp "$dir/.snapshot.XXXXXXXX")" || return 1
-  if ! doctor_snapshot_write >"$tmp" || ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$path"; then
+  if ! doctor_snapshot_write >"$tmp" || ! doctor_snapshot_valid "$tmp" || ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$path"; then
     rm -f -- "$tmp"; return 1
   fi
   doctor_history_list
@@ -8717,24 +8740,32 @@ doctor_history_save_locked() {
   printf '%s\n' "$path"
 }
 doctor_history_save() {
+  local previous=$DOC_SAVED_PATH
   DOC_SAVED_PATH=""
   DOC_PREVIOUS_PATH=""
   # Command substitution confines lock descriptor to child.
   DOC_SAVED_PATH="$(doctor_history_save_locked)" || return 1
   local path
+  if [[ -n $previous && $previous != "$DOC_SAVED_PATH" && $previous == *-"$DOC_MODE".tsv ]] && doctor_snapshot_valid "$previous"; then
+    DOC_PREVIOUS_PATH=$previous; return 0
+  fi
   doctor_history_list
   for path in "${DOC_HISTORY_FILES[@]}"; do
-    [[ $path != "$DOC_SAVED_PATH" && $path == *-"$DOC_MODE".tsv ]] || continue
+    [[ $path < "$DOC_SAVED_PATH" && $path == *-"$DOC_MODE".tsv ]] || continue
+    doctor_snapshot_valid "$path" || continue
     DOC_PREVIOUS_PATH=$path; break
   done
   return 0
 }
 doctor_snapshot_valid() {
   [[ -f $1 && ! -L $1 ]] || return 1
+  local bytes
+  bytes="$(stat -c %s -- "$1")" || return 1
+  (( bytes > 0 && bytes <= 65536 )) || return 1
   LC_ALL=C awk -F '\t' '
     NR==1 {if(NF!=2 || $1!="schema" || $2!="1")exit 1;next}
     NR==2 {if(NF!=2 || $1!="mode" || $2!~/^(quick|full|resources|network|services)$/)exit 1;next}
-    NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9TZ:-]+$/)exit 1;next}
+    NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/)exit 1;next}
     $1=="finding" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(ok|warn|bad|unknown|info)$/ {if(seen[$1,$2]++)exit 1;next}
     $1=="cause" && NF==4 && $2~/^[a-z0-9_]+$/ && $3~/^(urgent|high|normal)$/ && $4~/^(observed|supported|possible)$/ {if(seen[$1,$2]++)exit 1;next}
     $1=="fact" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(0|[1-9][0-9]*)$/ {if(seen[$1,$2]++)exit 1;next}
@@ -8814,6 +8845,7 @@ doctor_history_menu() {
   pick=$((10#$ASK_RESULT))
   (( pick > 0 && pick <= ${#DOC_HISTORY_FILES[@]} )) || return 0
   selected="${DOC_HISTORY_FILES[pick-1]}"
+  if ! doctor_snapshot_valid "$selected"; then err "Снимок повреждён или недоступен."; pause; return 1; fi
   doctor_report_txt "$selected" | show_paged
   if confirm "Экспортировать TXT и JSON?" N; then doctor_export "$selected" || err "Не удалось экспортировать."; fi
   pause
@@ -8821,13 +8853,15 @@ doctor_history_menu() {
 
 # ══════════════════════════ VPS Doctor: interface ══════════════════════════
 
-doctor_render() {
-  local i state label color
+doctor_render_summary() {
   printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
   printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
   echo
   doctor_render_causes
-  hr
+  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
+}
+doctor_render_details() {
+  local i state label color
   printf '  %sОтдельные проверки%s\n' "$C_BOLD" "$C_RESET"
   for state in bad warn unknown ok info; do
     case $state in
@@ -8845,7 +8879,18 @@ doctor_render() {
     done
   done
   echo
-  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
+}
+doctor_render() {
+  doctor_render_summary
+  hr
+  doctor_render_details
+}
+doctor_session_result() {
+  header "VPS Doctor — результат"
+  doctor_render_summary
+  if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
+    hint "Доступно сравнение с предыдущим снимком того же режима (пункт 5)."
+  fi
 }
 doctor_cli() {
   case $1 in quick|full|resources|network|services) ;; *) err "Режим Doctor: quick, full, resources, network, services"; return 64 ;; esac
@@ -8860,23 +8905,23 @@ doctor_session() {
     info "Собираю системные данные (без изменения настроек)…"
     doctor_scan "$mode" || return $?
     if ! doctor_history_save; then warn "Не удалось сохранить снимок; диагностика доступна."; fi
-    doctor_render
-    if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
-      hr
-      printf '  Сравнение с предыдущим снимком того же режима:\n'
-      doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" || warn "Сравнение недоступно."
-    fi
+    doctor_session_result
     while true; do
+      UI_MENU_ITEMS=()
       echo
       menu_item 1 "Рекомендации и переход к инструменту"
       menu_item 2 "Повторить диагностику"
       menu_item 3 "Экспорт TXT и JSON"
+      menu_item 4 "Подробные результаты"
+      menu_item 5 "Сравнение диагностик"
       menu_item 0 "Назад"
       read_choice
       case $CHOICE in
-        1) doctor_actions_menu; header "VPS Doctor — результат"; doctor_render ;;
+        1) doctor_actions_menu; doctor_session_result ;;
         2) break ;;
-        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi ;;
+        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi; pause; doctor_session_result ;;
+        4) doctor_render_details | show_paged; pause; doctor_session_result ;;
+        5) if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" | show_paged || warn "Сравнение недоступно."; else info "Нет предыдущего сопоставимого снимка."; fi; pause; doctor_session_result ;;
         0) return 0 ;;
         *) warn "Нет такого пункта." ;;
       esac

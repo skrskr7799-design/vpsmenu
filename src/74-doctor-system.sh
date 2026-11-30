@@ -64,7 +64,7 @@ doctor_load() {
   doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
 }
 doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
-  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; seen=1}}
+  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; for(i=7;i<=NF;i++)mount=mount " " $i; gsub(/[[:cntrl:]]/,"?",mount); seen=1}}
     END {if(!seen || !root) exit 1; print max,mount}'
 }
 doctor_disks() {

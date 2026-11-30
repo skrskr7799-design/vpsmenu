@@ -174,4 +174,30 @@ DOC_HISTORY_LIMIT=2
 doctor_history_save || fail "retention"
 doctor_history_list
 [[ ${#DOC_HISTORY_FILES[@]} == 2 ]] || fail "retention count"
+# Final integration regressions.
+[[ $(doctor_ssh_missing_ports "22 443" $'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nLISTEN 0 128 [::]:443 [::]:*') == "" ]] || fail "IPv4/IPv6 listeners"
+[[ $(doctor_ssh_missing_ports "22 443" 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*') == 443 ]] || fail "missing listener"
+if doctor_ssh_missing_ports "22" "malformed"; then fail "invalid ss rows"; fi
+[[ $(doctor_disk_summary <<'EOF'
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/a 1000 200 800 20% /
+/dev/b 1000 960 40 96% /data with spaces
+EOF
+) == '96 /data with spaces' ]] || fail "mount with spaces"
+if doctor_snapshot_write >/dev/full 2>/dev/null; then fail "snapshot write failure swallowed"; fi
+# A stale saved path must not be used across modes.
+doctor_reset; DOC_MODE=network
+doctor_add dns network unknown DNS
+doctor_history_save || fail "new mode"
+[[ -z $DOC_PREVIOUS_PATH ]] || fail "unexpected previous mode"
+# Menu flow: no real host calls, explicit repeat and exit.
+(
+  header() { :; }; info() { :; }; hint() { :; }; pause() { :; }
+  doctor_scan() { echo "$1" >>"$TMP/scans"; doctor_reset; DOC_MODE=$1; doctor_add fake resources ok Fake; }
+  doctor_history_save() { DOC_PREVIOUS_PATH=""; DOC_SAVED_PATH=""; }
+  doctor_render_summary() { :; }
+  read_choice() { if [[ $(wc -l <"$TMP/scans") == 1 ]]; then CHOICE=2; else CHOICE=0; fi; }
+  doctor_session quick || fail "session"
+  [[ $(cat "$TMP/scans") == $'quick\nquick' ]] || fail "repeat scan"
+) || fail "session fixture"
 echo "VPS Doctor core tests: OK"

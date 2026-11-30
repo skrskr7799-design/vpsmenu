@@ -1,12 +1,14 @@
 # ══════════════════════════ VPS Doctor: interface ══════════════════════════
 
-doctor_render() {
-  local i state label color
+doctor_render_summary() {
   printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
   printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
   echo
   doctor_render_causes
-  hr
+  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
+}
+doctor_render_details() {
+  local i state label color
   printf '  %sОтдельные проверки%s\n' "$C_BOLD" "$C_RESET"
   for state in bad warn unknown ok info; do
     case $state in
@@ -24,7 +26,18 @@ doctor_render() {
     done
   done
   echo
-  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
+}
+doctor_render() {
+  doctor_render_summary
+  hr
+  doctor_render_details
+}
+doctor_session_result() {
+  header "VPS Doctor — результат"
+  doctor_render_summary
+  if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
+    hint "Доступно сравнение с предыдущим снимком того же режима (пункт 5)."
+  fi
 }
 doctor_cli() {
   case $1 in quick|full|resources|network|services) ;; *) err "Режим Doctor: quick, full, resources, network, services"; return 64 ;; esac
@@ -39,23 +52,23 @@ doctor_session() {
     info "Собираю системные данные (без изменения настроек)…"
     doctor_scan "$mode" || return $?
     if ! doctor_history_save; then warn "Не удалось сохранить снимок; диагностика доступна."; fi
-    doctor_render
-    if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
-      hr
-      printf '  Сравнение с предыдущим снимком того же режима:\n'
-      doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" || warn "Сравнение недоступно."
-    fi
+    doctor_session_result
     while true; do
+      UI_MENU_ITEMS=()
       echo
       menu_item 1 "Рекомендации и переход к инструменту"
       menu_item 2 "Повторить диагностику"
       menu_item 3 "Экспорт TXT и JSON"
+      menu_item 4 "Подробные результаты"
+      menu_item 5 "Сравнение диагностик"
       menu_item 0 "Назад"
       read_choice
       case $CHOICE in
-        1) doctor_actions_menu; header "VPS Doctor — результат"; doctor_render ;;
+        1) doctor_actions_menu; doctor_session_result ;;
         2) break ;;
-        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi ;;
+        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi; pause; doctor_session_result ;;
+        4) doctor_render_details | show_paged; pause; doctor_session_result ;;
+        5) if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" | show_paged || warn "Сравнение недоступно."; else info "Нет предыдущего сопоставимого снимка."; fi; pause; doctor_session_result ;;
         0) return 0 ;;
         *) warn "Нет такого пункта." ;;
       esac

@@ -19,18 +19,20 @@ doctor_fact_keys() {
 }
 doctor_snapshot_write() {
   local i key value
-  printf 'schema\t1\nmode\t%s\ntime\t%s\n' "$DOC_MODE" "$(date -u +%FT%TZ)"
+  local stamp
+  stamp="$(date -u +%FT%TZ)" || return 1
+  printf 'schema\t1\nmode\t%s\ntime\t%s\n' "$DOC_MODE" "$stamp" || return 1
   for i in "${!DOC_IDS[@]}"; do
     [[ ${DOC_IDS[i]} =~ ^[a-z0-9_]+$ ]] || continue
-    case ${DOC_STATUS[i]} in ok|warn|bad|unknown|info) printf 'finding\t%s\t%s\n' "${DOC_IDS[i]}" "${DOC_STATUS[i]}" ;; esac
+    case ${DOC_STATUS[i]} in ok|warn|bad|unknown|info) printf 'finding\t%s\t%s\n' "${DOC_IDS[i]}" "${DOC_STATUS[i]}" || return 1 ;; esac
   done
   for i in "${!DOC_CAUSE_ID[@]}"; do
     [[ ${DOC_CAUSE_ID[i]} =~ ^[a-z0-9_]+$ ]] || continue
-    printf 'cause\t%s\t%s\t%s\n' "${DOC_CAUSE_ID[i]}" "${DOC_CAUSE_PRIORITY[i]}" "${DOC_CAUSE_CONF[i]}"
+    printf 'cause\t%s\t%s\t%s\n' "${DOC_CAUSE_ID[i]}" "${DOC_CAUSE_PRIORITY[i]}" "${DOC_CAUSE_CONF[i]}" || return 1
   done
   while IFS= read -r key; do
     value="$(doctor_fact "$key")"
-    if doctor_uint "$value"; then printf 'fact\t%s\t%s\n' "$key" "$value"; fi
+    if doctor_uint "$value"; then printf 'fact\t%s\t%s\n' "$key" "$value" || return 1; fi
   done < <(doctor_fact_keys)
   return 0
 }
@@ -50,12 +52,13 @@ doctor_history_save_locked() {
   local dir tmp stamp path i
   doctor_history_prepare || return 1
   dir="$(doctor_history_dir)"
+  [[ ! -L $dir/.lock ]] || return 1
   exec 8>"$dir/.lock" || return 1
   flock -x -w 5 8 || return 1
   stamp="$(date -u +%Y%m%dT%H%M%SZ-%N)" || return 1
   path="$dir/$stamp-$DOC_MODE.tsv"
   tmp="$(mktemp "$dir/.snapshot.XXXXXXXX")" || return 1
-  if ! doctor_snapshot_write >"$tmp" || ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$path"; then
+  if ! doctor_snapshot_write >"$tmp" || ! doctor_snapshot_valid "$tmp" || ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$path"; then
     rm -f -- "$tmp"; return 1
   fi
   doctor_history_list
@@ -65,24 +68,32 @@ doctor_history_save_locked() {
   printf '%s\n' "$path"
 }
 doctor_history_save() {
+  local previous=$DOC_SAVED_PATH
   DOC_SAVED_PATH=""
   DOC_PREVIOUS_PATH=""
   # Command substitution confines lock descriptor to child.
   DOC_SAVED_PATH="$(doctor_history_save_locked)" || return 1
   local path
+  if [[ -n $previous && $previous != "$DOC_SAVED_PATH" && $previous == *-"$DOC_MODE".tsv ]] && doctor_snapshot_valid "$previous"; then
+    DOC_PREVIOUS_PATH=$previous; return 0
+  fi
   doctor_history_list
   for path in "${DOC_HISTORY_FILES[@]}"; do
-    [[ $path != "$DOC_SAVED_PATH" && $path == *-"$DOC_MODE".tsv ]] || continue
+    [[ $path < "$DOC_SAVED_PATH" && $path == *-"$DOC_MODE".tsv ]] || continue
+    doctor_snapshot_valid "$path" || continue
     DOC_PREVIOUS_PATH=$path; break
   done
   return 0
 }
 doctor_snapshot_valid() {
   [[ -f $1 && ! -L $1 ]] || return 1
+  local bytes
+  bytes="$(stat -c %s -- "$1")" || return 1
+  (( bytes > 0 && bytes <= 65536 )) || return 1
   LC_ALL=C awk -F '\t' '
     NR==1 {if(NF!=2 || $1!="schema" || $2!="1")exit 1;next}
     NR==2 {if(NF!=2 || $1!="mode" || $2!~/^(quick|full|resources|network|services)$/)exit 1;next}
-    NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9TZ:-]+$/)exit 1;next}
+    NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/)exit 1;next}
     $1=="finding" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(ok|warn|bad|unknown|info)$/ {if(seen[$1,$2]++)exit 1;next}
     $1=="cause" && NF==4 && $2~/^[a-z0-9_]+$/ && $3~/^(urgent|high|normal)$/ && $4~/^(observed|supported|possible)$/ {if(seen[$1,$2]++)exit 1;next}
     $1=="fact" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(0|[1-9][0-9]*)$/ {if(seen[$1,$2]++)exit 1;next}
@@ -162,6 +173,7 @@ doctor_history_menu() {
   pick=$((10#$ASK_RESULT))
   (( pick > 0 && pick <= ${#DOC_HISTORY_FILES[@]} )) || return 0
   selected="${DOC_HISTORY_FILES[pick-1]}"
+  if ! doctor_snapshot_valid "$selected"; then err "Снимок повреждён или недоступен."; pause; return 1; fi
   doctor_report_txt "$selected" | show_paged
   if confirm "Экспортировать TXT и JSON?" N; then doctor_export "$selected" || err "Не удалось экспортировать."; fi
   pause

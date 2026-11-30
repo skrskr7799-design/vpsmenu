@@ -38,9 +38,26 @@ doctor_ssh() {
   if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
     if cmd_exists sshd && config="$(doctor_query sshd -T 2>/dev/null)" && ports="$(detect_ssh_ports "$config")"; then
       doctor_add ssh_config services info "SSH: эффективная конфигурация прочитана" "Порты sshd -T: $ports; фактическая доступность не подтверждена." ""
+      doctor_ssh_listeners "$ports"
     else
       doctor_add ssh_config services unknown "SSH: конфигурация недоступна" "" "Проверь sshd -t вручную; Doctor не создаёт /run/sshd."
     fi
+  fi
+}
+doctor_ssh_missing_ports() { # expected list, ss -H -ltn rows; no process identity inferred
+  awk -v expected="$1" '
+    BEGIN {n=split(expected,p,/ +/);if(n==0)exit 1}
+    NF {if(NF<5 || $1!="LISTEN"){bad=1;next}; addr=$4;sub(/^.*:/,"",addr);if(addr!~/^[0-9]+$/){bad=1;next};seen[addr]=1}
+    END {if(bad)exit 1; for(i=1;i<=n;i++)if(!(p[i] in seen))printf "%s%s",(out++?" ":""),p[i]}' <<<"$2"
+}
+doctor_ssh_listeners() {
+  local rows missing
+  if ! rows="$(doctor_query ss -H -ltn 2>/dev/null)" || ! missing="$(doctor_ssh_missing_ports "$1" "$rows")"; then
+    doctor_add ssh_listeners services unknown "SSH: слушающие порты не подтверждены" "" ""
+  elif [[ -n $missing ]]; then
+    doctor_add ssh_listeners services warn "SSH: часть настроенных портов не слушается" "Не найдены TCP listener: $missing." "В socket-режиме проверь ListenStream и фактические порты. Не закрывай текущую SSH-сессию."
+  else
+    doctor_add ssh_listeners services info "TCP listener найдены для настроенных SSH-портов" "Не проверено, какой процесс владеет сокетом, и доступен ли он извне." ""
   fi
 }
 doctor_docker_counts() {
