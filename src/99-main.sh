@@ -32,6 +32,7 @@ main_menu() {
     menu_item 12 "Управление скриптом (установка, обновление)"
     menu_item 13 "Профили серверов"
     menu_item 14 "Диагностика сети (speedtest, ping)"
+    menu_item 15 "VPS Toolkit — расширенная диагностика"
     menu_item 0 "Выход"
     echo; read_choice
     case $CHOICE in
@@ -55,6 +56,7 @@ main_menu() {
       12) menu_self ;;
       13) menu_profiles ;;
       14) menu_net ;;
+      15) menu_toolkit ;;
       0|q|Q) echo; ok "Пока!"; exit 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
