@@ -9,7 +9,8 @@ mod_docker() {
     else
       warn "Плагин docker compose не найден."
     fi
-    echo "  service: $(systemctl is-active docker 2>/dev/null) / $(systemctl is-enabled docker 2>/dev/null)"
+    ui_section "Состояние"
+    ui_service_rows docker
     if ! service_active docker; then
       warn "Служба docker не запущена."
       if confirm "Запустить и включить автозапуск?" Y; then
@@ -48,23 +49,33 @@ mod_docker_logrotate() {
   pause
 }
 
+docker_cleanup_apply() {
+  case $1 in
+    safe) docker image prune -f && docker builder prune -f ;;
+    deep) docker system prune -a -f ;;
+    *) return 1 ;;
+  esac
+}
+
 mod_docker_cleanup() {
   header "Docker: очистка места"
   if ! cmd_exists docker || ! service_active docker; then err "Docker не установлен или не запущен."; pause; return 1; fi
   docker system df
   echo
-  menu_item 1 "Безопасная: остановленные контейнеры, неиспользуемые сети, «висячие» образы, кэш сборки"
-  menu_item 2 "Глубокая: плюс ВСЕ образы, которые не используются контейнерами"
+  menu_item 1 "Безопасная: «висячие» образы и кэш сборки"
+  menu_item 2 "Глубокая: остановленные контейнеры, сети и неиспользуемые образы"
   menu_item 0 "Назад"
   echo; read_choice
   case $CHOICE in
     1)
-      warn "Тома (volumes) не затрагиваются."
-      if confirm "Выполнить безопасную очистку?" Y; then docker system prune -f; ok "Готово."; fi
+      warn "Контейнеры, сети и тома не удаляются."
+      confirm "Выполнить безопасную очистку?" N || return 0
+      if docker_cleanup_apply safe; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     2)
-      warn "Удалятся все образы, не привязанные к существующим контейнерам (в т.ч. образ остановленной ноды — он скачается заново)."
-      if confirm_word "Выполнить глубокую очистку?" "да"; then docker system prune -a -f; ok "Готово."; fi
+      warn "Удалятся остановленные контейнеры (включая их записываемые слои), неиспользуемые сети, образы и кэш. Тома не затрагиваются."
+      confirm_word "Выполнить глубокую очистку?" "да" || return 0
+      if docker_cleanup_apply deep; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     *) return 0 ;;
   esac
@@ -109,6 +120,9 @@ docker_install_apply() {
     if ! service_active docker; then
       if systemctl enable --now docker >/dev/null 2>&1; then ok "Docker запущен."; else err "Не удалось запустить Docker."; return 1; fi
     fi
+    if ! docker compose version >/dev/null 2>&1; then
+      err "Docker установлен, но отсутствует Compose v2. Установи совместимый плагин из репозитория Docker или дистрибутива."; return 1
+    fi
     return 0
   fi
   ensure_curl || return 1
@@ -127,7 +141,8 @@ docker_install_apply() {
   systemctl enable --now docker >/dev/null 2>&1
   if cmd_exists docker && service_active docker; then
     ok "Docker установлен: $(docker --version)"
-    docker compose version >/dev/null 2>&1 && ok "Compose: $(docker compose version)"
+    if docker compose version >/dev/null 2>&1; then ok "Compose: $(docker compose version)"
+    else err "Docker установлен, но Compose v2 недоступен."; return 1; fi
   else
     err "Docker установлен, но служба не запущена. Смотри: journalctl -u docker"; return 1
   fi

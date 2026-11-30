@@ -18,6 +18,8 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   if [[ $user == root ]]; then err "root — не новый пользователь."; return 1; fi
   if [[ ! $user =~ $USERNAME_RE ]]; then err "Недопустимое имя пользователя: $user"; return 1; fi
 
+  ensure_sudo || return 1
+  if ! cmd_exists adduser; then apt_install adduser || return 1; fi
   step "Создание пользователя"
   if id "$user" >/dev/null 2>&1; then
     warn "Пользователь '$user' уже существует — создание пропущено."
@@ -29,7 +31,7 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   fi
 
   local pst
-  pst="$(passwd -S "$user" 2>/dev/null | awk '{print $2}')"
+  pst="$(LC_ALL=C passwd -S "$user" 2>/dev/null | awk '{print $2}')"
   if [[ $pst != P ]]; then
     warn "У '$user' не задан пароль (статус: ${pst:-?}); для sudo он обычно нужен."
     if confirm "Задать пароль сейчас?" Y; then passwd "$user"; fi
@@ -49,11 +51,11 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   step "Проверка"
   id "$user"
   echo "  groups: $(groups "$user")"
-  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; fi
-  if grep -q 'may run the following' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then
+  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
+  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
     ok "sudoers подтверждает права sudo."
   else
-    warn "sudoers не показывает прав sudo для '$user' — проверь /etc/sudoers."
+    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
   fi
 
   local home grp do_copy=0
@@ -118,14 +120,25 @@ user_is_sudo_admin() { [[ $(user_sudo_status "$1") == yes ]]; }
 user_list_accounts() {
   local name uid home shell sudo_state marker current
   current="$(user_login_name)"
-  printf '  %-18s %-7s %-10s %s\n' "Пользователь" "UID" "sudo" "Домашний каталог"
-  printf '  %-18s %-7s %-10s %s\n' "------------------" "-------" "----------" "----------------"
+  ui_section "Учётные записи"
+  if (( ! UI_COMPACT )); then
+    ui_table_line "$(printf '%-18s %-7s %-10s %s' "Пользователь" "UID" "sudo" "Домашний каталог")"
+    hr
+  fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
     sudo_state="$(user_sudo_status "$name")"; marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="неизвестно" ;; esac
-    printf '  %-18s %-7s %-10s %s%s\n' "$name" "$uid" "$sudo_state" "$home" "$marker"
+    local row
+    row="$(printf '%-18s %-7s %-10s %s%s' "$name" "$uid" "$sudo_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2 > UI_W || ${#name}>18 || ${#uid}>7 )); then
+      ui_wrap "  " "$C_BOLD$name$C_RESET$marker" "    "
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
   done < <(getent passwd)
 }
 

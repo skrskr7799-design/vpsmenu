@@ -1,7 +1,7 @@
 # ══════════════════════════ Константы и глобальные переменные ══════════════════════════
 
 readonly APP_NAME="vpsmenu"
-readonly APP_VERSION="3.5.0"
+readonly APP_VERSION="3.5.1"
 readonly INSTALL_PATH="/usr/local/bin/${APP_NAME}"
 readonly LOG_FILE="${VPSMENU_LOG_FILE:-/var/log/${APP_NAME}.log}"
 
@@ -41,6 +41,9 @@ RAW_BASE="${VPSMENU_RAW_BASE:-https://raw.githubusercontent.com}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
 OS_PRETTY="Linux"
+OS_ID=""
+OS_VERSION=""
+OS_CODENAME=""
 ASK_RESULT=""
 CHOICE=""
 APT_UPDATED=0

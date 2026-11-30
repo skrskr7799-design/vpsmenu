@@ -21,12 +21,12 @@ ui_swallow_enter() { IFS= read -rsn1 -t 0.01 _ || true; }
 pause() {
   ui_flush_input
   if [[ -t 0 ]]; then
-    printf '  %sНажми любую клавишу…%s ' "$C_DIM" "$C_RESET"
+    hint "Нажми любую клавишу для продолжения…"
     IFS= read -rsn1 _ || true
     ui_swallow_enter
     echo
   else
-    read -r -p "  Нажми Enter, чтобы продолжить… " _ || true
+    read -r -p "  Нажми Enter для продолжения… " _ || true
   fi
 }
 
@@ -42,9 +42,9 @@ read_choice() {
   fi
   ui_flush_input
   if [[ $ctx == main_menu ]]; then
-    printf '  %sклавиша — выбрать · 0 или q — выход%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или q — выход"
   else
-    printf '  %sклавиша — выбрать · 0 или Esc — назад%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"

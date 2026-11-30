@@ -50,5 +50,48 @@ has "roman" "$examples" "example 1 retained"
 has "alice" "$examples" "example 2 retained"
 has "bob" "$examples" "example 3 retained"
 
+# Batch grouping preserves empty units, time zones, and invalid-date alignment.
+cat >"$LA_RAW" <<'EOF'
+system		2026-11-12T12:00:00+02:00	error example
+system		bad-date	error example
+system		2026-11-12T10:05:00Z	error example
+EOF
+la_build_groups || { echo "FAIL: batch grouping"; exit 1; }
+first="$(head -n 1 "$LA_GROUP_FILE")"
+eq "2" "$(cut -f1 <<<"$first")" "invalid timestamps skipped"
+eq "-" "$(cut -f3 <<<"$first")" "empty unit preserved for display"
+eq "2026-11-12T12:00:00+02:00" "$(cut -f4 <<<"$first")" "offset-aware first timestamp"
+eq "2026-11-12T10:05:00Z" "$(cut -f5 <<<"$first")" "offset-aware last timestamp"
+: >"$LA_RAW"
+printf '%s\n' '2026-11-12T10:00:00Z host sshd[12]: Failed password' '2026-11-12T10:00:00Z host kernel: error' >"$TMP/input"
+la_parse_lines system "" journal "$TMP/input"
+eq "1" "$(wc -l <"$LA_RAW" | tr -d ' ')" "system journal excludes SSH duplicates"
+has "kernel: error" "$(cat "$LA_RAW")" "journal body retained"
+: >"$LA_RAW"
+printf '%s\n' '2026-11-12T10:00:00Z ERROR failed' '2026-11-12T10:00:01Z INFO fine' '2026-11-12T10:00:02Z Warning slow' >"$TMP/input"
+export LA_PRIORITY=3
+la_parse_lines Docker app docker "$TMP/input"
+eq "1" "$(wc -l <"$LA_RAW" | tr -d ' ')" "Docker error filter"
+LA_PRIORITY=4
+: >"$LA_RAW"
+la_parse_lines Docker app docker "$TMP/input"
+eq "2" "$(wc -l <"$LA_RAW" | tr -d ' ')" "Docker warning filter"
+# SSH batch counts and examples; expired deadline must not execute a command.
+: >"$LA_RAW"
+LA_STATUS=""
+printf '%s\n' '2026-11-12T10:00:00Z host sshd[1]: Accepted publickey for alice' '2026-11-12T10:00:01Z host sshd[2]: Failed password for bob' '2026-11-12T10:00:02Z host sshd[3]: Invalid user guest' '2026-11-12T10:00:03Z host sshd[4]: Connection closed' >"$TMP/ssh"
+la_parse_ssh "$TMP/ssh" || exit 1
+eq 1 "$LA_SSH_OK" "SSH accepted count"
+eq 2 "$LA_SSH_FAIL" "SSH failed count"
+eq 2 "$(wc -l <"$LA_RAW" | tr -d ' ')" "SSH failure rows"
+has "SSH accepted:" "$LA_STATUS" "SSH accepted example"
+LA_DEADLINE=$((SECONDS + 1))
+eq 1 "$(la_budget_remaining)" "remaining deadline"
+SECONDS=$((LA_DEADLINE + 1))
+la_query touch "$TMP/must-not-exist"
+eq 124 "$?" "expired collection deadline"
+eq no "$([[ -e $TMP/must-not-exist ]] && echo yes || echo no)" "expired query skipped"
+LA_DEADLINE=0
+eq "$LA_TIMEOUT" "$(la_budget_remaining)" "normal per-query limit"
 echo "Log Analyzer tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -19,9 +19,44 @@ remna_require_compose() {
   fi
 }
 
-rcompose() {
-  if [[ ${1:-} == up ]]; then rm -f "$REMNA_STOP_FLAG"; fi
-  (cd "$REMNA_DIR" && docker compose "$@")
+rcompose() { (cd "$REMNA_DIR" && docker compose "$@"); }
+
+remna_locked() ( # same lock as watchdog, released automatically
+  install -d -m 0755 "$STATE_DIR" || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
+  flock -x -w 10 9 || { err "Другая операция Remnanode уже выполняется."; return 1; }
+  "$@"
+)
+
+remna_start_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — сначала восстанови проверенную копию."; return 1
+  fi
+  rcompose up -d || return 1
+  rm -f -- "$REMNA_STOP_FLAG"
+}
+
+remna_stop_apply() {
+  touch "$REMNA_STOP_FLAG" || return 1
+  if ! rcompose down; then
+    warn "Остановка не подтверждена; автоперезапуск оставлен отключённым до ручного запуска."
+    return 1
+  fi
+}
+
+remna_restart_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — перезапуск отменён."; return 1
+  fi
+  rcompose down && remna_start_apply
+}
+
+remna_update_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — обновление отменено."; return 1
+  fi
+  rcompose pull || { err "pull не удался — нода не остановлена."; return 1; }
+  remna_restart_apply
 }
 
 remna_edit_compose() {
@@ -78,12 +113,12 @@ mod_remna_setup() {
 
   if confirm "Запустить контейнер сейчас?" Y; then
     step "Запуск"
-    if rcompose up -d; then
+    if remna_locked remna_start_apply; then
       ok "Контейнер запущен."
       rcompose ps
       echo; remna_offer_logs
     else
-      err "Не удалось запустить. Проверь конфиг и логи."
+      err "Не удалось запустить. Проверь конфиг и логи."; pause; return 1
     fi
   fi
   pause
@@ -92,7 +127,7 @@ mod_remna_setup() {
 mod_remna_start() {
   header "Remnanode: запуск"
   remna_require_compose || { pause; return 1; }
-  if rcompose up -d; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; fi
+  if remna_locked remna_start_apply; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; pause; return 1; fi
   pause
 }
 
@@ -101,13 +136,11 @@ mod_remna_stop() {
   remna_require_compose || { pause; return 1; }
   warn "Контейнер будет остановлен и удалён (docker compose down). Конфиг и тома сохранятся."
   confirm "Остановить Remnanode?" N || { info "Отменено."; pause; return 0; }
-  if rcompose down; then
+  if remna_locked remna_stop_apply; then
     ok "Остановлено."
-    install -d -m 0755 "$STATE_DIR" 2>/dev/null
-    touch "$REMNA_STOP_FLAG"
     hint "Watchdog не будет перезапускать ноду, пока ты сам её не запустишь."
   else
-    err "Не удалось остановить."
+    err "Не удалось остановить."; pause; return 1
   fi
   pause
 }
@@ -116,10 +149,10 @@ mod_remna_restart() {
   header "Remnanode: перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  if rcompose down && rcompose up -d; then
+  if remna_locked remna_restart_apply; then
     ok "Перезапущено."; rcompose ps; echo; remna_offer_logs
   else
-    err "Перезапуск не удался."
+    err "Перезапуск не удался."; pause; return 1
   fi
   pause
 }
@@ -128,13 +161,8 @@ mod_remna_update() {
   header "Remnanode: обновление и перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  step "Загружаю свежие образы"
-  if ! rcompose pull; then
-    err "pull не удался — ноду НЕ останавливаю, она продолжает работать."
-    pause; return 1
-  fi
-  step "Пересоздаю контейнер"
-  if rcompose down && rcompose up -d; then
+  step "Загружаю образы и пересоздаю контейнер"
+  if remna_locked remna_update_apply; then
     ok "Обновлено и запущено."
     rcompose ps
     if confirm "Удалить старые неиспользуемые образы (docker image prune)?" Y; then
@@ -142,7 +170,7 @@ mod_remna_update() {
     fi
     echo; remna_offer_logs
   else
-    err "Не удалось поднять контейнер после обновления."
+    err "Обновление или запуск завершились ошибкой."; pause; return 1
   fi
   pause
 }
@@ -157,6 +185,10 @@ mod_remna_logs() {
 mod_remna_status() {
   header "Remnanode: статус"
   remna_require_compose || { pause; return 1; }
+  ui_section "Конфигурация"
+  ui_kv "Compose" "$REMNA_COMPOSE" 12
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then ui_line bad "Восстановление не завершено; запуск и Watchdog заблокированы."; fi
+  ui_section "Контейнеры"
   rcompose ps -a
   pause
 }
@@ -166,7 +198,7 @@ mod_remna_edit() {
   remna_require_docker || { pause; return 1; }
   [[ -d $REMNA_DIR ]] || mkdir -p "$REMNA_DIR"
   remna_edit_compose || { pause; return 1; }
-  remna_validate
+  remna_validate || { pause; return 1; }
   hint "Чтобы изменения применились — «Перезапустить»."
   pause
 }
@@ -229,7 +261,7 @@ remna_exec() { # remna_exec команда… — интерактивно вн�
   if (( rc == 126 || rc == 127 )); then
     err "Команда «$1» не найдена в контейнере (возможно, другая версия образа)."
   fi
-  return 0
+  return "$rc"
 }
 
 mod_remna_xlogs() {
@@ -264,49 +296,96 @@ mod_remna_backup() {
   pause
 }
 
+remna_archive_paths_ok() {
+  local listing
+  listing="$(tar -tzf "$1" 2>/dev/null)" || return 1
+  [[ -n $listing ]] || return 1
+  awk '
+    $0 !~ /^opt\/remnanode(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ {bad=1}
+    END {exit bad ? 1 : 0}
+  ' <<<"$listing"
+}
+
+remna_restore_backup() {
+  local dir=$1
+  [[ -d $dir ]] || return 0
+  if ! backup_create prerestore-remnanode "$dir"; then
+    err "Не удалось сохранить текущее состояние — восстановление отменено."; return 1
+  fi
+  ok "Текущее состояние сохранено: $BACKUP_RESULT"
+}
+
+remna_stage_archive() { # local trusted backup; regular files/directories only
+  local archive=$1 stage=$2 types
+  remna_archive_paths_ok "$archive" || return 1
+  types="$(LC_ALL=C tar -tvzf "$archive" 2>/dev/null)" || return 1
+  awk 'substr($0,1,1)!="-" && substr($0,1,1)!="d" {bad=1} END {exit bad ? 1 : 0}' <<<"$types" || return 1
+  tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions || return 1
+  [[ -s $stage/opt/remnanode/docker-compose.yml ]]
+}
+
+remna_restore_apply() ( # stage and validate before touching live files
+  local archive=$1 target=$2 stage marker=${3:-$REMNA_STOP_FLAG.restore-pending} recovery="нет (новая установка)"
+  stage="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  if ! remna_stage_archive "$archive" "$stage"; then err "Архив не прошёл проверку."; return 1; fi
+  if ! (cd "$stage/opt/remnanode" && docker compose config -q); then err "Конфигурация из архива не прошла проверку Compose."; return 1; fi
+  if [[ -d $target ]]; then
+    remna_restore_backup "$target" || return 1
+    recovery=$BACKUP_RESULT
+  fi
+  # Persist before live writes, including interruption. Keep independent of manual stop.
+  if ! (umask 077; printf '%s\n' "$recovery" >"$marker"); then
+    err "Не удалось установить защиту восстановления — копирование отменено."; return 1
+  fi
+  if ! mkdir -p "$target" || ! cp -a "$stage/opt/remnanode/." "$target/"; then
+    err "Копирование не завершено; возможны частичные изменения. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
+  fi
+  if ! (cd "$target" && docker compose config -q); then
+    err "Конфигурация после копирования не прошла проверку. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
+  fi
+  rm -f -- "$marker" || { err "Не удалось снять защиту восстановления."; return 1; }
+)
+
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
-  backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
-  local f=$BACKUP_PICKED listing
-  listing="$(tar -tzf "$f" 2>/dev/null)"
-  if [[ -z $listing ]] || grep -qv '^opt/remnanode' <<<"$listing"; then
+  backup_pick "*remnanode-*.tar.gz" || { pause; return 0; }
+  local f=$BACKUP_PICKED
+  if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
     pause; return 1
   fi
   warn "Файлы в $REMNA_DIR будут перезаписаны содержимым архива."
   confirm "Восстановить из $(basename "$f")?" N || { info "Отменено."; pause; return 0; }
-  if [[ -d $REMNA_DIR ]]; then
-    if backup_create prerestore-remnanode "$REMNA_DIR"; then ok "Текущее состояние сохранено: $BACKUP_RESULT"; fi
-  fi
-  if tar -xzf "$f" -C /; then
-    ok "Файлы восстановлены."
-    if cmd_exists docker && [[ -s $REMNA_COMPOSE ]] && remna_validate; then
-      if confirm "Перезапустить Remnanode с восстановленным конфигом?" Y; then
-        rcompose down && rcompose up -d && ok "Перезапущено." && rcompose ps
-      fi
-    fi
-  else
-    err "Не удалось распаковать архив."
+  if ! remna_locked remna_restore_apply "$f" "$REMNA_DIR"; then pause; return 1; fi
+  ok "Файлы восстановлены. Существующие файлы вне архива сохранены."
+  if confirm "Перезапустить Remnanode с восстановленным конфигом?" N; then
+    if remna_locked remna_restart_apply; then ok "Перезапущено."; rcompose ps; else err "Перезапуск не удался."; pause; return 1; fi
   fi
   pause
 }
 
-remna_is_running() {
-  service_active docker || return 1
+remna_running_status() { # 0 running, 1 stopped, 2 query failed
   [[ -s $REMNA_COMPOSE ]] || return 1
-  local n
-  n="$(cd "$REMNA_DIR" && docker compose ps --status running -q 2>/dev/null | wc -l)"
-  (( n > 0 ))
+  service_active docker || return 1
+  local ids
+  ids="$(cd "$REMNA_DIR" && timeout 10 docker compose ps --status running -q 2>/dev/null)" || return 2
+  [[ -n $ids ]]
 }
 
+remna_is_running() { remna_running_status; }
+
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
   if ! cmd_exists docker || ! service_active docker; then
     if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi
     return 0
   fi
   local n since st txt
-  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)"
+  n="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"

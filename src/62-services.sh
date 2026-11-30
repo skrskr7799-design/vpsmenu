@@ -93,13 +93,14 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   esac
   nm="$(ui_pad "$(ui_trunc "$name" 26)" 26)"
   sb="$(ui_pad "$(ui_trunc "$s" 9)" 9)"
-  if (( UI_COMPACT )); then
-    printf '  %s%d%s %s%s%s %s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" "$col" "$s" "$C_RESET"
+  if (( UI_COMPACT || ${#name}>26 || ${#s}>9 || ${#etxt}>6 )); then
+    ui_numbered "$n" "$col$ic$C_RESET $name"
+    ui_wrap "    " "$s · автозапуск: $etxt" "    "
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    printf '  %s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
-      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET"
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
 
@@ -117,11 +118,12 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     if (( pages < 1 )); then pages=1; fi
     if (( page >= pages )); then page=$(( pages - 1 )); fi
     header "$title"
-    printf '  %sФильтр:%s %s%s%s' "$C_DIM" "$C_RESET" "$C_BOLD" "$(svc_filter_title "$filter")" "$C_RESET"
-    if [[ -n $query ]]; then printf '  %sПоиск:%s «%s»' "$C_DIM" "$C_RESET" "$query"; fi
-    printf '  %s· служб: %d · стр. %d/%d%s\n\n' "$C_DIM" "$total" "$(( page + 1 ))" "$pages" "$C_RESET"
+    ui_kv "Фильтр" "$(svc_filter_title "$filter")" 10
+    if [[ -n $query ]]; then ui_kv "Поиск" "$query" 10; fi
+    ui_kv "Службы" "$total · стр. $((page+1))/$pages" 10
+    echo
     if (( total == 0 )); then
-      printf '  %sничего не найдено — смени фильтр (f) или поиск (/)%s\n' "$C_DIM" "$C_RESET"
+      hint "Ничего не найдено — смени фильтр (f) или поиск (/)"
     else
       for (( i = 0; i < per; i++ )); do
         idx=$(( page * per + i ))
@@ -131,7 +133,8 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     fi
     if (( UI_COMPACT )); then hintline="1–9 выбор · n/p стр. · f фильтр · / поиск · q выход"
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$hintline" "$C_RESET"
+    echo
+    hint "$hintline"
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
@@ -222,6 +225,7 @@ svc_run() { # svc_run ДЕЙСТВИЕ ЮНИТ — действие с защи
         warn "Состояние после $action: ${st:-?}"
         hint "Последние записи журнала:"
         svc_show_log_tail "$unit" 15
+        return 1
       fi
       ;;
   esac
@@ -298,7 +302,7 @@ svc_card_render() { # svc_card_render ЮНИТ — карточка службы
   if [[ $mem =~ ^[0-9]+$ ]] && (( ${#mem} < 15 )); then ui_kv "Память" "$(ui_human_kb $(( mem / 1024 )))" 11; fi
   if [[ -n ${p[ActiveEnterTimestamp]:-} ]]; then ui_kv "С момента" "${p[ActiveEnterTimestamp]}" 11; fi
   if [[ -n ${p[NRestarts]:-} && ${p[NRestarts]} != 0 ]]; then ui_kv "Рестартов" "${C_YELLOW}${p[NRestarts]}${C_RESET}" 11; fi
-  if [[ -n ${p[Restart]:-} ]]; then ui_kv "Restart" "${p[Restart]}" 11; fi
+  if [[ -n ${p[Restart]:-} ]]; then ui_kv "Перезапуск" "${p[Restart]}" 11; fi
   if [[ -n ${p[FragmentPath]:-} ]]; then ui_kv "Юнит" "$(ui_trunc "${p[FragmentPath]}" $(( UI_W - 15 )))" 11; fi
   reason="$(svc_critical_reason "$unit")"
   if [[ -n $reason ]]; then echo; ui_line warn "Критичная служба — $reason"; fi
@@ -375,14 +379,14 @@ mod_svc_daemon_reload() {
 
 menu_services() {
   if ! cmd_exists systemctl || [[ ! -d /run/systemd/system ]]; then
-    header "Service Manager"
+    header "Управление службами"
     err "systemd недоступен на этой системе."
     pause
     return 1
   fi
   local nrun nfail
   while true; do
-    header "Service Manager"
+    header "Управление службами"
     nrun="$(systemctl list-units --type=service --state=running --no-legend --plain --no-pager 2>/dev/null | wc -l)"
     nfail="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
     ui_line ok "Работает служб: $nrun"

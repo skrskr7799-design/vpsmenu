@@ -126,19 +126,22 @@ st_docker_names() { # «ID имя» всех контейнеров (для ра
 
 st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов контейнеров, крупные первыми
   local f dir id size name names
+  local -A by_id=()
   [[ -d $ST_DOCKER_DIR ]] || return 0
   names="$(st_docker_names)"
+  while read -r id name; do
+    [[ -n $id && -n $name ]] && by_id[$id]=$name
+  done <<<"$names"
   for f in "$ST_DOCKER_DIR"/*/*-json.log; do
-    [[ -f $f && ! -L $f && ! -L "$(dirname "$f")" ]] || continue
-    dir="$(basename "$(dirname "$f")")"
-    id=${dir:0:12}
-    size="$(stat -c %s "$f" 2>/dev/null)"
-    name="$(awk -v i="$id" '$1 == i {print $2; exit}' <<<"$names")"
-    printf '%s\t%s\t%s\n' "${size:-0}" "${name:-$id}" "$f"
+    dir=${f%/*}
+    [[ -f $f && ! -L $f && ! -L $dir ]] || continue
+    id=${dir##*/}; id=${id:0:12}
+    size="$(stat -c %s "$f" 2>/dev/null)" || continue
+    printf '%s\t%s\t%s\n' "$size" "${by_id[$id]:-$id}" "$f"
   done | sort -rn
 }
 
-st_autoremove_sim() { apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -213,8 +216,9 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 
 # ── Обзор: куда ушло место ──────────────────────────────────────────────────
 st_overview_render() {
-  local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
+  local kb path pct shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
+  local snapshot
   ui_section "Диски и файловые системы"
   while read -r fs fstype size used _ pct mnt; do
     pct=${pct%\%}
@@ -243,28 +247,30 @@ st_overview_render() {
   for line in "${ST_ROWS[@]}"; do
     kb=${line%%|*}; path=${line#*|}
     pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-    printf '  %s %s%4d%%%s %s  %s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+    ui_meter "$path" "$pct" "$(ui_human_kb "$kb")"
     line="$(st_hint_for "$path")"
-    if [[ -n $line && $shown -lt 4 ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 19)" "$C_DIM" "$line" "$C_RESET"; shown=$(( shown + 1 )); fi
+    if [[ -n $line && $shown -lt 4 ]]; then hint "↳ $line"; shown=$(( shown + 1 )); fi
   done
 
   ui_section "Что можно почистить"
   jkb="$(st_journal_kb)"
   ui_kv "Журнал" "$(ui_human_kb "$jkb") ${C_DIM}systemd (journalctl)${C_RESET}" 11
-  rkb="$(st_logs_rotated_list | st_sum_bytes_kb)"; rcount="$(st_logs_rotated_list | wc -l)"
+  snapshot="$(st_logs_rotated_list)"
+  read -r rkb rcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s/1024,n}' <<<"$snapshot")
   ui_kv "Логи" "архивы старше ${ST_LOG_AGE_DAYS} дн.: $(ui_human_kb "${rkb:-0}") ${C_DIM}($rcount файлов)${C_RESET}" 11
   mapfile -t rows < <(st_logs_big_list 50 3)
   for line in "${rows[@]}"; do
     [[ -n $line ]] || continue
-    printf '  %s %s%s  %s%s\n' "$(ui_pad "" 11)" "$C_DIM" "$(ui_pad "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" 7)" "$(ui_trunc "${line#*$'\t'}" $(( UI_W - 24 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" "${line#*$'\t'}" 11
   done
   if st_docker_ok; then
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
-      printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
+      ui_kv "Docker" "$t: $total шт., активных $active · $size · освобождаемо $recl" 11
     done
-    docker_kb="$(st_docker_logs_list | st_sum_bytes_kb)"
+    snapshot="$(st_docker_logs_list)"
+    docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
     if (( ${docker_kb:-0} > 0 )); then
-      name="$(st_docker_logs_list | head -n 1 | cut -f2)"
+      name="$(awk -F '\t' 'NR==1 {print $2}' <<<"$snapshot")"
       ui_kv "Docker" "логи контейнеров: $(ui_human_kb "$docker_kb") ${C_DIM}(больше всего у «$name»)${C_RESET}" 11
     fi
   else
@@ -272,10 +278,12 @@ st_overview_render() {
   fi
   ak="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$ak")" 11
-  kern_kb="$(st_old_kernels | awk -F'\t' '{s += $1} END {printf "%d", s}')"; kcount="$(st_old_kernels | wc -l)"
+  snapshot="$(st_old_kernels)"
+  read -r kern_kb kcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
   ui_kv "Ядра" "устаревших пакетов: $kcount · $(ui_human_kb "${kern_kb:-0}") ${C_DIM}(снимет autoremove)${C_RESET}" 11
   if cmd_exists snap; then
-    snap_kb="$(st_snap_old_list | awk -F'\t' '{s += $1} END {printf "%d", s}')"; scount="$(st_snap_old_list | wc -l)"
+    snapshot="$(st_snap_old_list)"
+    read -r snap_kb scount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
     ui_kv "Snap" "старых ревизий: $scount · $(ui_human_kb "${snap_kb:-0}")" 11
   fi
   crash_kb="$(st_crash_list | st_sum_bytes_kb)"
@@ -303,19 +311,21 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
       scan=0
     fi
     header "Проводник: $dir"
-    printf '  %sВсего в каталоге:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$(ui_human_kb "$ST_TOTAL_KB")" "$C_RESET"
+    ui_kv "Всего" "$(ui_human_kb "$ST_TOTAL_KB")" 10
     if (( ST_PARTIAL )); then ui_line warn "Подсчёт остановлен по времени — результат неполный"; fi
     echo
     if (( ${#ST_ROWS[@]} == 0 )); then printf '  %sвнутри нет вложенных каталогов или файлов%s\n' "$C_DIM" "$C_RESET"; fi
     for i in "${!ST_ROWS[@]}"; do
       line=${ST_ROWS[$i]}; kb=${line%%|*}; path=${line#*|}
       pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-      printf '  %s%d%s %s %s%3d%%%s %s %s\n' "${C_BOLD}${C_CYAN}" "$(( i + 1 ))" "$C_RESET" "$(ui_bar "$pct" 10)" "$C_BOLD" "$pct" "$C_RESET" \
-        "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+      ui_numbered "$((i+1))" "$path"
+      ui_wrap "    " "$(ui_bar "$pct" 8) $pct% · $(ui_human_kb "$kb")" "    "
       hintt="$(st_hint_for "$path")"
-      if [[ -n $hintt ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 21)" "$C_DIM" "$hintt" "$C_RESET"; fi
+      if [[ -n $hintt ]]; then hint "↳ $hintt"; fi
     done
-    printf '\n  %s1–9 зайти · u вверх · q назад%s\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+    echo
+    hint "1–9 зайти · u вверх · q назад"
+    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])
@@ -402,14 +412,14 @@ mod_st_safe_clean() {
   for i in "${!ST_PLAN_IDS[@]}"; do
     est=${ST_PLAN_EST[$i]}
     if (( est >= 0 )); then
-      printf '   %s•%s %s %s%s%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_BOLD" "$(ui_human_kb "$est")" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · $(ui_human_kb "$est")"
       total=$(( total + est ))
     else
-      printf '   %s•%s %s %sпо данным docker%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_DIM" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · по данным Docker"
     fi
   done
   echo
-  printf '  Ориентировочно освободится: %s%s%s и ещё сколько-то в Docker\n' "$C_BOLD" "$(ui_human_kb "$total")" "$C_RESET"
+  ui_kv "Освободится" "Ориентировочно $(ui_human_kb "$total") и дополнительно в Docker" 12
   hint "Не затрагиваются: тома Docker, остановленные контейнеры, старые ядра, ваши файлы."
   echo
   confirm "Выполнить очистку?" N || { info "Отменено."; pause; return 0; }
@@ -435,7 +445,7 @@ st_pick_file() { # st_pick_file «байты<TAB>[имя<TAB>]путь»… → 
     line=${lines[$i]}
     sz=${line%%$'\t'*}
     label=${line#*$'\t'}
-    menu_item "$(( i + 1 ))" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 7) $(ui_trunc "${label//$'\t'/  }" $(( UI_W - 14 )))"
+    menu_item "$(( i + 1 ))" "$(ui_human_kb $(( sz / 1024 ))) · ${label//$'\t'/  }"
   done
   menu_item 0 "Назад"
   echo; read_choice
@@ -495,7 +505,7 @@ mod_st_logs_rotated() {
   if (( n == 0 )); then ok "Архивов старше $ST_LOG_AGE_DAYS дн. нет."; pause; return 0; fi
   info "Будет удалено файлов: $n, около $(ui_human_kb "${kb:-0}"). Самые крупные:"
   st_logs_rotated_list | sort -rn | head -n 5 | while IFS=$'\t' read -r f path; do
-    printf '    %s%s  %s%s\n' "$C_DIM" "$(ui_pad "$(ui_human_kb $(( f / 1024 )))" 7)" "$(ui_trunc "$path" $(( UI_W - 14 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( f / 1024 )))" "$path" 8
   done
   hint "Текущие (активные) журналы не затрагиваются."
   confirm "Удалить эти архивы?" N || { info "Отменено."; pause; return 0; }
@@ -630,7 +640,7 @@ mod_st_snap_crash() {
 }
 
 mod_st_report() {
-  header "Отчёт Storage Analyzer"
+  header "Отчёт анализатора хранилища"
   if st_report_generate; then
     ok "Отчёт сохранён: $ST_REPORT_PATH"
     hint "Права доступа: 600. В отчёте — файловые системы, inode, крупные каталоги и Docker."
@@ -650,7 +660,7 @@ mod_st_bigfiles() {
   if [[ -z $found ]]; then ok "Файлов от $mb МБ не найдено."; pause; return 0; fi
   echo
   while IFS=$'\t' read -r sz path; do
-    printf '  %s%s%s  %s\n' "$C_BOLD" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 8)" "$C_RESET" "$(ui_trunc "$path" $(( UI_W - 14 )))"
+    ui_kv "$(ui_human_kb $(( sz / 1024 )))" "$path" 8
   done <<<"$found"
   echo
   hint "Удалять такие файлы автоматически я не берусь: это может быть база данных или образ."
@@ -661,7 +671,7 @@ mod_st_bigfiles() {
 menu_storage() {
   local av
   while true; do
-    header "Storage Analyzer"
+    header "Анализ хранилища"
     av="$(df -P / 2>/dev/null | awk 'NR == 2 {gsub("%", "", $5); print $5}')"
     if [[ $av =~ ^[0-9]+$ ]]; then ui_meter "Диск /" "$av" "свободно $(ui_human_kb "$(st_avail_kb)")"; echo; fi
     menu_item 1 "Куда ушло место (обзор)"

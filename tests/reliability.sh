@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Regression tests: system mutations use temporary files or stubs.
+# shellcheck disable=SC2034
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export VPSMENU_SOURCE_ONLY=1 NO_COLOR=1
+export VPSMENU_LOG_FILE="$TMP/log" VPSMENU_CONF_FILE="$TMP/conf" VPSMENU_BACKUP_DIR="$TMP/backups"
+export VPSMENU_STATE_DIR="$TMP/state" VPSMENU_PROFILE_DIR="$TMP/profiles"
+# shellcheck source=/dev/null
+source ./vpsmenu.sh
+fail() { echo "FAIL: $*" >&2; exit 1; }
+file="$TMP/swap"; fstab="$TMP/fstab"; sysctl_file="$TMP/swappiness"
+printf '%s none swap sw 0 0\n' "$file" >"$fstab"
+touch "$file" "$sysctl_file"
+MOCK_SWAP_ACTIVE="$file"; failoff=1
+swapon() { printf '%s\n' "$MOCK_SWAP_ACTIVE"; }
+swapoff() { (( failoff )) && return 1; MOCK_SWAP_ACTIVE=""; }
+if swap_remove_apply "$file" "$fstab" "$sysctl_file"; then fail "swapoff failure accepted"; fi
+[[ -e $file && -e $sysctl_file ]] && grep -Fq "$file" "$fstab" || fail "swap files modified after failed swapoff"
+failoff=0
+swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
+[[ ! -e $file && ! -e $sysctl_file && ! -s $fstab ]] || fail "swap removal incomplete"
+# Persistent settings: isolated paths, no real swapon/sysctl.
+(
+  f="$TMP/persist.fstab"; sf="$TMP/persist.sysctl"; file="$TMP/persist.swap"
+  printf '# fixture\n' >"$f"
+  backup_prepare() { return 1; }
+  if swap_persist_apply "$file" "$f" "$sf" 10; then fail "fstab backup failure accepted"; fi
+  [[ $(cat "$f") == "# fixture" && ! -e $sf ]] || fail "fstab changed after backup failure"
+  backup_prepare() { mkdir -p "$BACKUP_DIR"; }
+  sysctl() { return 1; }
+  if swap_persist_apply "$file" "$f" "$sf" 10; then fail "sysctl failure accepted"; fi
+  grep -Fq "$file none swap sw 0 0" "$f" || fail "persistent swap entry"
+  sysctl() { return 0; }
+  swap_persist_apply "$file" "$f" "$sf" 10 || fail "persistent swap settings"
+  [[ $(grep -Fc "$file none swap sw 0 0" "$f") == 1 ]] || fail "duplicate swap entry"
+  if swap_persist_apply "$file" "$f" "$TMP/nonexistent/file" 10; then fail "sysctl write failure accepted"; fi
+) || fail "swap persistence fixture"
+calls="$TMP/docker.calls"; faildocker=0
+docker() { printf '%s\n' "$*" >>"$calls"; (( ! faildocker )); }
+docker_cleanup_apply safe || fail "safe Docker cleanup"
+[[ $(cat "$calls") == $'image prune -f\nbuilder prune -f' ]] || fail "unexpected Docker command"
+: >"$calls"; faildocker=1
+if docker_cleanup_apply safe; then fail "Docker failure ignored"; fi
+[[ $(cat "$calls") == "image prune -f" ]] || fail "cleanup continued after failure"
+tar() { printf '%s\n' "${LISTING:-opt/remnanode/docker-compose.yml}"; return "${TAR_RC:-0}"; }
+remna_archive_paths_ok dummy || fail "valid archive path"
+LISTING=opt/remnanode-other/file
+if remna_archive_paths_ok dummy; then fail "invalid sibling accepted"; fi
+LISTING=opt/remnanode/../other
+if remna_archive_paths_ok dummy; then fail "parent path accepted"; fi
+LISTING=opt/remnanode/file; TAR_RC=2
+if remna_archive_paths_ok dummy; then fail "tar failure accepted"; fi
+backup_create() { return 1; }
+if remna_restore_backup "$TMP"; then fail "backup failure accepted"; fi
+header() { :; }
+pause() { :; }
+confirm() { return 0; }
+reboot_prompt() { :; }
+profile_plan() { PLAN_IDS=(user root keys bbr); PLAN_TITLES=(user root keys bbr); }
+profile_step() { STEP_PAUSED=0; printf '%s\n' "$1" >>"$TMP/steps"; [[ $1 != user ]]; }
+if profile_apply >"$TMP/profile.out"; then fail "partial profile reported success"; fi
+[[ $(cat "$TMP/steps") == $'user\nbbr' ]] || fail "dependent SSH steps ran after user failure"
+grep -Eq '^  Ошибки[[:space:]]+1[[:space:]]*$' "$TMP/profile.out" || fail "profile error count"
+cmd_exists() { return 0; }
+timeout() { return 124; }
+service_active() { return 1; }
+dash_security_refresh
+[[ -z $DASH_UPD_ALL && -z $DASH_SSH_FAILED ]] || fail "unavailable data reported as zero"
+# The real SSH discovery must not fall back to port 22 on errors.
+install() { return 0; }
+sshd() { return 1; }
+if detect_ssh_ports >/dev/null; then fail "failed SSH discovery accepted"; fi
+sshd() { printf 'port 2222\nport 22\n'; }
+[[ $(detect_ssh_ports) == "22 2222" ]] || fail "SSH port discovery"
+ufw() { fail "UFW invoked before input validation"; }
+if ufw_apply "" ""; then fail "empty SSH ports accepted"; fi
+if ufw_apply "22" "99999"; then fail "invalid extra port accepted"; fi
+# Failed sources must not masquerade as a healthy audit.
+if audit_apt_security_count >/dev/null; then fail "APT failure accepted"; fi
+service_active() { return 0; }
+audit_reset
+audit_check_docker
+[[ ${AUD_STATUS[0]} == skip ]] || fail "failed Docker port query reported healthy"
+audit_reset
+audit_check_docker_deep
+[[ ${AUD_STATUS[0]} == skip ]] || fail "failed Docker inspect reported healthy"
+conf_set WATCHDOG_INTERVAL invalid
+conf_set WATCHDOG_MAX_ATTEMPTS 999
+[[ $(wd_interval) == 1 && $(wd_max_attempts) == 3 ]] || fail "watchdog invalid config"
+# Config values are literal, not sed replacement strings.
+conf_set TEST_LITERAL 'a&b|c\d=1' || fail "literal config write"
+[[ $(conf_get TEST_LITERAL) == 'a&b|c\d=1' ]] || fail "literal config value changed"
+if conf_set TEST_LITERAL $'bad\nvalue'; then fail "multiline config accepted"; fi
+kv_set "$TMP/kv" test first || fail "kv set"
+kv_set "$TMP/kv" test second || fail "kv replace"
+[[ $(kv_get "$TMP/kv" test) == second ]] || fail "kv value"
+kv_del "$TMP/kv" test || fail "kv delete"
+[[ -z $(kv_get "$TMP/kv" test) ]] || fail "kv delete value"
+# Shared lock excludes a simultaneous manual operation, without touching real services.
+( flock -x 9 || exit 1
+  if flock -n "$TMP/manual.lock" true; then exit 1; fi
+) 9>"$TMP/manual.lock" || fail "flock exclusivity"
+# Snapshot consumers must not invoke sshd again.
+sshd() { return 1; }
+[[ $(sshd_effective permitrootlogin $'permitrootlogin no\nport 2222') == no ]] || fail "SSH snapshot field"
+[[ $(detect_ssh_ports $'port 2222\nport 22') == "22 2222" ]] || fail "SSH snapshot ports"
+# Subsequent CPU samples must not sleep again.
+DASH_CPU_TOTAL=100; DASH_CPU_IDLE=60
+dash_cpu_sample() { echo '80 150'; }
+sleep() { fail "warm CPU sample slept"; }
+dash_cpu_refresh || fail "warm CPU sample"
+[[ $DASH_CPU_PCT == 60 ]] || fail "warm CPU percentage"
+echo "Reliability tests: OK"

@@ -213,12 +213,16 @@ profile_step_user() {
 
 profile_step_ufw() {
   if ! cmd_exists ufw; then apt_install ufw || return 1; fi
-  ufw_apply "$(detect_ssh_ports)" "${P[UFW_EXTRA_PORTS]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ufw_apply "$ports" "${P[UFW_EXTRA_PORTS]}"
 }
 
 profile_step_f2b() {
   f2b_install_apply || return 1
-  f2b_write_jail "$(detect_ssh_ports | tr ' ' ',')" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  f2b_write_jail "${ports// /,}" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
 }
 
 profile_step_docker() {
@@ -236,10 +240,10 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     update)    sys_update_run ;;
     tz)        tz_ntp_apply "${P[TIMEZONE]}" ;;
     user)      profile_step_user ;;
-    root)      mod_ssh_disable_root; STEP_PAUSED=1 ;;
-    keys)      mod_ssh_keys_only; STEP_PAUSED=1 ;;
+    root) STEP_PAUSED=1; mod_ssh_disable_root || return 1; [[ "$(sshd_effective permitrootlogin)" == no ]] || return 2 ;;
+    keys) STEP_PAUSED=1; mod_ssh_keys_only || return 1; [[ "$(sshd_effective passwordauthentication)" == no && "$(sshd_effective kbdinteractiveauthentication)" == no ]] || return 2 ;;
     ufw)       profile_step_ufw ;;
-    nft)       mod_nft_setup; STEP_PAUSED=1 ;;
+    nft) STEP_PAUSED=1; mod_nft_setup || return 1; service_active nftables && service_enabled nftables || return 2 ;;
     f2b)       profile_step_f2b ;;
     docker)    profile_step_docker ;;
     bbr)       bbr_apply ;;
@@ -247,20 +251,20 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     autoupd)   autoupdates_apply "${P[AUTOREBOOT]}" ;;
     speedtest) speedtest_install ;;
     netbird)   nb_install_apply ;;
-    remna)     mod_remna_setup; STEP_PAUSED=1 ;;
+    remna) STEP_PAUSED=1; mod_remna_setup || return 1; remna_is_running || return 2 ;;
     watchdog)  watchdog_enable "${P[WATCHDOG_AUTORESTART]}" ;;
-    warp)      mod_warp; STEP_PAUSED=1 ;;
+    warp) STEP_PAUSED=1; mod_warp || return 1; warp_detected || return 2 ;;
     *)         err "Неизвестный шаг: $1"; return 1 ;;
   esac
 }
 
 profile_apply() { # применяет профиль из массива P
   profile_plan
-  local total=${#PLAN_IDS[@]} i n=0 id title
+  local total=${#PLAN_IDS[@]} i n=0 id title rc failed=0 unverified=0 succeeded=0 user_failed=0
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   hint "Шаги, влияющие на доступ к серверу (запрет root, вход по ключам), как всегда, потребуют подтверждения."
   confirm "Применить профиль?" Y || { info "Отменено."; return 1; }
@@ -270,22 +274,41 @@ profile_apply() { # применяет профиль из массива P
     title=${PLAN_TITLES[$i]}
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
+    if (( user_failed )) && [[ $id == root || $id == keys ]]; then
+      warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
+      unverified=$((unverified + 1))
+      continue
+    fi
     if profile_step "$id"; then
+      succeeded=$((succeeded + 1))
       log INFO "Профиль: шаг «$title» выполнен"
     else
-      warn "Шаг «$title» завершился с ошибкой."
+      rc=$?
+      if (( rc == 2 )) && (( STEP_PAUSED )); then
+        unverified=$((unverified + 1))
+        warn "Шаг «$title»: итоговое состояние не подтверждено."
+      else
+        failed=$((failed + 1))
+        [[ $id != user ]] || user_failed=1
+        warn "Шаг «$title» завершился с ошибкой."
+      fi
       if (( ! STEP_PAUSED )); then pause; fi
-      confirm "Продолжить со следующим шагом?" Y || { info "Применение остановлено."; return 1; }
+      confirm "Продолжить со следующим шагом?" N || { info "Применение остановлено."; return 1; }
       continue
     fi
     if (( ! STEP_PAUSED )); then pause; fi
   done
-  header "Профиль применён"
-  ok "Все шаги выполнены."
+  header "Итоги профиля"
+  ui_section "Результат"
+  ui_kv "Выполнено" "$succeeded/$total" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Не подтверждено или пропущено" "$unverified" 12
+  if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
-  return 0
+  (( failed == 0 && unverified == 0 ))
 }
 
 pq_bool() { # pq_bool КЛЮЧ "Вопрос"
@@ -410,7 +433,7 @@ mod_profile_manual() {
   header "Профиль вручную: итог"
   if (( ${#PLAN_IDS[@]} == 0 )); then warn "Ничего не выбрано."; pause; return 0; fi
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   menu_item 1 "Применить сейчас"
   menu_item 2 "Сохранить как профиль"
@@ -435,7 +458,7 @@ mod_profile_saved() {
     info "Сохранённых профилей пока нет (создай: «Настроить вручную» → «Сохранить»)."
     pause; return 0
   fi
-  for f in "${files[@]}"; do i=$((i + 1)); printf '  %2d  %s\n' "$i" "$(basename "$f" .conf)"; done
+  for f in "${files[@]}"; do i=$((i + 1)); ui_numbered "$i" "$(basename "$f" .conf)"; done
   ask_re "Номер профиля (Enter — отмена)" "" '^[0-9]*$' "Нужен номер из списка."
   [[ -z $ASK_RESULT ]] && return 0
   if (( 10#$ASK_RESULT < 1 || 10#$ASK_RESULT > ${#files[@]} )); then err "Нет такого номера."; pause; return 1; fi
@@ -480,7 +503,7 @@ mod_profile_download() {
   ok "Профиль прочитан и проверен."
   profile_plan
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   install -d -m 0700 "$PROFILE_DIR"
   if confirm "Сохранить локально как '$name'?" Y; then

@@ -11,27 +11,34 @@ wd_autorestart_on() { [[ "$(conf_get WATCHDOG_AUTORESTART)" == 1 ]]; }
 wd_interval() {
   local v
   v="$(conf_get WATCHDOG_INTERVAL)"
-  printf '%s' "${v:-1}"
+  [[ $v =~ ^([1-9]|[1-5][0-9]|60)$ ]] || v=1
+  printf '%s' "$v"
 }
 
 wd_max_attempts() {
   local v
   v="$(conf_get WATCHDOG_MAX_ATTEMPTS)"
-  printf '%s' "${v:-3}"
+  [[ $v =~ ^([1-9]|10)$ ]] || v=3
+  printf '%s' "$v"
 }
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
 
-watchdog_run() { # вызывается таймером systemd: vpsmenu --watchdog
+watchdog_run() ( # lock is held only while this check executes
   [[ -s $REMNA_COMPOSE ]] || return 0
-  install -d -m 0755 "$STATE_DIR" 2>/dev/null
-  exec 9>"$STATE_DIR/watchdog.lock"
+  install -d -m 0755 "$STATE_DIR" 2>/dev/null || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
-  local now prev att max
+  local now prev att max probe restarts
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    wd_state_set status restore_pending
+    log WARN "Watchdog: восстановление не завершено, автозапуск заблокирован."
+    return 0
+  fi
   if [[ -f $REMNA_STOP_FLAG ]]; then
     wd_state_set status stopped
     wd_state_del down_since
@@ -39,7 +46,13 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   fi
 
   prev="$(wd_state_get status)"
-  if remna_is_running; then
+  probe=0
+  remna_running_status || probe=$?
+  if (( probe == 2 )); then
+    log WARN "Watchdog: состояние Docker не подтверждено, автоперезапуск пропущен."
+    return 1
+  fi
+  if (( probe == 0 )); then
     if [[ $prev == down || $prev == failed ]]; then log INFO "Remnanode снова работает."; fi
     wd_state_set status up
     wd_state_del down_since
@@ -56,7 +69,8 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   wd_autorestart_on || return 0
 
   att="$(wd_state_get attempts)"
-  att=${att:-0}
+  [[ $att =~ ^[0-9]{1,2}$ ]] || att=0
+  att=$((10#$att))
   max="$(wd_max_attempts)"
   if (( att >= max )); then
     wd_state_set status failed
@@ -65,20 +79,27 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   att=$((att + 1))
   wd_state_set attempts "$att"
   log WARN "Авто-перезапуск Remnanode: попытка $att из $max."
-  service_active docker || systemctl start docker
-  (cd "$REMNA_DIR" && docker compose up -d >/dev/null 2>&1)
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! service_active docker && ! systemctl start docker; then log ERROR "Watchdog: не удалось запустить Docker."; return 1; fi
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! (cd "$REMNA_DIR" && timeout 60 docker compose up -d >/dev/null 2>&1); then
+    log ERROR "Watchdog: compose up завершился ошибкой."; return 1
+  fi
   sleep 5
   if remna_is_running; then
     wd_state_set status up
     wd_state_del down_since
     wd_state_set attempts 0
     wd_state_set last_restart "$now"
-    wd_state_set restarts_total "$(( $(wd_state_get restarts_total || echo 0) + 1 ))"
+    restarts="$(wd_state_get restarts_total)"
+    [[ $restarts =~ ^[0-9]{1,9}$ ]] || restarts=0
+    wd_state_set restarts_total "$((10#$restarts + 1))"
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."
+    return 1
   fi
-}
+)
 
 wd_write_units() {
   if [[ ! -x $INSTALL_PATH ]]; then
@@ -86,7 +107,7 @@ wd_write_units() {
     hint "Сначала: Сам скрипт → «Установить эту копию в систему»."
     return 1
   fi
-  cat >"$WD_SERVICE" <<EOF
+  cat >"$WD_SERVICE" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: проверка Remnanode
 After=docker.service
@@ -95,7 +116,7 @@ After=docker.service
 Type=oneshot
 ExecStart=${INSTALL_PATH} --watchdog
 EOF
-  cat >"$WD_TIMER" <<EOF
+  cat >"$WD_TIMER" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: периодическая проверка Remnanode
 
@@ -112,8 +133,8 @@ EOF
 
 watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
   wd_write_units || return 1
-  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1"; fi
-  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0; fi
+  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1" || return 1; fi
+  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0 || return 1; fi
   if systemctl enable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1; then
     ok "Watchdog включён: проверка каждые $(wd_interval) мин."
     if wd_autorestart_on; then info "Автоперезапуск: включён."; else info "Автоперезапуск: выключен (нода только помечается в меню как упавшая)."; fi
@@ -123,31 +144,35 @@ watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
 }
 
 watchdog_disable() {
-  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1
-  rm -f "$WD_SERVICE" "$WD_TIMER"
-  systemctl daemon-reload
+  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1 || { err "Не удалось выключить таймер."; return 1; }
+  rm -f "$WD_SERVICE" "$WD_TIMER" || return 1
+  systemctl daemon-reload || return 1
   ok "Watchdog выключен."
 }
 
 mod_wd_status() {
-  header "Watchdog Remnanode"
-  if wd_enabled; then ok "Контроль: включён (проверка каждые $(wd_interval) мин)"; else info "Контроль: выключен"; fi
+  header "Контроль Remnanode"
+  ui_section "Настройки контроля"
+  if wd_enabled; then ui_kv "Контроль" "$(badge ok 'Включён')" 14; else ui_kv "Контроль" "$(badge off 'Выключен')" 14; fi
+  ui_kv "Интервал" "$(wd_interval) мин" 14
   if wd_autorestart_on; then
-    ok "Автоперезапуск: включён (до $(wd_max_attempts) попыток подряд)"
+    ui_kv "Автоперезапуск" "$(badge ok 'Включён')" 14
   else
-    info "Автоперезапуск: выключен (по умолчанию)"
+    ui_kv "Автоперезапуск" "$(badge off 'Выключен')" 14
   fi
-  echo
+  ui_section "Последнее наблюдение"
   local st since
   st="$(wd_state_get status)"
   since="$(wd_state_get down_since)"
-  info "Состояние по данным watchdog: ${st:-нет данных}"
-  if [[ -n $since ]]; then info "Не работает с: $(date -d "@$since" '+%d.%m.%Y %H:%M')"; fi
-  info "Попыток в текущем сбое: $(wd_state_get attempts)/$(wd_max_attempts) · всего авто-перезапусков: $(wd_state_get restarts_total)"
-  if [[ -n "$(wd_state_get last_check)" ]]; then info "Последняя проверка: $(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')"; fi
+  ui_kv "Состояние" "${st:-нет данных}" 14
+  if [[ -n $since ]]; then ui_kv "Не работает с" "$(date -d "@$since" '+%d.%m.%Y %H:%M')" 14; fi
+  ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
+  ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
+  if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then warn "Восстановление не завершено — Watchdog не запускает ноду."; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
-  hint "Последние события:"
+  ui_section "Последние события"
   grep -E 'Remnanode' "$LOG_FILE" 2>/dev/null | tail -n 6 | sed 's/^/    /'
   pause
 }
@@ -211,7 +236,7 @@ mod_wd_log() {
 
 menu_watchdog() {
   while true; do
-    header "Remnanode: watchdog"
+    header "Remnanode: контроль"
     if wd_enabled; then info "Контроль включён · автоперезапуск: $(wd_autorestart_on && echo включён || echo выключен)"; else info "Контроль выключен"; fi
     echo
     menu_item 1 "Статус и события"

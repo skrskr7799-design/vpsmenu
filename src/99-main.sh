@@ -8,15 +8,15 @@ main_menu() {
       hr
     fi
     if [[ -n $UPDATE_AVAILABLE ]]; then
-      printf '  %s▲ Доступна новая версия скрипта: %s → %s (пункт 12 → 1)%s\n' "$C_YELLOW" "$APP_VERSION" "$UPDATE_AVAILABLE" "$C_RESET"
+      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
       hr
     fi
-    menu_item d "Dashboard — состояние сервера"
-    menu_item s "Service Manager — службы systemd"
-    menu_item a "Security Audit — проверка безопасности"
+    menu_item d "Панель состояния сервера"
+    menu_item s "Управление службами systemd"
+    menu_item a "Аудит безопасности"
     menu_item n "NetBird — приватная сеть (VPN)"
-    menu_item m "Storage Analyzer — куда ушло место"
-    menu_item l "Log Analyzer — журналы и ошибки"
+    menu_item m "Анализ диска и хранилища"
+    menu_item l "Журналы и ошибки"
     echo
     menu_item 1 "Пользователи"
     menu_item 2 "SSH: root, ключи, порт"
@@ -29,9 +29,11 @@ main_menu() {
     menu_item 9 "Оптимизация и обслуживание"
     menu_item 10 "Мастер быстрой настройки"
     menu_item 11 "Обзор системы"
-    menu_item 12 "Сам скрипт (обновление, установка)"
+    menu_item 12 "Управление скриптом (установка, обновление)"
     menu_item 13 "Профили серверов"
     menu_item 14 "Диагностика сети (speedtest, ping)"
+    menu_item 15 "VPS Toolkit — расширенная диагностика"
+    menu_item 16 "VPS Doctor — поиск причин неисправностей"
     menu_item 0 "Выход"
     echo; read_choice
     case $CHOICE in
@@ -55,6 +57,8 @@ main_menu() {
       12) menu_self ;;
       13) menu_profiles ;;
       14) menu_net ;;
+      15) menu_toolkit ;;
+      16) menu_doctor ;;
       0|q|Q) echo; ok "Пока!"; exit 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
@@ -64,10 +68,13 @@ main_menu() {
 main() {
   case "${1:-}" in
     --install)  self_install; exit $? ;;
-    --update)   check_os; mod_update; exit 0 ;;
+    --update)   check_os; mod_update; exit $? ;;
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    --doctor)   os_pretty_init; doctor_cli "${2:-quick}"; exit $? ;;
+    "") ;;
+    *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac
   check_os
   log INFO "Запуск ${APP_NAME} ${APP_VERSION} (${SUDO_USER:-root})"

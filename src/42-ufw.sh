@@ -21,7 +21,7 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)"
+  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
@@ -98,7 +98,8 @@ mod_ufw_delete() {
 mod_ufw_logging() {
   header "UFW: логирование"
   if ! cmd_exists ufw; then err "UFW не установлен."; pause; return 1; fi
-  info "Текущий уровень: $(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')"
+  ui_section "Текущие настройки"
+  ui_kv "Логирование" "$(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')" 12
   hint "По умолчанию low — для большинства случаев этого достаточно."
   ask_re "Уровень (off / low / medium / high / full)" "low" '^(off|low|medium|high|full)$' \
     "Допустимо: off, low, medium, high, full."
@@ -109,8 +110,8 @@ mod_ufw_logging() {
 menu_ufw() {
   while true; do
     header "3. UFW"
-    menu_item 1 "Установить / первичная настройка (или показать статус)"
-    menu_item 2 "Статус подробно"
+    menu_item 1 "Установка / настройка / статус"
+    menu_item 2 "Подробный статус"
     menu_item 3 "Открыть порт"
     menu_item 4 "Удалить правило"
     menu_item 5 "Уровень логирования"
@@ -133,10 +134,17 @@ ufw_apply() { # ufw_apply "порты SSH через пробел" ["доп. п�
   local p
   read -r -a sshp <<<"$1"
   read -r -a extra <<<"${2:-}"
+  if (( ${#sshp[@]} == 0 )); then err "SSH-порты не определены."; return 1; fi
+  for p in "${sshp[@]}"; do valid_port "$p" || { err "Некорректный SSH-порт: $p"; return 1; }; done
+  for p in "${extra[@]}"; do
+    [[ $p =~ ^[0-9]+(/(tcp|udp))?$ ]] && valid_port "${p%%/*}" || { err "Некорректный дополнительный порт: $p"; return 1; }
+  done
+  local status
+  status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; return 1; }
 
-  if ufw_is_active; then
+  if grep -q '^Status: active' <<<"$status"; then
     info "UFW уже включён — только добавляю правила."
-  elif ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
+  elif grep -q '^Status: inactive' <<<"$status" && ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
     ok "Политики по умолчанию: входящие закрыты, исходящие открыты."
   else
     err "Не удалось задать политики."; return 1

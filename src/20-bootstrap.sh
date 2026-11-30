@@ -2,7 +2,7 @@
 
 usage() {
   cat <<EOF
-${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
+${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
 
 Использование:
   ${APP_NAME}              запустить меню
@@ -11,6 +11,7 @@ ${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
   ${APP_NAME} --watchdog   разовая проверка Remnanode (вызывается таймером systemd)
   ${APP_NAME} --dashboard  показать Dashboard один раз и выйти (работает и без терминала)
   ${APP_NAME} --audit [quick|full]  проверка безопасности; код выхода 0 — порядок, 1 — есть высокие, 2 — критичные
+  ${APP_NAME} --doctor [quick|full|resources|network|services]  диагностика; 0 — без находок, 1 — предупреждения, 2 — проблемы, 3 — неполные данные
   ${APP_NAME} --version    показать версию
   ${APP_NAME} --help       эта справка
 EOF
@@ -26,11 +27,11 @@ if [[ -z ${VPSMENU_SOURCE_ONLY:-} && $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1 && [[ -f $SELF ]]; then
     exec sudo -- bash "$SELF" "$@"
   fi
-  echo "Нужны права root. Запусти через sudo: sudo bash vpsmenu.sh" >&2
+  echo "Нужны права root. Используй sudo bash vpsmenu.sh или войди под root (su -)." >&2
   exit 1
 fi
 
-if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ( ! -t 0 || ! -t 1 ) ]]; then
+if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ${1:-} != --doctor && ( ! -t 0 || ! -t 1 ) ]]; then
   echo "Скрипту нужен интерактивный терминал." >&2
   exit 1
 fi

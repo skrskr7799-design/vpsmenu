@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 #  vpsmenu — интерактивное меню первичной настройки и обслуживания VPS
-#  Целевая система: Ubuntu 22.04 / 24.04. Запуск от root или через sudo.
+#  Целевые системы: Ubuntu 22.04/24.04/26.04, Debian 12/13 (новые ОС — проверка совместимости).
 #
 #  Первый запуск:  sudo bash vpsmenu.sh   (предложит установить скрипт как команду)
 #  Дальше:         vpsmenu                (сам запросит sudo)
@@ -22,7 +22,7 @@ set -uo pipefail
 # ══════════════════════════ Константы и глобальные переменные ══════════════════════════
 
 readonly APP_NAME="vpsmenu"
-readonly APP_VERSION="3.5.0"
+readonly APP_VERSION="3.5.1"
 readonly INSTALL_PATH="/usr/local/bin/${APP_NAME}"
 readonly LOG_FILE="${VPSMENU_LOG_FILE:-/var/log/${APP_NAME}.log}"
 
@@ -62,6 +62,9 @@ RAW_BASE="${VPSMENU_RAW_BASE:-https://raw.githubusercontent.com}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
 OS_PRETTY="Linux"
+OS_ID=""
+OS_VERSION=""
+OS_CODENAME=""
 ASK_RESULT=""
 CHOICE=""
 APT_UPDATED=0
@@ -73,7 +76,7 @@ UPDATE_AVAILABLE=""
 
 usage() {
   cat <<EOF
-${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
+${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
 
 Использование:
   ${APP_NAME}              запустить меню
@@ -82,6 +85,7 @@ ${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
   ${APP_NAME} --watchdog   разовая проверка Remnanode (вызывается таймером systemd)
   ${APP_NAME} --dashboard  показать Dashboard один раз и выйти (работает и без терминала)
   ${APP_NAME} --audit [quick|full]  проверка безопасности; код выхода 0 — порядок, 1 — есть высокие, 2 — критичные
+  ${APP_NAME} --doctor [quick|full|resources|network|services]  диагностика; 0 — без находок, 1 — предупреждения, 2 — проблемы, 3 — неполные данные
   ${APP_NAME} --version    показать версию
   ${APP_NAME} --help       эта справка
 EOF
@@ -97,11 +101,11 @@ if [[ -z ${VPSMENU_SOURCE_ONLY:-} && $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1 && [[ -f $SELF ]]; then
     exec sudo -- bash "$SELF" "$@"
   fi
-  echo "Нужны права root. Запусти через sudo: sudo bash vpsmenu.sh" >&2
+  echo "Нужны права root. Используй sudo bash vpsmenu.sh или войди под root (su -)." >&2
   exit 1
 fi
 
-if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ( ! -t 0 || ! -t 1 ) ]]; then
+if [[ -z ${VPSMENU_SOURCE_ONLY:-} && ${1:-} != --install && ${1:-} != --watchdog && ${1:-} != --dashboard && ${1:-} != --audit && ${1:-} != --doctor && ( ! -t 0 || ! -t 1 ) ]]; then
   echo "Скрипту нужен интерактивный терминал." >&2
   exit 1
 fi
@@ -131,10 +135,10 @@ declare -a UI_MENU_ITEMS=()
 declare -A MENU_TITLES=(
   [menu_ssh]="SSH" [menu_ufw]="UFW" [menu_nft]="nftables" [menu_f2b]="Fail2ban" [menu_docker]="Docker"
   [menu_remna]="Remnanode" [menu_watchdog]="Watchdog" [menu_maint]="Обслуживание" [menu_self]="Скрипт"
-  [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Service Manager" [menu_logs]="Log Analyzer" [menu_audit]="Security Audit" [menu_netbird]="NetBird"
+  [menu_storage]="Хранилище" [mod_user]="Пользователи" [menu_doctor]="VPS Doctor" [menu_toolkit]="VPS Toolkit" [menu_profiles]="Профили" [menu_net]="Сеть" [menu_services]="Управление службами" [menu_logs]="Журналы" [menu_audit]="Аудит безопасности" [menu_netbird]="NetBird"
 )
 
-log()  { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
+log()  { printf '%(%F %T)T [%s] %s\n' -1 "$1" "$2" >>"$LOG_FILE" 2>/dev/null || true; }
 
 info() { printf '%s[i]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; log INFO "$*"; }
 
@@ -146,60 +150,119 @@ err()  { printf '%s[✘]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; log ERROR "$*"; }
 
 step() { printf '\n%s%s▶ %s%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; log STEP "$*"; }
 
-hint() { printf '    %s%s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
-  local cols
-  cols="$(tput cols 2>/dev/null || echo 80)"
-  [[ $cols =~ ^[0-9]+$ ]] || cols=80
+  local cols="" size
+  # fd 3 captures stdout before command substitution changes fd 1.
+  if [[ -t 3 ]] && size="$(stty size <&3 2>/dev/null)"; then
+    cols="${size##* }"
+  fi
+  if [[ ! $cols =~ ^[1-9][0-9]{0,3}$ ]]; then
+    cols="$(tput cols 2>/dev/null || echo 80)"
+  fi
+  [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
   UI_W=$(( cols > 78 ? 78 : cols ))
-  if (( UI_W < 40 )); then UI_W=40; fi
+  if (( UI_W < 24 )); then UI_W=24; fi
   if (( cols < 64 )); then UI_COMPACT=1; else UI_COMPACT=0; fi
-}
+} 3>&1
 
 trap ui_refresh_size WINCH
 
 # ── Строки: видимая длина, отступы, обрезка ─────────────────────────────────
-ui_vlen() { # видимая длина строки без ANSI-последовательностей
-  local s=$1 esc=$'\e'
-  while [[ $s == *"${esc}["* ]]; do
-    s="${s%%"${esc}["*}${s#*"${esc}["*m}"
+ui_visible_text() { # return stripped text via caller-local output variable
+  local raw=$1 esc=$'\e'
+  while [[ $raw == *"${esc}["*m* ]]; do
+    raw="${raw%%"${esc}["*}${raw#*"${esc}["*m}"
   done
-  printf '%s' "${#s}"
+  printf -v "$2" '%s' "$raw"
+}
+
+ui_vlen() {
+  local plain
+  ui_visible_text "$1" plain
+  printf '%s' "${#plain}"
 }
 
 ui_pad() { # ui_pad "текст" ширина — дополняет пробелами справа (кириллица считается по символам)
-  local s=$1 w=$2 n
-  n="$(ui_vlen "$s")"
+  local s=$1 w=$2 n plain
+  ui_visible_text "$s" plain
+  n=${#plain}
   printf '%s' "$s"
   if (( n < w )); then printf '%*s' $(( w - n )) ''; fi
 }
 
 ui_trunc() { # ui_trunc "обычный текст" ширина — обрезает с «…» (только текст без цветов)
   local s=$1 w=$2
+  if (( w <= 0 )); then return 0; fi
   if (( ${#s} > w )); then s="${s:0:$(( w - 1 ))}…"; fi
   printf '%s' "$s"
 }
 
 ui_rule() { # ui_rule N [символ]
   local n=$1 ch=${2:-─} s
+  if (( n <= 0 )); then return 0; fi
   printf -v s '%*s' "$n" ''
   printf '%s' "${s// /$ch}"
 }
 
 hr() { printf '  %s%s%s\n' "$C_DIM" "$(ui_rule $(( UI_W - 2 )))" "$C_RESET"; }
 
+# Wrap internal UI text within the logical terminal width. Preserve SGR on short
+# lines; on wrapped values strip SGR rather than split an escape sequence.
+# Width uses Bash UTF-8 characters (Russian/Latin/box drawing), not full wcwidth.
+ui_wrap() { # first prefix, text, continuation prefix
+  local prefix=$1 value=$2 next=$3 plain chunk tail room cut i line
+  ui_visible_text "$value" plain
+  if [[ $plain != *$'\n'* ]] && (( $(ui_vlen "$prefix") + ${#plain} <= UI_W )); then
+    printf '%s%s\n' "$prefix" "$value"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then printf '%s\n' "$prefix"; prefix=$next; continue; fi
+    while [[ -n $line ]]; do
+      room=$((UI_W-$(ui_vlen "$prefix")))
+      if (( room < 1 )); then prefix=""; room=$UI_W; fi
+      if (( ${#line} <= room )); then
+        printf '%s%s\n' "$prefix" "$line"
+        prefix=$next
+        break
+      fi
+      chunk="${line:0:room}"; cut=$room
+      # Prefer a word boundary when it does not waste most of the line.
+      if [[ ${line:room:1} != " " ]]; then
+        for ((i=room-1;i>=room/2 && i>0;i--)); do
+          if [[ ${chunk:i:1} == " " ]]; then cut=$i; break; fi
+        done
+      fi
+      printf '%s%s\n' "$prefix" "${line:0:cut}"
+      tail="${line:cut}"
+      while [[ $tail == " "* ]]; do tail="${tail:1}"; done
+      line=$tail; prefix=$next
+    done
+  done <<<"$plain"
+  return 0
+}
 # ── Блоки интерфейса ────────────────────────────────────────────────────────
 ui_section() { # ui_section "Название" — разделитель с заголовком
   local t=$1 n
+  t="$(ui_trunc "$t" $(( UI_W - 9 )))"
   n=$(( UI_W - ${#t} - 6 ))
-  if (( n < 3 )); then n=3; fi
   printf '\n  %s──%s %s%s%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$t" "$C_RESET" "$C_DIM" "$(ui_rule "$n")" "$C_RESET"
 }
 
 ui_kv() { # ui_kv "Метка" "значение" [ширина метки]
-  printf '  %s %s\n' "$(ui_pad "${C_DIM}$1${C_RESET}" "${3:-9}")" "$2"
+  local label=$1 value=$2 w=${3:-9} prefix
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=9
+  # Long labels and narrow terminals use an indented second line.
+  if (( UI_W < 40 || ${#label} > w || UI_W-w-3 < 16 )); then
+    ui_wrap "  $C_DIM" "$label$C_RESET" "  "
+    ui_wrap "    " "$value" "    "
+  else
+    prefix="  $(ui_pad "$C_DIM$label$C_RESET" "$w") "
+    ui_wrap "$prefix" "$value" "$(ui_rule "$((w+3))" ' ')"
+  fi
 }
 
 ui_line() { # ui_line ok|warn|bad|off "текст" — строка со значком состояния
@@ -210,12 +273,51 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
     bad)  ic="✘"; col=$C_RED ;;
     *)    ic="·"; col=$C_DIM ;;
   esac
-  printf '  %s%s%s %s\n' "$col" "$ic" "$C_RESET" "$2"
+  ui_wrap "  $col$ic$C_RESET " "$2" "    "
+}
+
+# Content numbers are not menu keys.
+ui_numbered() {
+  ui_wrap "$(printf '  %s%2s%s  ' "$C_CYAN" "$1" "$C_RESET")" "$2" "      "
+}
+ui_table_line() {
+  ui_wrap "  " "$1" "    "
+}
+ui_service_badge() {
+  case ${1:-} in
+    active) badge ok "Работает" ;;
+    inactive) badge off "Не запущена" ;;
+    failed) badge bad "Ошибка" ;;
+    activating) badge warn "Запускается" ;;
+    deactivating) badge warn "Останавливается" ;;
+    reloading) badge warn "Перезагружается" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_enabled_badge() {
+  case ${1:-} in
+    enabled) badge ok "Включён" ;;
+    enabled-runtime) badge ok "Включён временно" ;;
+    disabled) badge off "Выключен" ;;
+    masked|masked-runtime) badge warn "Заблокирован ($1)" ;;
+    "") badge off "Неизвестно" ;;
+    *) badge off "$1" ;;
+  esac
+}
+ui_service_rows() {
+  local unit=$1 active enabled
+  active="$(systemctl is-active "$unit" 2>/dev/null)" || true
+  enabled="$(systemctl is-enabled "$unit" 2>/dev/null)" || true
+  ui_kv "Служба" "$(ui_service_badge "$active")" 12
+  ui_kv "Автозапуск" "$(ui_enabled_badge "$enabled")" 12
 }
 
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
   local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
+  [[ $w =~ ^[1-9][0-9]?$ ]] || w=1
   if (( pct > 100 )); then pct=100; fi
   filled=$(( (pct * w + 50) / 100 ))
   level=$pct
@@ -230,12 +332,25 @@ ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% з
 }
 
 ui_meter() { # ui_meter "Метка" ПРОЦЕНТ "текст" — строка со шкалой
-  local label=$1 pct=${2:-0} text=${3:-} bw room
-  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  local label=$1 pct=${2:-0} text=${3:-} bw room prefix
+  [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
+  pct=$((10#$pct))
   bw=$(( UI_COMPACT ? 10 : 20 ))
-  room=$(( UI_W - 2 - 7 - 1 - bw - 1 - 4 - 2 ))
-  if (( room < 8 )); then room=8; fi
-  printf '  %s %s %s%3d%%%s  %s\n' "$(ui_pad "$label" 7)" "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_trunc "$text" "$room")"
+  if (( UI_W < 40 || ${#label} > 7 || pct > 999 )); then
+    ui_wrap "  " "$label" "    "
+    bw=$((UI_W-15)); (( bw <= 20 )) || bw=20
+    printf '    %s %s%d%%%s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+    return 0
+  fi
+  prefix="  $(ui_pad "$label" 7) $(ui_bar "$pct" "$bw") $(printf '%s%3d%%%s' "$C_BOLD" "$pct" "$C_RESET")  "
+  room=$(( UI_W - $(ui_vlen "$prefix") ))
+  if (( room < 8 )); then
+    printf '%s\n' "$prefix"
+    [[ -z $text ]] || ui_wrap "    " "$text" "    "
+  else
+    ui_wrap "$prefix" "$text" "    "
+  fi
 }
 
 ui_human_kb() { # килобайты → 340K / 512M / 1.2G
@@ -287,7 +402,8 @@ header() { # header "Название экрана"
   left="VPS MENU  v${APP_VERSION}"
   right="${OS_PRETTY} · ${UI_HOST}"
   if (( UI_COMPACT )); then
-    printf '\n  %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "VPS MENU" "$C_RESET" "$C_DIM" "v${APP_VERSION} · ${UI_HOST}" "$C_RESET"
+    echo
+    ui_wrap "  ${C_BOLD}${C_CYAN}VPS MENU${C_RESET} " "${C_DIM}v${APP_VERSION} · ${UI_HOST}${C_RESET}" "  "
   else
     inner=$(( UI_W - 4 ))
     if (( ${#left} + ${#right} + 4 > inner )); then right="$(ui_trunc "$right" $(( inner - ${#left} - 4 )))"; fi
@@ -300,24 +416,25 @@ header() { # header "Название экрана"
 
   # путь по вложенным меню берём из стека вызовов
   for (( i = ${#FUNCNAME[@]} - 1; i >= 1; i-- )); do
-    fn=${FUNCNAME[$i]}
+    fn=${FUNCNAME[$i]:-}
+    [[ -n $fn ]] || continue
     t=${MENU_TITLES[$fn]:-}
     if [[ -n $t ]]; then path+=" ${C_DIM}›${C_RESET} $t"; lastmenu=$t; fi
   done
   leaf="${title#[0-9]*. }"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
-  if [[ -n ${MENU_TITLES[$caller]:-} || $caller == main_menu || -z $leaf ]]; then leaf=""; fi
+  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
-  printf '  %svpsmenu%s%s%s\n' "$C_DIM" "$C_RESET" "$path" "$leaf"
+  ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
   hr
 }
 
 menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или буква; 0 («назад/выход») приглушён
   UI_MENU_ITEMS+=("$1")
   if [[ $1 == 0 ]]; then
-    printf '  %s%2s  %s%s\n' "$C_DIM" "$1" "$2" "$C_RESET"
+    ui_wrap "$(printf '  %s%2s%s  ' "$C_DIM" "$1" "$C_RESET")" "$C_DIM$2$C_RESET" "      "
   else
-    printf '  %s%2s%s  %s\n' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET" "$2"
+    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET")" "$2" "      "
   fi
 }
 
@@ -355,12 +472,12 @@ ui_swallow_enter() { IFS= read -rsn1 -t 0.01 _ || true; }
 pause() {
   ui_flush_input
   if [[ -t 0 ]]; then
-    printf '  %sНажми любую клавишу…%s ' "$C_DIM" "$C_RESET"
+    hint "Нажми любую клавишу для продолжения…"
     IFS= read -rsn1 _ || true
     ui_swallow_enter
     echo
   else
-    read -r -p "  Нажми Enter, чтобы продолжить… " _ || true
+    read -r -p "  Нажми Enter для продолжения… " _ || true
   fi
 }
 
@@ -376,9 +493,9 @@ read_choice() {
   fi
   ui_flush_input
   if [[ $ctx == main_menu ]]; then
-    printf '  %sклавиша — выбрать · 0 или q — выход%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или q — выход"
   else
-    printf '  %sклавиша — выбрать · 0 или Esc — назад%s\n' "$C_DIM" "$C_RESET"
+    hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
@@ -527,39 +644,111 @@ download() { # download URL DEST
 
 ssh_service_name() { if systemctl cat ssh.service >/dev/null 2>&1; then echo ssh; else echo sshd; fi; }
 
-sshd_effective() { # значение параметра sshd с учётом всех include-файлов
-  install -d -m 0755 /run/sshd 2>/dev/null
-  sshd -T 2>/dev/null | awk -v k="$1" '$1==k {print $2; exit}'
+sshd_snapshot() {
+  [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  sshd -T 2>/dev/null
+}
+
+sshd_effective() { # optional per-render snapshot; mutations always read live
+  local data
+  if [[ ${2+x} ]]; then data=$2; else data="$(sshd_snapshot)" || return 1; fi
+  awk -v k="$1" '$1==k {print $2; exit}' <<<"$data"
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null
-  local p
-  p="$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -un | tr '\n' ' ')"
-  p="${p% }"
-  echo "${p:-22}"
+  local output ports p
+  if [[ ${1+x} ]]; then output=$1; else output="$(sshd_snapshot)" || return 1; fi
+  ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
+  ports="$(trim "$ports")"
+  [[ -n $ports ]] || return 1
+  for p in $ports; do valid_port "$p" || return 1; done
+  printf '%s\n' "$ports"
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
-os_pretty_init() { # название ОС для заголовка (без вопросов)
-  if [[ -r /etc/os-release ]]; then OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"; fi
+os_read() { # parse trusted OS release without executing shell code
+  local file=${1:-/etc/os-release} key value
+  OS_ID=""; OS_VERSION=""; OS_CODENAME=""; OS_PRETTY="Linux"
+  [[ -r $file ]] || return 1
+  while IFS='=' read -r key value; do
+    if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:-1}; fi
+    case $key in
+      ID) OS_ID=$value ;;
+      VERSION_ID) OS_VERSION=$value ;;
+      VERSION_CODENAME) OS_CODENAME=$value ;;
+      PRETTY_NAME) OS_PRETTY=$value ;;
+    esac
+  done <"$file"
+}
+
+os_target() { # 0 established, 1 compatibility candidate, 2 other
+  case "$1:$2" in
+    ubuntu:22.04|ubuntu:24.04) return 0 ;;
+    ubuntu:26.04|debian:12|debian:13) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+os_apt_endpoint() {
+  case ${1:-$OS_ID} in
+    debian) printf '%s\n' 'Debian apt|https://deb.debian.org/debian/' ;;
+    ubuntu) printf '%s\n' 'Ubuntu apt|https://archive.ubuntu.com/ubuntu/' ;;
+    *) return 1 ;;
+  esac
+}
+
+os_pretty_init() { os_read /etc/os-release || true; }
+
+host_missing_commands() {
+  local tool
+  for tool in apt-get dpkg-query systemctl flock timeout ip ss awk sed grep find sort tar gzip df du; do
+    if ! cmd_exists "$tool"; then printf '%s\n' "$tool"; fi
+  done
   return 0
 }
 
-check_os() {
-  if [[ -r /etc/os-release ]]; then
-    OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"
-    local id; id="$(. /etc/os-release; echo "${ID:-}")"
-    if [[ $id != ubuntu ]]; then
-      warn "Скрипт рассчитан на Ubuntu, обнаружено: $OS_PRETTY."
-      confirm "Продолжить на свой риск?" N || exit 1
-    fi
+ensure_sudo() {
+  if ! cmd_exists sudo; then
+    info "sudo отсутствует — устанавливаю пакет sudo."
+    apt_install sudo || return 1
   fi
+  cmd_exists sudo && getent group sudo >/dev/null 2>&1 || {
+    err "sudo или группа sudo недоступны."; return 1
+  }
+}
+
+reboot_state() { # 0 required, 1 no marker on Ubuntu, 2 unknown
+  local marker=${1:-/var/run/reboot-required} distro=${2:-$OS_ID}
+  [[ ! -f $marker ]] || return 0
+  [[ $distro == ubuntu ]] && return 1
+  return 2
+}
+
+check_os() {
+  local support=0 missing
+  os_read /etc/os-release || true
+  os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
+  missing="$(host_missing_commands)"
+  if [[ -n $missing ]]; then
+    err "Отсутствуют обязательные системные команды: ${missing//$'\n'/, }"
+    hint "На минимальном образе установи недостающие базовые пакеты (iproute2, util-linux, coreutils и др.)."
+    exit 1
+  fi
+  case $support in
+    1) hint "$OS_PRETTY (${OS_CODENAME:-?}) — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    2) warn "Совместимость с $OS_PRETTY не подтверждена."
+       confirm "Продолжить на свой риск?" N || exit 1 ;;
+  esac
+}
+
+apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidates
+  awk '/^Inst / {all++; if ($0 ~ /-security([\/:,[:space:]]|$)/ || $0 ~ /Debian-Security:/) sec++}
+       END {print all+0,sec+0}'
 }
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }
@@ -584,14 +773,7 @@ conf_get() { # conf_get КЛЮЧ — значение из /etc/vpsmenu.conf
   awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$CONF_FILE"
 }
 
-conf_set() { # conf_set КЛЮЧ ЗНАЧЕНИЕ
-  touch "$CONF_FILE" && chmod 644 "$CONF_FILE" || return 1
-  if grep -q "^$1=" "$CONF_FILE"; then
-    sed -i "s|^$1=.*|$1=$2|" "$CONF_FILE"
-  else
-    printf '%s=%s\n' "$1" "$2" >>"$CONF_FILE"
-  fi
-}
+conf_set() { kv_write "$CONF_FILE" "$1" "$2" set 644; }
 
 backup_prepare() { install -d -m 0700 "$BACKUP_DIR"; }
 
@@ -601,6 +783,7 @@ backup_files() { # backup_files ШАБЛОН → файлы из каталог�
 
 backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   local prefix=$1 p out
+  BACKUP_RESULT=""
   shift
   local -a rel=()
   for p in "$@"; do
@@ -613,10 +796,9 @@ backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   backup_prepare || return 1
   out="$BACKUP_DIR/${prefix}-$(date +%Y%m%d-%H%M%S).tar.gz"
   [[ -e $out ]] && out="${out%.tar.gz}-$RANDOM.tar.gz"   # две копии в одну секунду не должны затирать друг друга
-  if tar -czf "$out" -C / "${rel[@]}"; then
-    chmod 600 "$out"
+  if (umask 077; tar -czf "$out" -C / "${rel[@]}") && chmod 600 "$out"; then
     BACKUP_RESULT=$out
-    backup_files "${prefix}-*.tar.gz" | tail -n +11 | xargs -r rm -f
+    while IFS= read -r p; do rm -f -- "$p" || warn "Не удалось удалить старую копию: $p"; done < <(backup_files "${prefix}-*.tar.gz" | tail -n +11)
     return 0
   fi
   rm -f "$out"
@@ -656,20 +838,30 @@ kv_get() { # kv_get ФАЙЛ КЛЮЧ
   awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$1"
 }
 
-kv_set() { # kv_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ (значение без символов | & \)
-  install -d -m 0755 "$(dirname "$1")" 2>/dev/null
-  touch "$1" || return 1
-  if grep -q "^$2=" "$1"; then
-    sed -i "s|^$2=.*|$2=$3|" "$1"
-  else
-    printf '%s=%s\n' "$2" "$3" >>"$1"
-  fi
-}
+kv_write() ( # lock and replace a complete file; no sed interpolation
+  local file=$1 key=$2 value=$3 action=$4 mode=$5 dir tmp=""
+  [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
+  dir="$(dirname -- "$file")" || return 1
+  [[ -d $dir ]] || install -d -m 0755 "$dir" || return 1
+  exec 8>"$file.lock" || return 1
+  flock -x -w 5 8 || return 1
+  if [[ $action == del && ! -e $file ]]; then return 0; fi
+  tmp="$(mktemp "$dir/.vpsmenu-kv.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  local input=/dev/null
+  [[ ! -e $file ]] || input=$file
+  if ! VPSMENU_KV_KEY="$key" VPSMENU_KV_VALUE="$value" VPSMENU_KV_ACTION="$action" awk '
+    BEGIN {k=ENVIRON["VPSMENU_KV_KEY"]; v=ENVIRON["VPSMENU_KV_VALUE"]; a=ENVIRON["VPSMENU_KV_ACTION"]}
+    index($0,k "=")==1 {if (!seen++ && a=="set") print k "=" v; next}
+    {print}
+    END {if (!seen && a=="set") print k "=" v}
+  ' "$input" >"$tmp"; then return 1; fi
+  if [[ -e $file ]]; then chmod --reference="$file" "$tmp" || return 1; else chmod "$mode" "$tmp" || return 1; fi
+  mv -fT -- "$tmp" "$file"
+)
 
-kv_del() { # kv_del ФАЙЛ КЛЮЧ
-  [[ -f $1 ]] && sed -i "/^$2=/d" "$1"
-  return 0
-}
+kv_set() { kv_write "$1" "$2" "$3" set 600; }
+kv_del() { kv_write "$1" "$2" "" del 600; }
 
 reboot_prompt() {
   [[ -f /var/run/reboot-required ]] || return 0
@@ -704,6 +896,8 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   if [[ $user == root ]]; then err "root — не новый пользователь."; return 1; fi
   if [[ ! $user =~ $USERNAME_RE ]]; then err "Недопустимое имя пользователя: $user"; return 1; fi
 
+  ensure_sudo || return 1
+  if ! cmd_exists adduser; then apt_install adduser || return 1; fi
   step "Создание пользователя"
   if id "$user" >/dev/null 2>&1; then
     warn "Пользователь '$user' уже существует — создание пропущено."
@@ -715,7 +909,7 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   fi
 
   local pst
-  pst="$(passwd -S "$user" 2>/dev/null | awk '{print $2}')"
+  pst="$(LC_ALL=C passwd -S "$user" 2>/dev/null | awk '{print $2}')"
   if [[ $pst != P ]]; then
     warn "У '$user' не задан пароль (статус: ${pst:-?}); для sudo он обычно нужен."
     if confirm "Задать пароль сейчас?" Y; then passwd "$user"; fi
@@ -735,11 +929,11 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   step "Проверка"
   id "$user"
   echo "  groups: $(groups "$user")"
-  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; fi
-  if grep -q 'may run the following' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then
+  if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
+  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
     ok "sudoers подтверждает права sudo."
   else
-    warn "sudoers не показывает прав sudo для '$user' — проверь /etc/sudoers."
+    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
   fi
 
   local home grp do_copy=0
@@ -804,14 +998,25 @@ user_is_sudo_admin() { [[ $(user_sudo_status "$1") == yes ]]; }
 user_list_accounts() {
   local name uid home shell sudo_state marker current
   current="$(user_login_name)"
-  printf '  %-18s %-7s %-10s %s\n' "Пользователь" "UID" "sudo" "Домашний каталог"
-  printf '  %-18s %-7s %-10s %s\n' "------------------" "-------" "----------" "----------------"
+  ui_section "Учётные записи"
+  if (( ! UI_COMPACT )); then
+    ui_table_line "$(printf '%-18s %-7s %-10s %s' "Пользователь" "UID" "sudo" "Домашний каталог")"
+    hr
+  fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
     sudo_state="$(user_sudo_status "$name")"; marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="неизвестно" ;; esac
-    printf '  %-18s %-7s %-10s %s%s\n' "$name" "$uid" "$sudo_state" "$home" "$marker"
+    local row
+    row="$(printf '%-18s %-7s %-10s %s%s' "$name" "$uid" "$sudo_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2 > UI_W || ${#name}>18 || ${#uid}>7 )); then
+      ui_wrap "  " "$C_BOLD$name$C_RESET$marker" "    "
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
   done < <(getent passwd)
 }
 
@@ -952,6 +1157,7 @@ user_set_sudo() {
   status="$(user_sudo_status "$name")"
   groups="$(id -nG "$name" 2>/dev/null || true)"
   if [[ $status != yes ]]; then
+    ensure_sudo || return 1
     group="$(user_sudo_group)"
     if ! getent group "$group" >/dev/null 2>&1; then err "Группа $group не найдена."; return 1; fi
     if usermod -aG "$group" "$name"; then
@@ -1035,8 +1241,12 @@ user_add_ssh_key() {
 user_list_accounts() {
   local name uid home shell sudo_state password_state marker current index=0
   current="$(user_login_name)"
-  printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог"
-  printf '  %-3s %-16s %-6s %-7s %-15s %s\n' "---" "----------------" "------" "-------" "---------------" "----------------"
+  if (( UI_COMPACT )); then
+    ui_section "Пользователи"
+  else
+    ui_table_line "$(printf '%-3s %-16s %-6s %-7s %-15s %s' "#" "Пользователь" "UID" "sudo" "Пароль" "Домашний каталог")"
+    hr
+  fi
   while IFS=: read -r name _ uid _ _ home shell; do
     user_is_managed_account "$uid" "$shell" || continue
     index=$((index + 1))
@@ -1045,7 +1255,15 @@ user_list_accounts() {
     marker=""
     [[ $name == "$current" ]] && marker=" ← текущий"
     case $sudo_state in yes) sudo_state="да" ;; no) sudo_state="нет" ;; *) sudo_state="?" ;; esac
-    printf '  %-3s %-16s %-6s %-7s %-15s %s%s\n' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker"
+    local row
+    row="$(printf '%-3s %-16s %-6s %-7s %-15s %s%s' "$index" "$name" "$uid" "$sudo_state" "$password_state" "$home" "$marker")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>16 || ${#uid}>6 || ${#password_state}>15 )); then
+      ui_numbered "$index" "$name$marker"
+      ui_wrap "    " "UID: $uid · sudo: $sudo_state · пароль: $password_state" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
   done < <(getent passwd)
   (( index > 0 ))
 }
@@ -1063,12 +1281,26 @@ user_pick_account() {
     count=$((count + 1))
   done < <(getent passwd)
   if (( count == 0 )); then warn "Обычных интерактивных пользователей не найдено."; pause; return 1; fi
-  printf '  %-3s %-18s %-8s %-15s %s\n' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог"
-  printf '  %-3s %-18s %-8s %-15s %s\n' "---" "------------------" "--------" "---------------" "----------------"
+  if (( UI_COMPACT )); then
+    ui_section "Пользователи"
+  else
+    ui_table_line "$(printf '%-3s %-18s %-8s %-15s %s' "#" "Пользователь" "sudo" "Пароль" "Домашний каталог")"
+    hr
+  fi
   while (( index < count )); do
     name=${names[$index]}
     case $(user_sudo_status "$name") in yes) choice="да" ;; no) choice="нет" ;; *) choice="?" ;; esac
-    printf '  %-3s %-18s %-8s %-15s %s\n' "$((index + 1))" "$name" "$choice" "$(user_password_status "$name")" "$(getent passwd "$name" | cut -d: -f6)"
+    local password home row
+    password="$(user_password_status "$name")"
+    home="$(getent passwd "$name" | cut -d: -f6)"
+    row="$(printf '%-3s %-18s %-8s %-15s %s' "$((index + 1))" "$name" "$choice" "$password" "$home")"
+    if (( UI_COMPACT || ${#row}+2>UI_W || ${#name}>18 || ${#password}>15 )); then
+      ui_numbered "$((index + 1))" "$name"
+      ui_wrap "    " "sudo: $choice · пароль: $password" "    "
+      ui_wrap "    " "Дом: $home" "    "
+    else
+      ui_table_line "$row"
+    fi
     index=$((index + 1))
   done
   echo
@@ -1274,7 +1506,7 @@ mod_ssh_disable_root() {
     ssh_rollback "$bak"; pause; return 1
   fi
 
-  # Начиная с Ubuntu 22.04 файлы из sshd_config.d читаются раньше основного и побеждают (first match wins)
+  # При Include в начале sshd_config drop-in может иметь приоритет (first match wins).
   if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
     warn "Значение перекрыто файлом из sshd_config.d — создаю свой drop-in с приоритетом."
     printf '# Создано %s\nPermitRootLogin no\n' "$APP_NAME" >"$SSH_DROPIN"
@@ -1312,14 +1544,23 @@ mod_ssh_show() {
   header "SSH: текущие параметры"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local k
+  local k label value
+  ui_section "Параметры OpenSSH"
   for k in port permitrootlogin passwordauthentication pubkeyauthentication; do
-    printf '  %-24s %s\n' "$k" "$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    case $k in
+      port) label="Порты" ;;
+      permitrootlogin) label="Вход root" ;;
+      passwordauthentication) label="Пароль" ;;
+      pubkeyauthentication) label="SSH-ключи" ;;
+    esac
+    value="$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    ui_kv "$label" "${value:-Неизвестно}" 12
   done
-  echo
+  ui_section "Состояние службы"
   local svc; svc="$(ssh_service_name)"
-  info "Служба $svc: $(systemctl is-active "$svc" 2>/dev/null)"
-  [[ -f $SSH_DROPIN ]] && info "Есть drop-in: $SSH_DROPIN"
+  ui_kv "Юнит" "$svc" 12
+  ui_kv "Служба" "$(ui_service_badge "$(systemctl is-active "$svc" 2>/dev/null)")" 12
+  [[ -f $SSH_DROPIN ]] && ui_kv "Drop-in" "$SSH_DROPIN" 12
   pause
 }
 
@@ -1353,7 +1594,7 @@ menu_ssh() {
     menu_item 5 "Добавить новый порт SSH (старый пока остаётся)"
     menu_item 6 "Закрыть старый порт SSH"
     menu_item 7 "Показать текущие параметры SSH"
-    menu_item 8 "Откатить запрет root (из резервной копии)"
+    menu_item 8 "Восстановить sshd_config (из резервной копии)"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
@@ -1387,11 +1628,20 @@ ssh_drop_in_ok() {
 }
 
 ssh_apply_restart() {
-  local svc
+  local svc socket="" candidate
   svc="$(ssh_service_name)"
-  systemctl daemon-reload
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket 2>/dev/null
+  # Capture activation mode before reload; do not enable a different unit.
+  for candidate in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$candidate" 2>/dev/null; then socket=$candidate; break; fi
+  done
+  systemctl daemon-reload || return 1
+  if [[ -n $socket ]]; then
+    systemctl restart "$socket" || return 1
+    # A socket-only server can legitimately have no running ssh service.
+    if ! service_active "$svc"; then
+      service_active "$socket"
+      return $?
+    fi
   fi
   systemctl restart "$svc"
 }
@@ -1409,16 +1659,10 @@ ssh_state_ok() { # слушаются все порты из $1 и не слуш
   return 0
 }
 
-ssh_restart_verify() { # $1 = порты, которые должны слушаться; $2 = порты, которые должны закрыться
-  ssh_apply_restart
+ssh_restart_verify() { # preserve existing service/socket activation mode
+  ssh_apply_restart || return 1
   ssh_state_ok "$1" "${2:-}" && return 0
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    warn "ssh.socket не подхватил порты — перехожу на обычный режим sshd (без socket activation)."
-    systemctl disable --now ssh.socket >/dev/null 2>&1
-    systemctl enable "$(ssh_service_name)" >/dev/null 2>&1
-    systemctl restart "$(ssh_service_name)"
-    ssh_state_ok "$1" "${2:-}" && return 0
-  fi
+  warn "Не удалось подтвердить новые порты в текущем режиме SSH. Выполняется откат."
   return 1
 }
 
@@ -1427,22 +1671,24 @@ ssh_write_port_dropin() { # ssh_write_port_dropin порт…
   {
     printf '# Создано %s\n' "$APP_NAME"
     for p in "$@"; do printf 'Port %s\n' "$p"; done
-  } >"$SSH_DROPIN_PORT"
+  } >"$SSH_DROPIN_PORT" || return 1
   chmod 644 "$SSH_DROPIN_PORT"
 }
 
-ssh_port_rollback() { # ssh_port_rollback БЭКАП_DROPIN UFW_ДОБАВЛЕН ПОРТ
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ ${2:-0} == 1 ]]; then ufw --force delete allow "${3}/tcp" >/dev/null 2>&1; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_port_rollback() { # backup, newly added UFW rule, port
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || { err "Не удалось восстановить SSH drop-in."; return 1; }; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён. Правила UFW сохранены; проверь консоль хостера."; return 1; fi
+  if [[ ${2:-0} == 1 ]]; then
+    ufw --force delete allow "${3}/tcp" >/dev/null 2>&1 || { warn "SSH восстановлен, но новое правило UFW не удалено."; return 1; }
+  fi
+  warn "Конфигурация SSH восстановлена."
 }
 
-ssh_close_rollback() { # ssh_close_rollback БЭКАП_DROPIN БЭКАП_ОСНОВНОГО
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT"; else rm -f "$SSH_DROPIN_PORT"; fi
-  if [[ -n ${2:-} && -f $2 ]]; then cp -a "$2" "$SSHD_CONFIG"; fi
-  ssh_apply_restart
-  warn "Изменения откатены."
+ssh_close_rollback() {
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_PORT" || return 1; else rm -f "$SSH_DROPIN_PORT" || return 1; fi
+  if [[ -n ${2:-} ]]; then cp -a "$2" "$SSHD_CONFIG" || return 1; fi
+  if ! ssh_apply_restart; then err "Откат SSH не подтверждён — проверь консоль хостера."; return 1; fi
+  warn "Конфигурация SSH восстановлена."
 }
 
 ssh_auth_rollback() { # ssh_auth_rollback БЭКАП_DROPIN
@@ -1471,7 +1717,7 @@ mod_ssh_keys_only() {
   header "SSH: вход только по ключам"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   install -d -m 0755 /run/sshd 2>/dev/null
   local cur
@@ -1551,10 +1797,10 @@ mod_ssh_port_add() {
   header "SSH: добавить новый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur new
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -1576,14 +1822,30 @@ mod_ssh_port_add() {
   warn "Если у хостера есть внешний файрвол (в панели VPS) — открой порт $new и там."
   confirm "Открыть порт $new и перезапустить SSH?" Y || { info "Отменено."; pause; return 0; }
 
-  local ufw_added=0
-  if ufw_is_active; then
-    if ufw allow "${new}/tcp" >/dev/null; then ufw_added=1; ok "UFW: открыт порт ${new}/tcp"; else err "Не удалось открыть порт в UFW."; pause; return 1; fi
+  local ufw_added=0 dbak="" out status
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
   fi
-
-  local dbak="" out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
-  ssh_write_port_dropin "${all[@]}"
+  if cmd_exists ufw; then
+    status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; pause; return 1; }
+    if grep -q '^Status: active' <<<"$status"; then
+      if grep -qE "^$new/tcp( \\(v6\\))?[[:space:]]+ALLOW[[:space:]]+Anywhere" <<<"$status"; then
+        info "Правило UFW уже существует — сохраняю."
+      elif ufw allow "${new}/tcp" >/dev/null; then
+        # A pre-existing IPv4/IPv6 rule must never be removed by rollback.
+        ufw_added=1
+        ok "UFW: открыт порт ${new}/tcp"
+      else
+        err "Не удалось открыть порт в UFW."; pause; return 1
+      fi
+    elif ! grep -q '^Status: inactive' <<<"$status"; then
+      err "Статус UFW неизвестен."; pause; return 1
+    fi
+  fi
+  if ! ssh_write_port_dropin "${all[@]}"; then
+    ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
+  fi
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
@@ -1612,10 +1874,10 @@ mod_ssh_port_close_old() {
   header "SSH: закрыть старый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur
-  cur="$(detect_ssh_ports)"
+  cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -1638,13 +1900,17 @@ mod_ssh_port_close_old() {
   fi
 
   local dbak="" mbak out
-  if [[ -f $SSH_DROPIN_PORT ]]; then dbak="$(mktemp)"; cp -a "$SSH_DROPIN_PORT" "$dbak"; fi
+  if [[ -f $SSH_DROPIN_PORT ]]; then
+    dbak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_PORT" "$dbak" || { rm -f "$dbak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
   mbak="${SSHD_CONFIG}.portbak.$(date +%Y%m%d-%H%M%S)"
-  cp -a "$SSHD_CONFIG" "$mbak" && ok "Резервная копия: $mbak"
+  cp -a "$SSHD_CONFIG" "$mbak" || { err "Не удалось сохранить sshd_config."; pause; return 1; }
+  ok "Резервная копия: $mbak"
 
-  ssh_write_port_dropin "$keep"
+  ssh_write_port_dropin "$keep" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
   # строки Port в основном файле добавили бы старый порт обратно — отключаем их
-  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG"
+  sed -i -E 's/^([[:space:]]*Port[[:space:]].*)$/# \1  # отключено vpsmenu/' "$SSHD_CONFIG" || { ssh_close_rollback "$dbak" "$mbak"; pause; return 1; }
 
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
@@ -1718,7 +1984,7 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)"
+  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
@@ -1795,7 +2061,8 @@ mod_ufw_delete() {
 mod_ufw_logging() {
   header "UFW: логирование"
   if ! cmd_exists ufw; then err "UFW не установлен."; pause; return 1; fi
-  info "Текущий уровень: $(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')"
+  ui_section "Текущие настройки"
+  ui_kv "Логирование" "$(ufw_c status verbose | awk -F': ' '/^Logging/ {print $2}')" 12
   hint "По умолчанию low — для большинства случаев этого достаточно."
   ask_re "Уровень (off / low / medium / high / full)" "low" '^(off|low|medium|high|full)$' \
     "Допустимо: off, low, medium, high, full."
@@ -1806,8 +2073,8 @@ mod_ufw_logging() {
 menu_ufw() {
   while true; do
     header "3. UFW"
-    menu_item 1 "Установить / первичная настройка (или показать статус)"
-    menu_item 2 "Статус подробно"
+    menu_item 1 "Установка / настройка / статус"
+    menu_item 2 "Подробный статус"
     menu_item 3 "Открыть порт"
     menu_item 4 "Удалить правило"
     menu_item 5 "Уровень логирования"
@@ -1830,10 +2097,17 @@ ufw_apply() { # ufw_apply "порты SSH через пробел" ["доп. п�
   local p
   read -r -a sshp <<<"$1"
   read -r -a extra <<<"${2:-}"
+  if (( ${#sshp[@]} == 0 )); then err "SSH-порты не определены."; return 1; fi
+  for p in "${sshp[@]}"; do valid_port "$p" || { err "Некорректный SSH-порт: $p"; return 1; }; done
+  for p in "${extra[@]}"; do
+    [[ $p =~ ^[0-9]+(/(tcp|udp))?$ ]] && valid_port "${p%%/*}" || { err "Некорректный дополнительный порт: $p"; return 1; }
+  done
+  local status
+  status="$(ufw_c status 2>/dev/null)" || { err "Не удалось проверить UFW."; return 1; }
 
-  if ufw_is_active; then
+  if grep -q '^Status: active' <<<"$status"; then
     info "UFW уже включён — только добавляю правила."
-  elif ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
+  elif grep -q '^Status: inactive' <<<"$status" && ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null; then
     ok "Политики по умолчанию: входящие закрыты, исходящие открыты."
   else
     err "Не удалось задать политики."; return 1
@@ -1864,7 +2138,7 @@ nft_install_ordering() {
   f="$d/10-before-ufw-docker.conf"
   [[ -f $f ]] && return 0
   install -d "$d" || return 1
-  cat >"$f" <<'EOF'
+  cat >"$f" <<'EOF' || return 1
 [Unit]
 # Создано vpsmenu: nftables.conf делает "flush ruleset", поэтому запускаем его ДО ufw и docker.
 Before=ufw.service docker.service
@@ -1881,47 +2155,49 @@ mod_nft_setup() {
     ok "nftables установлен: $(nft --version 2>/dev/null)"
   fi
 
-  nft_install_ordering
+  nft -c -f /etc/nftables.conf || { err "Конфиг nftables не прошёл проверку."; pause; return 1; }
+  local ufw_on=0 docker_on=0 failed=0 nft_on=0
+  if service_active nftables; then nft_on=1; fi
+  ufw_is_active && ufw_on=1
+  service_active docker && docker_on=1
+  if (( ! nft_on && (ufw_on || docker_on) )); then
+    warn "При запуске nftables могут быть сброшены правила UFW/Docker."
+    if (( docker_on )); then hint "Для восстановления правил Docker потребуется его перезапуск."; fi
+    confirm "Запустить nftables и восстановить правила UFW/Docker сейчас?" N || { info "Запуск отложен; порядок загрузки и автозапуск не изменены."; pause; return 1; }
+  fi
+  nft_install_ordering || { err "Не удалось настроить порядок запуска."; pause; return 1; }
 
   if service_enabled nftables; then
     ok "Автозапуск уже включён."
   elif systemctl enable nftables >/dev/null 2>&1; then
     ok "Автозапуск включён."
   else
-    err "Не удалось включить автозапуск."
+    err "Не удалось включить автозапуск."; pause; return 1
   fi
 
-  if service_active nftables; then
+  if (( nft_on )); then
     ok "Служба nftables уже запущена."
   else
-    local ufw_on=0 docker_on=0
-    ufw_is_active && ufw_on=1
-    service_active docker && docker_on=1
-    if (( ufw_on || docker_on )); then
-      echo
-      warn "При запуске nftables читает /etc/nftables.conf, который начинается с «flush ruleset»."
-      warn "Это на мгновение сбросит правила UFW/Docker; я перезагружу их сразу после запуска."
-      confirm "Запустить nftables сейчас?" Y || { info "Запуск отложен."; pause; return 0; }
-    fi
     if systemctl start nftables; then
       ok "nftables запущен."
       if (( ufw_on )); then
-        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; fi
+        if ufw reload >/dev/null; then ok "Правила UFW перезагружены."; else err "Не удалось перезагрузить UFW!"; failed=1; fi
       fi
       if (( docker_on )); then
         hint "Docker нужно перезапустить, чтобы он заново создал свои правила (контейнеры с restart: always поднимутся сами)."
-        if confirm "Перезапустить Docker?" Y; then
-          if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; fi
-        fi
+        if systemctl restart docker; then ok "Docker перезапущен."; else err "Не удалось перезапустить Docker."; failed=1; fi
       fi
     else
       err "Не удалось запустить nftables. Смотри: journalctl -u nftables"
+      (( ! ufw_on )) || ufw reload >/dev/null || warn "Не удалось восстановить UFW."
+      (( ! docker_on )) || systemctl restart docker || warn "Не удалось восстановить Docker."
+      pause; return 1
     fi
+    if (( failed )); then warn "Правила восстановлены не полностью. Проверь доступ к серверу."; pause; return 1; fi
   fi
 
-  step "Статус"
-  echo "  active:  $(systemctl is-active nftables 2>/dev/null)"
-  echo "  enabled: $(systemctl is-enabled nftables 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows nftables
   echo
   nft list ruleset | show_paged
   pause
@@ -1946,8 +2222,8 @@ mod_nft_check() {
 menu_nft() {
   while true; do
     header "4. nftables"
-    menu_item 1 "Установить / включить / запустить"
-    menu_item 2 "Показать список правил"
+    menu_item 1 "Установка / включение / запуск"
+    menu_item 2 "Список правил nftables"
     menu_item 3 "Проверить синтаксис /etc/nftables.conf"
     menu_item 0 "Назад"
     echo; read_choice
@@ -2029,8 +2305,9 @@ mod_f2b_reconfigure() {
 mod_f2b_status() {
   header "Fail2ban: статус sshd"
   if ! cmd_exists fail2ban-client; then err "fail2ban не установлен."; pause; return 1; fi
-  echo "  service: $(systemctl is-active fail2ban 2>/dev/null) / $(systemctl is-enabled fail2ban 2>/dev/null)"
-  echo
+  ui_section "Состояние"
+  ui_service_rows fail2ban
+  ui_section "Jail sshd"
   if ! fail2ban-client status sshd; then warn "jail sshd недоступен — настрой его (пункт 1)."; fi
   pause
 }
@@ -2118,18 +2395,34 @@ menu_f2b() {
   done
 }
 
-f2b_sync_ports() { # f2b_sync_ports "22 2222" — обновляет порты в jail sshd, если он настроен
-  [[ -f $F2B_JAIL ]] || return 0
-  local list="${1// /,}"
-  sed -i -E "s/^(port[[:space:]]*=).*/\1 ${list}/" "$F2B_JAIL"
-  ok "Fail2ban: порты в $F2B_JAIL → $list"
-  if service_active fail2ban; then
-    if fail2ban-client -t >/dev/null 2>&1 && systemctl restart fail2ban; then
-      ok "fail2ban перезапущен."
-    else
-      warn "Проверь fail2ban вручную: fail2ban-client -t"
-    fi
+f2b_restore_jail() {
+  local file=$1 bak=$2
+  if [[ -n $bak ]]; then cp -a "$bak" "$file" || return 1; else rm -f "$file" || return 1; fi
+  if ! fail2ban-client -t >/dev/null 2>&1 || ! systemctl restart fail2ban; then
+    err "Конфиг восстановлен, но запуск Fail2ban не подтверждён."; return 1
   fi
+  warn "Предыдущая конфигурация Fail2ban восстановлена."
+}
+
+f2b_sync_ports() {
+  [[ -f $F2B_JAIL ]] || return 0
+  local list="${1// /,}" bak
+  bak="$(mktemp)" || return 1
+  cp -a "$F2B_JAIL" "$bak" || { rm -f "$bak"; return 1; }
+  if ! sed -i -E "s/^(port[[:space:]]*=).*/\1 $list/" "$F2B_JAIL"; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    return 1
+  fi
+  if ! fail2ban-client -t >/dev/null 2>&1; then
+    cp -a "$bak" "$F2B_JAIL" && rm -f "$bak"
+    warn "Новые порты Fail2ban не применены."; return 1
+  fi
+  if service_active fail2ban && ! systemctl restart fail2ban; then
+    f2b_restore_jail "$F2B_JAIL" "$bak" && rm -f "$bak"
+    return 1
+  fi
+  rm -f "$bak"
+  ok "Fail2ban: порты в $F2B_JAIL → $list"
 }
 
 f2b_install_apply() {
@@ -2139,20 +2432,35 @@ f2b_install_apply() {
     apt_install fail2ban python3-systemd || return 1
     ok "fail2ban установлен."
   fi
-  if ! service_enabled fail2ban; then systemctl enable fail2ban >/dev/null 2>&1 && ok "Автозапуск включён."; fi
-  if ! service_active fail2ban; then
-    if systemctl start fail2ban; then ok "fail2ban запущен."; else err "Не удалось запустить fail2ban."; return 1; fi
-    sleep 2
+  if ! is_pkg_installed python3-systemd; then apt_install python3-systemd || return 1; fi
+  if ! service_enabled fail2ban; then
+    systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
+    ok "Автозапуск включён."
   fi
+  # A minimal Debian image may have no auth.log: configure the journal backend before starting.
+  if ! service_active fail2ban; then
+    if [[ -f $F2B_JAIL ]] && fail2ban-client -t >/dev/null 2>&1; then
+      if systemctl start fail2ban; then ok "fail2ban запущен."; else warn "Fail2ban не запущен — проверь конфигурацию jail."; fi
+    else
+      info "Запуск Fail2ban после настройки sshd jail (backend=systemd)."
+    fi
+  fi
+  return 0
 }
 
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
-  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out
+  local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
+  local -a jail_ports=()
+  read -r -a jail_ports <<<"${port//,/ }"
+  (( ${#jail_ports[@]} > 0 )) || return 1
+  for p in "${jail_ports[@]}"; do valid_port "$p" || { err "Недопустимый SSH-порт: $p"; return 1; }; done
+  install -d -m 0755 "$(dirname "$F2B_JAIL")" || return 1
   if [[ -f $F2B_JAIL ]]; then
     bak="${F2B_JAIL}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "$F2B_JAIL" "$bak" && ok "Резервная копия: $bak"
+    cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
+    ok "Резервная копия: $bak"
   fi
-  cat >"$F2B_JAIL" <<EOF
+  if ! cat >"$F2B_JAIL" <<EOF
 # Создано ${APP_NAME} $(date '+%F %T')
 # Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
 [sshd]
@@ -2164,6 +2472,10 @@ findtime = ${findtime}
 bantime  = ${bantime}
 ignoreip = ${ignoreip}
 EOF
+  then
+    if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
+    return 1
+  fi
   ok "Записан $F2B_JAIL"
 
   if ! out="$(fail2ban-client -t 2>&1)"; then
@@ -2174,13 +2486,19 @@ EOF
   ok "Проверка конфигурации (fail2ban-client -t) пройдена."
 
   if ! systemctl restart fail2ban; then
-    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"; return 1
+    err "Не удалось перезапустить fail2ban. Смотри: journalctl -u fail2ban"
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
   fi
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     fail2ban-client ping >/dev/null 2>&1 && break
     sleep 1
   done
-  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else err "fail2ban не отвечает после перезапуска."; return 1; fi
+  if fail2ban-client ping >/dev/null 2>&1; then ok "fail2ban перезапущен и отвечает."; else
+    err "fail2ban не отвечает после перезапуска."
+    f2b_restore_jail "$F2B_JAIL" "$bak" || warn "Откат Fail2ban не подтверждён."
+    return 1
+  fi
   echo; fail2ban-client status sshd
 }
 
@@ -2195,7 +2513,8 @@ mod_docker() {
     else
       warn "Плагин docker compose не найден."
     fi
-    echo "  service: $(systemctl is-active docker 2>/dev/null) / $(systemctl is-enabled docker 2>/dev/null)"
+    ui_section "Состояние"
+    ui_service_rows docker
     if ! service_active docker; then
       warn "Служба docker не запущена."
       if confirm "Запустить и включить автозапуск?" Y; then
@@ -2234,23 +2553,33 @@ mod_docker_logrotate() {
   pause
 }
 
+docker_cleanup_apply() {
+  case $1 in
+    safe) docker image prune -f && docker builder prune -f ;;
+    deep) docker system prune -a -f ;;
+    *) return 1 ;;
+  esac
+}
+
 mod_docker_cleanup() {
   header "Docker: очистка места"
   if ! cmd_exists docker || ! service_active docker; then err "Docker не установлен или не запущен."; pause; return 1; fi
   docker system df
   echo
-  menu_item 1 "Безопасная: остановленные контейнеры, неиспользуемые сети, «висячие» образы, кэш сборки"
-  menu_item 2 "Глубокая: плюс ВСЕ образы, которые не используются контейнерами"
+  menu_item 1 "Безопасная: «висячие» образы и кэш сборки"
+  menu_item 2 "Глубокая: остановленные контейнеры, сети и неиспользуемые образы"
   menu_item 0 "Назад"
   echo; read_choice
   case $CHOICE in
     1)
-      warn "Тома (volumes) не затрагиваются."
-      if confirm "Выполнить безопасную очистку?" Y; then docker system prune -f; ok "Готово."; fi
+      warn "Контейнеры, сети и тома не удаляются."
+      confirm "Выполнить безопасную очистку?" N || return 0
+      if docker_cleanup_apply safe; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     2)
-      warn "Удалятся все образы, не привязанные к существующим контейнерам (в т.ч. образ остановленной ноды — он скачается заново)."
-      if confirm_word "Выполнить глубокую очистку?" "да"; then docker system prune -a -f; ok "Готово."; fi
+      warn "Удалятся остановленные контейнеры (включая их записываемые слои), неиспользуемые сети, образы и кэш. Тома не затрагиваются."
+      confirm_word "Выполнить глубокую очистку?" "да" || return 0
+      if docker_cleanup_apply deep; then ok "Готово."; else err "Очистка завершилась ошибкой; часть данных могла быть удалена."; pause; return 1; fi
       ;;
     *) return 0 ;;
   esac
@@ -2295,6 +2624,9 @@ docker_install_apply() {
     if ! service_active docker; then
       if systemctl enable --now docker >/dev/null 2>&1; then ok "Docker запущен."; else err "Не удалось запустить Docker."; return 1; fi
     fi
+    if ! docker compose version >/dev/null 2>&1; then
+      err "Docker установлен, но отсутствует Compose v2. Установи совместимый плагин из репозитория Docker или дистрибутива."; return 1
+    fi
     return 0
   fi
   ensure_curl || return 1
@@ -2313,7 +2645,8 @@ docker_install_apply() {
   systemctl enable --now docker >/dev/null 2>&1
   if cmd_exists docker && service_active docker; then
     ok "Docker установлен: $(docker --version)"
-    docker compose version >/dev/null 2>&1 && ok "Compose: $(docker compose version)"
+    if docker compose version >/dev/null 2>&1; then ok "Compose: $(docker compose version)"
+    else err "Docker установлен, но Compose v2 недоступен."; return 1; fi
   else
     err "Docker установлен, но служба не запущена. Смотри: journalctl -u docker"; return 1
   fi
@@ -2383,9 +2716,44 @@ remna_require_compose() {
   fi
 }
 
-rcompose() {
-  if [[ ${1:-} == up ]]; then rm -f "$REMNA_STOP_FLAG"; fi
-  (cd "$REMNA_DIR" && docker compose "$@")
+rcompose() { (cd "$REMNA_DIR" && docker compose "$@"); }
+
+remna_locked() ( # same lock as watchdog, released automatically
+  install -d -m 0755 "$STATE_DIR" || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
+  flock -x -w 10 9 || { err "Другая операция Remnanode уже выполняется."; return 1; }
+  "$@"
+)
+
+remna_start_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — сначала восстанови проверенную копию."; return 1
+  fi
+  rcompose up -d || return 1
+  rm -f -- "$REMNA_STOP_FLAG"
+}
+
+remna_stop_apply() {
+  touch "$REMNA_STOP_FLAG" || return 1
+  if ! rcompose down; then
+    warn "Остановка не подтверждена; автоперезапуск оставлен отключённым до ручного запуска."
+    return 1
+  fi
+}
+
+remna_restart_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — перезапуск отменён."; return 1
+  fi
+  rcompose down && remna_start_apply
+}
+
+remna_update_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — обновление отменено."; return 1
+  fi
+  rcompose pull || { err "pull не удался — нода не остановлена."; return 1; }
+  remna_restart_apply
 }
 
 remna_edit_compose() {
@@ -2442,12 +2810,12 @@ mod_remna_setup() {
 
   if confirm "Запустить контейнер сейчас?" Y; then
     step "Запуск"
-    if rcompose up -d; then
+    if remna_locked remna_start_apply; then
       ok "Контейнер запущен."
       rcompose ps
       echo; remna_offer_logs
     else
-      err "Не удалось запустить. Проверь конфиг и логи."
+      err "Не удалось запустить. Проверь конфиг и логи."; pause; return 1
     fi
   fi
   pause
@@ -2456,7 +2824,7 @@ mod_remna_setup() {
 mod_remna_start() {
   header "Remnanode: запуск"
   remna_require_compose || { pause; return 1; }
-  if rcompose up -d; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; fi
+  if remna_locked remna_start_apply; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; pause; return 1; fi
   pause
 }
 
@@ -2465,13 +2833,11 @@ mod_remna_stop() {
   remna_require_compose || { pause; return 1; }
   warn "Контейнер будет остановлен и удалён (docker compose down). Конфиг и тома сохранятся."
   confirm "Остановить Remnanode?" N || { info "Отменено."; pause; return 0; }
-  if rcompose down; then
+  if remna_locked remna_stop_apply; then
     ok "Остановлено."
-    install -d -m 0755 "$STATE_DIR" 2>/dev/null
-    touch "$REMNA_STOP_FLAG"
     hint "Watchdog не будет перезапускать ноду, пока ты сам её не запустишь."
   else
-    err "Не удалось остановить."
+    err "Не удалось остановить."; pause; return 1
   fi
   pause
 }
@@ -2480,10 +2846,10 @@ mod_remna_restart() {
   header "Remnanode: перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  if rcompose down && rcompose up -d; then
+  if remna_locked remna_restart_apply; then
     ok "Перезапущено."; rcompose ps; echo; remna_offer_logs
   else
-    err "Перезапуск не удался."
+    err "Перезапуск не удался."; pause; return 1
   fi
   pause
 }
@@ -2492,13 +2858,8 @@ mod_remna_update() {
   header "Remnanode: обновление и перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  step "Загружаю свежие образы"
-  if ! rcompose pull; then
-    err "pull не удался — ноду НЕ останавливаю, она продолжает работать."
-    pause; return 1
-  fi
-  step "Пересоздаю контейнер"
-  if rcompose down && rcompose up -d; then
+  step "Загружаю образы и пересоздаю контейнер"
+  if remna_locked remna_update_apply; then
     ok "Обновлено и запущено."
     rcompose ps
     if confirm "Удалить старые неиспользуемые образы (docker image prune)?" Y; then
@@ -2506,7 +2867,7 @@ mod_remna_update() {
     fi
     echo; remna_offer_logs
   else
-    err "Не удалось поднять контейнер после обновления."
+    err "Обновление или запуск завершились ошибкой."; pause; return 1
   fi
   pause
 }
@@ -2521,6 +2882,10 @@ mod_remna_logs() {
 mod_remna_status() {
   header "Remnanode: статус"
   remna_require_compose || { pause; return 1; }
+  ui_section "Конфигурация"
+  ui_kv "Compose" "$REMNA_COMPOSE" 12
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then ui_line bad "Восстановление не завершено; запуск и Watchdog заблокированы."; fi
+  ui_section "Контейнеры"
   rcompose ps -a
   pause
 }
@@ -2530,7 +2895,7 @@ mod_remna_edit() {
   remna_require_docker || { pause; return 1; }
   [[ -d $REMNA_DIR ]] || mkdir -p "$REMNA_DIR"
   remna_edit_compose || { pause; return 1; }
-  remna_validate
+  remna_validate || { pause; return 1; }
   hint "Чтобы изменения применились — «Перезапустить»."
   pause
 }
@@ -2593,7 +2958,7 @@ remna_exec() { # remna_exec команда… — интерактивно вн�
   if (( rc == 126 || rc == 127 )); then
     err "Команда «$1» не найдена в контейнере (возможно, другая версия образа)."
   fi
-  return 0
+  return "$rc"
 }
 
 mod_remna_xlogs() {
@@ -2628,49 +2993,96 @@ mod_remna_backup() {
   pause
 }
 
+remna_archive_paths_ok() {
+  local listing
+  listing="$(tar -tzf "$1" 2>/dev/null)" || return 1
+  [[ -n $listing ]] || return 1
+  awk '
+    $0 !~ /^opt\/remnanode(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ {bad=1}
+    END {exit bad ? 1 : 0}
+  ' <<<"$listing"
+}
+
+remna_restore_backup() {
+  local dir=$1
+  [[ -d $dir ]] || return 0
+  if ! backup_create prerestore-remnanode "$dir"; then
+    err "Не удалось сохранить текущее состояние — восстановление отменено."; return 1
+  fi
+  ok "Текущее состояние сохранено: $BACKUP_RESULT"
+}
+
+remna_stage_archive() { # local trusted backup; regular files/directories only
+  local archive=$1 stage=$2 types
+  remna_archive_paths_ok "$archive" || return 1
+  types="$(LC_ALL=C tar -tvzf "$archive" 2>/dev/null)" || return 1
+  awk 'substr($0,1,1)!="-" && substr($0,1,1)!="d" {bad=1} END {exit bad ? 1 : 0}' <<<"$types" || return 1
+  tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions || return 1
+  [[ -s $stage/opt/remnanode/docker-compose.yml ]]
+}
+
+remna_restore_apply() ( # stage and validate before touching live files
+  local archive=$1 target=$2 stage marker=${3:-$REMNA_STOP_FLAG.restore-pending} recovery="нет (новая установка)"
+  stage="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  if ! remna_stage_archive "$archive" "$stage"; then err "Архив не прошёл проверку."; return 1; fi
+  if ! (cd "$stage/opt/remnanode" && docker compose config -q); then err "Конфигурация из архива не прошла проверку Compose."; return 1; fi
+  if [[ -d $target ]]; then
+    remna_restore_backup "$target" || return 1
+    recovery=$BACKUP_RESULT
+  fi
+  # Persist before live writes, including interruption. Keep independent of manual stop.
+  if ! (umask 077; printf '%s\n' "$recovery" >"$marker"); then
+    err "Не удалось установить защиту восстановления — копирование отменено."; return 1
+  fi
+  if ! mkdir -p "$target" || ! cp -a "$stage/opt/remnanode/." "$target/"; then
+    err "Копирование не завершено; возможны частичные изменения. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
+  fi
+  if ! (cd "$target" && docker compose config -q); then
+    err "Конфигурация после копирования не прошла проверку. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
+  fi
+  rm -f -- "$marker" || { err "Не удалось снять защиту восстановления."; return 1; }
+)
+
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
-  backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
-  local f=$BACKUP_PICKED listing
-  listing="$(tar -tzf "$f" 2>/dev/null)"
-  if [[ -z $listing ]] || grep -qv '^opt/remnanode' <<<"$listing"; then
+  backup_pick "*remnanode-*.tar.gz" || { pause; return 0; }
+  local f=$BACKUP_PICKED
+  if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
     pause; return 1
   fi
   warn "Файлы в $REMNA_DIR будут перезаписаны содержимым архива."
   confirm "Восстановить из $(basename "$f")?" N || { info "Отменено."; pause; return 0; }
-  if [[ -d $REMNA_DIR ]]; then
-    if backup_create prerestore-remnanode "$REMNA_DIR"; then ok "Текущее состояние сохранено: $BACKUP_RESULT"; fi
-  fi
-  if tar -xzf "$f" -C /; then
-    ok "Файлы восстановлены."
-    if cmd_exists docker && [[ -s $REMNA_COMPOSE ]] && remna_validate; then
-      if confirm "Перезапустить Remnanode с восстановленным конфигом?" Y; then
-        rcompose down && rcompose up -d && ok "Перезапущено." && rcompose ps
-      fi
-    fi
-  else
-    err "Не удалось распаковать архив."
+  if ! remna_locked remna_restore_apply "$f" "$REMNA_DIR"; then pause; return 1; fi
+  ok "Файлы восстановлены. Существующие файлы вне архива сохранены."
+  if confirm "Перезапустить Remnanode с восстановленным конфигом?" N; then
+    if remna_locked remna_restart_apply; then ok "Перезапущено."; rcompose ps; else err "Перезапуск не удался."; pause; return 1; fi
   fi
   pause
 }
 
-remna_is_running() {
-  service_active docker || return 1
+remna_running_status() { # 0 running, 1 stopped, 2 query failed
   [[ -s $REMNA_COMPOSE ]] || return 1
-  local n
-  n="$(cd "$REMNA_DIR" && docker compose ps --status running -q 2>/dev/null | wc -l)"
-  (( n > 0 ))
+  service_active docker || return 1
+  local ids
+  ids="$(cd "$REMNA_DIR" && timeout 10 docker compose ps --status running -q 2>/dev/null)" || return 2
+  [[ -n $ids ]]
 }
 
+remna_is_running() { remna_running_status; }
+
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
   if ! cmd_exists docker || ! service_active docker; then
     if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi
     return 0
   fi
   local n since st txt
-  n="$(rcompose ps --status running -q 2>/dev/null | wc -l)"
+  n="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"
@@ -2698,27 +3110,34 @@ wd_autorestart_on() { [[ "$(conf_get WATCHDOG_AUTORESTART)" == 1 ]]; }
 wd_interval() {
   local v
   v="$(conf_get WATCHDOG_INTERVAL)"
-  printf '%s' "${v:-1}"
+  [[ $v =~ ^([1-9]|[1-5][0-9]|60)$ ]] || v=1
+  printf '%s' "$v"
 }
 
 wd_max_attempts() {
   local v
   v="$(conf_get WATCHDOG_MAX_ATTEMPTS)"
-  printf '%s' "${v:-3}"
+  [[ $v =~ ^([1-9]|10)$ ]] || v=3
+  printf '%s' "$v"
 }
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
 
-watchdog_run() { # вызывается таймером systemd: vpsmenu --watchdog
+watchdog_run() ( # lock is held only while this check executes
   [[ -s $REMNA_COMPOSE ]] || return 0
-  install -d -m 0755 "$STATE_DIR" 2>/dev/null
-  exec 9>"$STATE_DIR/watchdog.lock"
+  install -d -m 0755 "$STATE_DIR" 2>/dev/null || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
-  local now prev att max
+  local now prev att max probe restarts
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    wd_state_set status restore_pending
+    log WARN "Watchdog: восстановление не завершено, автозапуск заблокирован."
+    return 0
+  fi
   if [[ -f $REMNA_STOP_FLAG ]]; then
     wd_state_set status stopped
     wd_state_del down_since
@@ -2726,7 +3145,13 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   fi
 
   prev="$(wd_state_get status)"
-  if remna_is_running; then
+  probe=0
+  remna_running_status || probe=$?
+  if (( probe == 2 )); then
+    log WARN "Watchdog: состояние Docker не подтверждено, автоперезапуск пропущен."
+    return 1
+  fi
+  if (( probe == 0 )); then
     if [[ $prev == down || $prev == failed ]]; then log INFO "Remnanode снова работает."; fi
     wd_state_set status up
     wd_state_del down_since
@@ -2743,7 +3168,8 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   wd_autorestart_on || return 0
 
   att="$(wd_state_get attempts)"
-  att=${att:-0}
+  [[ $att =~ ^[0-9]{1,2}$ ]] || att=0
+  att=$((10#$att))
   max="$(wd_max_attempts)"
   if (( att >= max )); then
     wd_state_set status failed
@@ -2752,20 +3178,27 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
   att=$((att + 1))
   wd_state_set attempts "$att"
   log WARN "Авто-перезапуск Remnanode: попытка $att из $max."
-  service_active docker || systemctl start docker
-  (cd "$REMNA_DIR" && docker compose up -d >/dev/null 2>&1)
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! service_active docker && ! systemctl start docker; then log ERROR "Watchdog: не удалось запустить Docker."; return 1; fi
+  [[ ! -f $REMNA_STOP_FLAG ]] || return 0
+  if ! (cd "$REMNA_DIR" && timeout 60 docker compose up -d >/dev/null 2>&1); then
+    log ERROR "Watchdog: compose up завершился ошибкой."; return 1
+  fi
   sleep 5
   if remna_is_running; then
     wd_state_set status up
     wd_state_del down_since
     wd_state_set attempts 0
     wd_state_set last_restart "$now"
-    wd_state_set restarts_total "$(( $(wd_state_get restarts_total || echo 0) + 1 ))"
+    restarts="$(wd_state_get restarts_total)"
+    [[ $restarts =~ ^[0-9]{1,9}$ ]] || restarts=0
+    wd_state_set restarts_total "$((10#$restarts + 1))"
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."
+    return 1
   fi
-}
+)
 
 wd_write_units() {
   if [[ ! -x $INSTALL_PATH ]]; then
@@ -2773,7 +3206,7 @@ wd_write_units() {
     hint "Сначала: Сам скрипт → «Установить эту копию в систему»."
     return 1
   fi
-  cat >"$WD_SERVICE" <<EOF
+  cat >"$WD_SERVICE" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: проверка Remnanode
 After=docker.service
@@ -2782,7 +3215,7 @@ After=docker.service
 Type=oneshot
 ExecStart=${INSTALL_PATH} --watchdog
 EOF
-  cat >"$WD_TIMER" <<EOF
+  cat >"$WD_TIMER" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: периодическая проверка Remnanode
 
@@ -2799,8 +3232,8 @@ EOF
 
 watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
   wd_write_units || return 1
-  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1"; fi
-  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0; fi
+  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1" || return 1; fi
+  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0 || return 1; fi
   if systemctl enable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1; then
     ok "Watchdog включён: проверка каждые $(wd_interval) мин."
     if wd_autorestart_on; then info "Автоперезапуск: включён."; else info "Автоперезапуск: выключен (нода только помечается в меню как упавшая)."; fi
@@ -2810,31 +3243,35 @@ watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
 }
 
 watchdog_disable() {
-  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1
-  rm -f "$WD_SERVICE" "$WD_TIMER"
-  systemctl daemon-reload
+  systemctl disable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1 || { err "Не удалось выключить таймер."; return 1; }
+  rm -f "$WD_SERVICE" "$WD_TIMER" || return 1
+  systemctl daemon-reload || return 1
   ok "Watchdog выключен."
 }
 
 mod_wd_status() {
-  header "Watchdog Remnanode"
-  if wd_enabled; then ok "Контроль: включён (проверка каждые $(wd_interval) мин)"; else info "Контроль: выключен"; fi
+  header "Контроль Remnanode"
+  ui_section "Настройки контроля"
+  if wd_enabled; then ui_kv "Контроль" "$(badge ok 'Включён')" 14; else ui_kv "Контроль" "$(badge off 'Выключен')" 14; fi
+  ui_kv "Интервал" "$(wd_interval) мин" 14
   if wd_autorestart_on; then
-    ok "Автоперезапуск: включён (до $(wd_max_attempts) попыток подряд)"
+    ui_kv "Автоперезапуск" "$(badge ok 'Включён')" 14
   else
-    info "Автоперезапуск: выключен (по умолчанию)"
+    ui_kv "Автоперезапуск" "$(badge off 'Выключен')" 14
   fi
-  echo
+  ui_section "Последнее наблюдение"
   local st since
   st="$(wd_state_get status)"
   since="$(wd_state_get down_since)"
-  info "Состояние по данным watchdog: ${st:-нет данных}"
-  if [[ -n $since ]]; then info "Не работает с: $(date -d "@$since" '+%d.%m.%Y %H:%M')"; fi
-  info "Попыток в текущем сбое: $(wd_state_get attempts)/$(wd_max_attempts) · всего авто-перезапусков: $(wd_state_get restarts_total)"
-  if [[ -n "$(wd_state_get last_check)" ]]; then info "Последняя проверка: $(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')"; fi
+  ui_kv "Состояние" "${st:-нет данных}" 14
+  if [[ -n $since ]]; then ui_kv "Не работает с" "$(date -d "@$since" '+%d.%m.%Y %H:%M')" 14; fi
+  ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
+  ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
+  if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then warn "Восстановление не завершено — Watchdog не запускает ноду."; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
-  hint "Последние события:"
+  ui_section "Последние события"
   grep -E 'Remnanode' "$LOG_FILE" 2>/dev/null | tail -n 6 | sed 's/^/    /'
   pause
 }
@@ -2898,7 +3335,7 @@ mod_wd_log() {
 
 menu_watchdog() {
   while true; do
-    header "Remnanode: watchdog"
+    header "Remnanode: контроль"
     if wd_enabled; then info "Контроль включён · автоперезапуск: $(wd_autorestart_on && echo включён || echo выключен)"; else info "Контроль выключен"; fi
     echo
     menu_item 1 "Статус и события"
@@ -2932,6 +3369,7 @@ warp_detected() {
 
 mod_warp() {
   header "8. WARP Native"
+  ui_section "Состояние"
   if warp_detected; then
     ok "Похоже, WARP Native уже установлен (найден интерфейс или конфиг warp)."
     hint "Повторный запуск установщика может изменить текущие настройки. Если нужно управление/удаление — у установщика есть своё меню."
@@ -3004,11 +3442,26 @@ mod_bbr() {
   pause
 }
 
-swap_remove() {
-  swapoff "$SWAPFILE" 2>/dev/null
-  sed -i "\|^${SWAPFILE}[[:space:]]|d" /etc/fstab
-  rm -f "$SWAPFILE" "$SWAP_SYSCTL"
+swap_remove_apply() { # explicit paths for isolated tests
+  local file=$1 fstab=$2 sysctl_file=$3 active
+  if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)"; then
+    err "Не удалось проверить активную подкачку — удаление отменено."; return 1
+  fi
+  if grep -Fxq -- "$file" <<<"$active"; then
+    if ! swapoff "$file"; then err "Не удалось отключить swap. Файлы не изменены."; return 1; fi
+    if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)" || grep -Fxq -- "$file" <<<"$active"; then
+      err "Отключение swap не подтверждено. Файлы не изменены."; return 1
+    fi
+  fi
+  if ! sed -i "\|^[[:space:]]*${file}[[:space:]]|d" "$fstab"; then
+    err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
+  fi
+  if ! rm -f -- "$file" "$sysctl_file"; then
+    err "Не удалось удалить все файлы swap."; return 1
+  fi
 }
+
+swap_remove() { swap_remove_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL"; }
 
 mod_swap() {
   header "Swap (файл подкачки)"
@@ -3026,7 +3479,7 @@ mod_swap() {
     if [[ $active == *"$SWAPFILE"* ]]; then
       ok "Swap уже настроен ($SWAPFILE)."
       if confirm "Удалить этот swap?" N; then
-        swap_remove && ok "Swap удалён."
+        if swap_remove; then ok "Swap удалён."; else pause; return 1; fi
       fi
     else
       info "Swap уже есть (создан не этим скриптом) — не трогаю."
@@ -3037,7 +3490,7 @@ mod_swap() {
   if [[ -e $SWAPFILE ]]; then
     warn "Файл $SWAPFILE уже существует, но не подключён."
     confirm "Удалить его и создать заново?" N || { info "Отменено."; pause; return 0; }
-    swap_remove
+    swap_remove || { pause; return 1; }
   fi
 
   local mem_mb def size
@@ -3049,7 +3502,8 @@ mod_swap() {
   ask_re "vm.swappiness (0–100)" "10" '^([0-9]|[1-9][0-9]|100)$' "Число от 0 до 100."
   local swappiness=$ASK_RESULT
   confirm "Создать swap $size в $SWAPFILE?" Y || { info "Отменено."; pause; return 0; }
-  if swap_create_apply "$size" "$swappiness"; then echo; free -h; fi
+  if ! swap_create_apply "$size" "$swappiness"; then pause; return 1; fi
+  echo; free -h
   pause
 }
 
@@ -3062,10 +3516,10 @@ mod_autoupdates() {
   echo
   autoupdates_apply "$reboot" || { pause; return 1; }
 
-  step "Состояние"
-  echo "  служба:  $(systemctl is-active unattended-upgrades 2>/dev/null) / $(systemctl is-enabled unattended-upgrades 2>/dev/null)"
+  ui_section "Состояние"
+  ui_service_rows unattended-upgrades
   if [[ -f /var/log/unattended-upgrades/unattended-upgrades.log ]]; then
-    echo "  последние записи лога:"
+    ui_section "Последние записи журнала"
     tail -n 5 /var/log/unattended-upgrades/unattended-upgrades.log | sed 's/^/    /'
   fi
   pause
@@ -3089,7 +3543,7 @@ mod_backup_list() {
   local f found=0
   while IFS= read -r f; do
     found=1
-    printf '  %s  (%s)\n' "$f" "$(du -h "$f" | cut -f1)"
+    ui_kv "$(du -h "$f" | cut -f1)" "$f" 12
   done < <(backup_files '*')
   (( found )) || info "Бэкапов пока нет."
   echo
@@ -3134,7 +3588,7 @@ sys_update_run() {
     err "apt upgrade завершился с ошибкой."; return 1
   fi
   step "apt autoremove"
-  apt_run autoremove -y -q
+  apt_run autoremove -y -q || { err "Обновление выполнено, но autoremove завершился ошибкой."; return 1; }
   ok "Система обновлена."
 }
 
@@ -3151,7 +3605,7 @@ tz_ntp_apply() { # tz_ntp_apply ЧАСОВОЙ_ПОЯС (пусто — не м�
   step "Синхронизация времени (NTP)"
   if is_pkg_installed chrony; then
     info "Используется chrony — синхронизация идёт через него."
-    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1
+    service_active chrony || systemctl enable --now chrony >/dev/null 2>&1 || { err "Не удалось запустить chrony."; return 1; }
   elif timedatectl set-ntp true 2>/dev/null; then
     ok "NTP включён."
   else
@@ -3193,18 +3647,49 @@ bbr_apply() {
   fi
 }
 
+swap_persist_apply() { # file fstab sysctl_file swappiness
+  local file=$1 fstab=$2 sysctl_file=$3 swappiness=$4 backup rc=0
+  if [[ ! -f $fstab || ! -r $fstab ]]; then
+    err "Swap подключён, но fstab недоступен. Постоянная настройка не завершена."; return 1
+  fi
+  awk -v p="$file" '$1==p && $3=="swap"{found=1} END{exit !found}' "$fstab" || rc=$?
+  if (( rc != 0 )); then
+    if (( rc != 1 )) || ! backup_prepare; then
+      err "Swap подключён, но не удалось подготовить резервную копию fstab."; return 1
+    fi
+    backup="$(mktemp "$BACKUP_DIR/fstab.XXXXXXXX")" || { err "Swap подключён, но не удалось создать копию fstab."; return 1; }
+    if ! cp -a -- "$fstab" "$backup"; then
+      rm -f -- "$backup"
+      err "Swap подключён, но резервная копия fstab не создана."; return 1
+    fi
+    if ! printf '%s none swap sw 0 0\n' "$file" >>"$fstab"; then
+      err "Swap подключён, но запись fstab не удалась. Копия: $backup"; return 1
+    fi
+    ok "Запись добавлена в fstab. Копия: $backup"
+  fi
+  if ! printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$swappiness" >"$sysctl_file"; then
+    err "Swap подключён, но настройка swappiness не сохранена."; return 1
+  fi
+  if ! sysctl -p "$sysctl_file" >/dev/null 2>&1; then
+    err "Swap подключён, но swappiness не применён. Проверь конфигурацию."; return 1
+  fi
+  ok "vm.swappiness = $swappiness"
+}
+
 swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
   local size=$1 swappiness=${2:-10} virt size_mb avail_mb fstype active
-  if [[ ! $size =~ ^[1-9][0-9]*[MG]$ ]]; then err "Некорректный размер swap: $size"; return 1; fi
-  active="$(swapon --show --noheadings 2>/dev/null)"
+  if [[ ! $size =~ ^[1-9][0-9]{0,8}[MG]$ || ! $swappiness =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then err "Некорректный размер swap или swappiness."; return 1; fi
+  if ! active="$(swapon --show --noheadings 2>/dev/null)"; then err "Состояние swap недоступно — создание отменено."; return 1; fi
   if [[ -n $active ]]; then info "Swap уже есть — новый не создаю."; return 0; fi
-  if [[ -e $SWAPFILE ]]; then err "$SWAPFILE уже существует и не подключён — удали его (Оптимизация → Swap)."; return 1; fi
+  if [[ -e $SWAPFILE || -L $SWAPFILE ]]; then err "$SWAPFILE уже существует — проверь файл (Оптимизация → Swap)."; return 1; fi
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — swap в таком контейнере обычно недоступен."
   fi
   if [[ $size == *G ]]; then size_mb=$(( ${size%G} * 1024 )); else size_mb=${size%M}; fi
-  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  if ! avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')" || [[ ! $avail_mb =~ ^[0-9]{1,12}$ ]]; then
+    err "Не удалось определить свободное место."; return 1
+  fi
   if (( size_mb + 1024 > avail_mb )); then
     err "Мало места: свободно ${avail_mb}M, нужно ${size_mb}M плюс запас 1G."; return 1
   fi
@@ -3220,7 +3705,7 @@ swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
       err "Не удалось создать файл."; rm -f "$SWAPFILE"; return 1
     fi
   fi
-  chmod 600 "$SWAPFILE"
+  if ! chmod 600 "$SWAPFILE"; then err "Не удалось защитить swap-файл."; rm -f -- "$SWAPFILE"; return 1; fi
   if ! mkswap "$SWAPFILE" >/dev/null; then err "mkswap не удался."; rm -f "$SWAPFILE"; return 1; fi
   if ! swapon "$SWAPFILE"; then
     err "swapon не удался (возможно, виртуализация запрещает swap)."
@@ -3228,15 +3713,7 @@ swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
   fi
   ok "Swap подключён: $size"
 
-  if ! grep -qE "^${SWAPFILE}[[:space:]]" /etc/fstab; then
-    backup_prepare
-    cp -a /etc/fstab "$BACKUP_DIR/fstab.$(date +%Y%m%d-%H%M%S)"
-    printf '%s none swap sw 0 0\n' "$SWAPFILE" >>/etc/fstab
-    ok "Запись добавлена в /etc/fstab (копия fstab в $BACKUP_DIR)."
-  fi
-  printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$swappiness" >"$SWAP_SYSCTL"
-  sysctl -p "$SWAP_SYSCTL" >/dev/null 2>&1 && ok "vm.swappiness = $swappiness"
-  return 0
+  swap_persist_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL" "$swappiness"
 }
 
 autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
@@ -3249,16 +3726,18 @@ autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
   if [[ -f $f ]] && grep -q 'Unattended-Upgrade "1"' "$f"; then
     ok "Автообновления уже включены."
   else
-    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f"
-    ok "Автообновления включены (ставятся только обновления безопасности Ubuntu)."
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f" || return 1
+    ok "Автообновления включены. Набор обновлений определяется настройками Allowed-Origins/Origins-Pattern."
   fi
-  systemctl enable --now unattended-upgrades >/dev/null 2>&1
+  if ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
+    err "Не удалось включить таймеры APT."; return 1
+  fi
   if [[ $reboot == 1 ]]; then
-    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf"
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf" || return 1
     ok "Автоперезагрузка включена (04:00)."
   else
-    rm -f "$rf"
-    info "Автоперезагрузка выключена — перезагружай вручную, когда пишет «Требуется перезагрузка»."
+    printf 'Unattended-Upgrade::Automatic-Reboot "false";\n' >"$rf" || return 1
+    info "Автоперезагрузка отключена в конфигурации VPSMenu; учитывай другие настройки APT."
   fi
 }
 
@@ -3314,58 +3793,64 @@ ipv6_ufw_ipv6() { # yes|no|? — поддержка IPv6 в UFW
 ipv6_status_lines() {
   local ufw a
   if ipv6_is_disabled; then
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge ok 'выключен (sysctl)')"
+    ui_kv "IPv6 ядро" "$(badge ok 'выключен (sysctl)')" 14
   else
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge warn 'включён в ядре')"
+    ui_kv "IPv6 ядро" "$(badge warn 'включён в ядре')" 14
   fi
   if ipv6_has_public; then
-    printf '  %-14s %s\n' "Публичный IP" "$(badge ok 'адрес обнаружен')"
+    ui_kv "Публичный IP" "$(badge ok 'адрес обнаружен')" 14
     while read -r a; do
-      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && printf '                 %s\n' "$a"
+      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && ui_wrap "    " "$a" "    "
     done < <(ipv6_addrs)
   else
-    printf '  %-14s %s\n' "Публичный IP" "$(badge warn 'не обнаружен')"
+    ui_kv "Публичный IP" "$(badge warn 'не обнаружен')" 14
   fi
   if ipv6_has_default_route; then
-    printf '  %-14s %s\n' "Маршрут" "$(badge ok 'IPv6 default route есть')"
+    ui_kv "Маршрут" "$(badge ok 'IPv6 default route есть')" 14
   else
-    printf '  %-14s %s\n' "Маршрут" "$(badge warn 'IPv6 default route нет')"
+    ui_kv "Маршрут" "$(badge warn 'IPv6 default route нет')" 14
   fi
-  printf '  %-14s %s\n' "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}"
+  ui_kv "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}" 14
   if [[ -f $IPV6_SYSCTL ]]; then
-    printf '  %-14s %s\n' "Файл" "$IPV6_SYSCTL"
+    ui_kv "Файл" "$IPV6_SYSCTL" 14
   else
-    printf '  %-14s %s\n' "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}"
+    ui_kv "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}" 14
   fi
   ufw="$(ipv6_ufw_ipv6)"
   case $ufw in
-    yes) printf '  %-14s %s\n' "UFW IPv6" "$(badge ok 'IPV6=yes')" ;;
-    no)  printf '  %-14s %s\n' "UFW IPv6" "$(badge warn 'IPV6=no')" ;;
-    *)   printf '  %-14s %s\n' "UFW IPv6" "${C_DIM}не определён${C_RESET}" ;;
+    yes) ui_kv "UFW IPv6" "$(badge ok 'IPV6=yes')" 14 ;;
+    no)  ui_kv "UFW IPv6" "$(badge warn 'IPV6=no')" 14 ;;
+    *)   ui_kv "UFW IPv6" "${C_DIM}не определён${C_RESET}" 14 ;;
   esac
 }
 
 ipv6_disable_apply() {
-  local virt old_all old_default
+  local virt old_all old_default bak=""
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — sysctl IPv6 в контейнере может не применяться."
   fi
-  if ipv6_is_disabled && [[ -f $IPV6_SYSCTL ]]; then
+  if ipv6_is_disabled && [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" == 1 && -f $IPV6_SYSCTL ]]; then
     ok "IPv6 уже выключен через $IPV6_SYSCTL."
     return 0
   fi
   old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
   old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
-  printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
-    "$APP_NAME" >"$IPV6_SYSCTL"
-  if ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled; then
-    rm -f "$IPV6_SYSCTL"
-    [[ $old_all =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" >/dev/null 2>&1 || true
-    [[ $old_default =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || true
-    err "Не удалось отключить IPv6. Настройка отменена, исходные значения восстановлены."
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
+  if [[ -f $IPV6_SYSCTL ]]; then
+    bak="$(mktemp)" || return 1
+    cp -a "$IPV6_SYSCTL" "$bak" || { rm -f "$bak"; return 1; }
+  fi
+  if ! printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+    "$APP_NAME" >"$IPV6_SYSCTL" ||
+     ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 1 ]]; then
+    if [[ -n $bak ]]; then cp -a "$bak" "$IPV6_SYSCTL" && rm -f "$bak" || warn "Не удалось восстановить файл IPv6: $bak"; else rm -f "$IPV6_SYSCTL" || warn "Не удалось удалить новый файл IPv6."; fi
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Не удалось восстановить исходные sysctl."
+    err "Не удалось отключить IPv6. Выполнена попытка отката."
     return 1
   fi
+  [[ -z $bak ]] || rm -f "$bak"
   ok "IPv6 выключен (net.ipv6.conf.all.disable_ipv6=1)."
   if ipv6_has_global; then
     warn "Глобальные IPv6-адреса ещё видны — полный эффект после перезагрузки."
@@ -3375,7 +3860,10 @@ ipv6_disable_apply() {
 }
 
 ipv6_enable_apply() {
-  local ufw_state
+  local ufw_state old_all old_default
+  old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
+  old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
   if cmd_exists ufw && ufw_is_active; then
     ufw_state="$(ipv6_ufw_ipv6)"
     if [[ $ufw_state != yes ]]; then
@@ -3384,13 +3872,15 @@ ipv6_enable_apply() {
       return 1
     fi
   fi
-  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1; then
+  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)" != 0 || "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 0 ]]; then
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
     warn "Не удалось выставить sysctl в 0 (возможно, права или контейнер). Файл постоянной настройки не изменён."
     return 1
   fi
   if [[ -f $IPV6_SYSCTL ]]; then
     if ! rm -f "$IPV6_SYSCTL"; then
-      sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+      sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
       err "Не удалось удалить $IPV6_SYSCTL. Исходное состояние восстановления предпринято."
       return 1
     fi
@@ -3480,7 +3970,7 @@ speedtest_install() {
     ok "Speedtest уже установлен: $(command -v "$b") ($("$b" --version 2>&1 | head -n 1))"
     return 0
   fi
-  info "speedtest-cli не найден — устанавливаю из репозитория Ubuntu."
+  info "speedtest-cli не найден — устанавливаю из репозитория APT."
   apt_install speedtest-cli || return 1
   if cmd_exists speedtest-cli; then
     ok "Установлен: $(speedtest-cli --version 2>&1 | head -n 1)"
@@ -3532,17 +4022,17 @@ mod_net_ping() {
   header "Задержка до серверов"
   if ! cmd_exists ping; then apt_install iputils-ping || { pause; return 1; }; fi
   local t out loss avg
-  printf '  %-14s %-14s %s\n' "Host" "Loss" "Avg"
+  ui_section "Задержка и потери"
   for t in 1.1.1.1 8.8.8.8 ya.ru github.com; do
     out="$(ping -c 4 -W 2 -q "$t" 2>&1)"
     loss="$(grep -oE '[0-9]+(\.[0-9]+)?% packet loss' <<<"$out" | head -n 1 | awk '{print $1}')"
     avg="$(awk -F'/' '/^rtt|^round-trip/ {print $5}' <<<"$out")"
     if [[ -z $loss ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}недоступен или не резолвится${C_RESET}"
+      ui_kv "$t" "$(badge bad 'недоступен или не резолвится')" 14
     elif [[ $loss == 100% ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}100% потерь (ICMP может быть закрыт)${C_RESET}"
+      ui_kv "$t" "$(badge bad '100% потерь (ICMP может быть закрыт)')" 14
     else
-      printf '  %-14s %-14s %s\n' "$t" "$loss" "${avg:-?} мс"
+      ui_kv "$t" "Потери $loss · среднее ${avg:-?} мс" 14
     fi
   done
   pause
@@ -3551,14 +4041,16 @@ mod_net_ping() {
 mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
-  local entry label url code t res
+  local entry label url code t res apt_endpoint
+  apt_endpoint="$(os_apt_endpoint "$OS_ID")" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \
     "Docker Hub|https://registry-1.docker.io/v2/" \
     "get.docker.com|https://get.docker.com" \
     "GHCR|https://ghcr.io/v2/" \
-    "Ubuntu apt|http://archive.ubuntu.com"; do
+    "$apt_endpoint"; do
+    [[ -n $entry ]] || continue
     label=${entry%%|*}
     url=${entry##*|}
     res="$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$url" 2>/dev/null)"
@@ -3566,8 +4058,8 @@ mod_net_reach() {
     t=${res##* }
     t="${t%"${t#*.??}"}"
     case $code in
-      2??|3??|401|403) printf '  %s %-15s HTTP %s · %s с\n' "${C_GREEN}●${C_RESET}" "$label" "$code" "$t" ;;
-      *)               printf '  %s %-15s %s\n' "${C_RED}●${C_RESET}" "$label" "недоступен (код ${code:-000})" ;;
+      2??|3??|401|403) ui_kv "$label" "$(badge ok "HTTP $code · $t с")" 15 ;;
+      *)               ui_kv "$label" "$(badge bad "недоступен (код ${code:-000})")" 15 ;;
     esac
   done
   echo
@@ -3587,8 +4079,8 @@ mod_net_ip() {
     ip6="$(curl -6 -fsS --max-time 6 "$u" 2>/dev/null)" && [[ -n $ip6 ]] && break
     ip6=""
   done
-  printf '  %-6s %s\n' "IPv4" "${ip4:-не определён}"
-  printf '  %-6s %s\n' "IPv6" "${ip6:-нет или не определён}"
+  ui_kv "IPv4" "${ip4:-не определён}"
+  ui_kv "IPv6" "${ip6:-нет или не определён}"
   info "Локальные адреса: $(hostname -I 2>/dev/null)"
   pause
 }
@@ -3844,12 +4336,16 @@ profile_step_user() {
 
 profile_step_ufw() {
   if ! cmd_exists ufw; then apt_install ufw || return 1; fi
-  ufw_apply "$(detect_ssh_ports)" "${P[UFW_EXTRA_PORTS]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ufw_apply "$ports" "${P[UFW_EXTRA_PORTS]}"
 }
 
 profile_step_f2b() {
   f2b_install_apply || return 1
-  f2b_write_jail "$(detect_ssh_ports | tr ' ' ',')" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
+  local ports
+  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  f2b_write_jail "${ports// /,}" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
 }
 
 profile_step_docker() {
@@ -3867,10 +4363,10 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     update)    sys_update_run ;;
     tz)        tz_ntp_apply "${P[TIMEZONE]}" ;;
     user)      profile_step_user ;;
-    root)      mod_ssh_disable_root; STEP_PAUSED=1 ;;
-    keys)      mod_ssh_keys_only; STEP_PAUSED=1 ;;
+    root) STEP_PAUSED=1; mod_ssh_disable_root || return 1; [[ "$(sshd_effective permitrootlogin)" == no ]] || return 2 ;;
+    keys) STEP_PAUSED=1; mod_ssh_keys_only || return 1; [[ "$(sshd_effective passwordauthentication)" == no && "$(sshd_effective kbdinteractiveauthentication)" == no ]] || return 2 ;;
     ufw)       profile_step_ufw ;;
-    nft)       mod_nft_setup; STEP_PAUSED=1 ;;
+    nft) STEP_PAUSED=1; mod_nft_setup || return 1; service_active nftables && service_enabled nftables || return 2 ;;
     f2b)       profile_step_f2b ;;
     docker)    profile_step_docker ;;
     bbr)       bbr_apply ;;
@@ -3878,20 +4374,20 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     autoupd)   autoupdates_apply "${P[AUTOREBOOT]}" ;;
     speedtest) speedtest_install ;;
     netbird)   nb_install_apply ;;
-    remna)     mod_remna_setup; STEP_PAUSED=1 ;;
+    remna) STEP_PAUSED=1; mod_remna_setup || return 1; remna_is_running || return 2 ;;
     watchdog)  watchdog_enable "${P[WATCHDOG_AUTORESTART]}" ;;
-    warp)      mod_warp; STEP_PAUSED=1 ;;
+    warp) STEP_PAUSED=1; mod_warp || return 1; warp_detected || return 2 ;;
     *)         err "Неизвестный шаг: $1"; return 1 ;;
   esac
 }
 
 profile_apply() { # применяет профиль из массива P
   profile_plan
-  local total=${#PLAN_IDS[@]} i n=0 id title
+  local total=${#PLAN_IDS[@]} i n=0 id title rc failed=0 unverified=0 succeeded=0 user_failed=0
   if (( total == 0 )); then warn "В профиле нет ни одного включённого шага."; return 1; fi
   echo
   info "План ($total шагов):"
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   hint "Шаги, влияющие на доступ к серверу (запрет root, вход по ключам), как всегда, потребуют подтверждения."
   confirm "Применить профиль?" Y || { info "Отменено."; return 1; }
@@ -3901,22 +4397,41 @@ profile_apply() { # применяет профиль из массива P
     title=${PLAN_TITLES[$i]}
     n=$((n + 1))
     header "Профиль: шаг $n из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
+    if (( user_failed )) && [[ $id == root || $id == keys ]]; then
+      warn "Шаг «$title» пропущен: настройка пользователя завершилась ошибкой."
+      unverified=$((unverified + 1))
+      continue
+    fi
     if profile_step "$id"; then
+      succeeded=$((succeeded + 1))
       log INFO "Профиль: шаг «$title» выполнен"
     else
-      warn "Шаг «$title» завершился с ошибкой."
+      rc=$?
+      if (( rc == 2 )) && (( STEP_PAUSED )); then
+        unverified=$((unverified + 1))
+        warn "Шаг «$title»: итоговое состояние не подтверждено."
+      else
+        failed=$((failed + 1))
+        [[ $id != user ]] || user_failed=1
+        warn "Шаг «$title» завершился с ошибкой."
+      fi
       if (( ! STEP_PAUSED )); then pause; fi
-      confirm "Продолжить со следующим шагом?" Y || { info "Применение остановлено."; return 1; }
+      confirm "Продолжить со следующим шагом?" N || { info "Применение остановлено."; return 1; }
       continue
     fi
     if (( ! STEP_PAUSED )); then pause; fi
   done
-  header "Профиль применён"
-  ok "Все шаги выполнены."
+  header "Итоги профиля"
+  ui_section "Результат"
+  ui_kv "Выполнено" "$succeeded/$total" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Не подтверждено или пропущено" "$unverified" 12
+  if (( failed || unverified )); then warn "Профиль применён не полностью."; else ok "Все шаги выполнены."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   reboot_prompt
-  return 0
+  (( failed == 0 && unverified == 0 ))
 }
 
 pq_bool() { # pq_bool КЛЮЧ "Вопрос"
@@ -4041,7 +4556,7 @@ mod_profile_manual() {
   header "Профиль вручную: итог"
   if (( ${#PLAN_IDS[@]} == 0 )); then warn "Ничего не выбрано."; pause; return 0; fi
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   menu_item 1 "Применить сейчас"
   menu_item 2 "Сохранить как профиль"
@@ -4066,7 +4581,7 @@ mod_profile_saved() {
     info "Сохранённых профилей пока нет (создай: «Настроить вручную» → «Сохранить»)."
     pause; return 0
   fi
-  for f in "${files[@]}"; do i=$((i + 1)); printf '  %2d  %s\n' "$i" "$(basename "$f" .conf)"; done
+  for f in "${files[@]}"; do i=$((i + 1)); ui_numbered "$i" "$(basename "$f" .conf)"; done
   ask_re "Номер профиля (Enter — отмена)" "" '^[0-9]*$' "Нужен номер из списка."
   [[ -z $ASK_RESULT ]] && return 0
   if (( 10#$ASK_RESULT < 1 || 10#$ASK_RESULT > ${#files[@]} )); then err "Нет такого номера."; pause; return 1; fi
@@ -4111,7 +4626,7 @@ mod_profile_download() {
   ok "Профиль прочитан и проверен."
   profile_plan
   local i
-  for i in "${!PLAN_IDS[@]}"; do printf '    %2d. %s\n' "$((i + 1))" "${PLAN_TITLES[$i]}"; done
+  for i in "${!PLAN_IDS[@]}"; do ui_numbered "$((i + 1))" "${PLAN_TITLES[$i]}"; done
   echo
   install -d -m 0700 "$PROFILE_DIR"
   if confirm "Сохранить локально как '$name'?" Y; then
@@ -4171,24 +4686,41 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0 user_failed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
     fn=${entry##*|}
     header "Мастер: шаг $i из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
-      s|ы) continue ;;
+      s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
-    "$fn"
+    if (( user_failed )) && [[ $fn == mod_ssh_disable_root || $fn == mod_ssh_keys_only ]]; then
+      warn "Шаг пропущен: настройка администратора не завершилась успешно."
+      skipped=$((skipped + 1)); continue
+    fi
+    if "$fn"; then
+      completed=$((completed + 1))
+    else
+      failed=$((failed + 1))
+      [[ $fn != mod_user_create ]] || user_failed=1
+      warn "Шаг завершился ошибкой."
+      confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
+    fi
   done
   header "Мастер быстрой настройки"
-  ok "Все шаги пройдены."
+  ui_section "Результат"
+  ui_kv "Без ошибок" "$completed" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Пропущено" "$skipped" 12
+  if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause
+  (( failed == 0 ))
 }
 
 # ══════════════════════════ Самообновление и установка скрипта ══════════════════════════
@@ -4225,8 +4757,10 @@ self_uninstall() {
 menu_self() {
   while true; do
     header "12. Скрипт ${APP_NAME}"
-    info "Версия: $APP_VERSION · источник обновлений: $(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")"
-    if [[ -f $INSTALL_PATH ]]; then info "Установлен: $INSTALL_PATH"; else info "Не установлен в систему."; fi
+    ui_section "Состояние"
+    ui_kv "Версия" "$APP_VERSION" 12
+    ui_kv "Источник" "$(update_repo_ok && echo "github.com/$(update_repo) ($(update_branch))" || echo "не задан")" 12
+    if [[ -f $INSTALL_PATH ]]; then ui_kv "Установка" "$INSTALL_PATH" 12; else ui_kv "Установка" "Не установлен в систему" 12; fi
     echo
     menu_item 1 "Обновить скрипт из GitHub"
     menu_item 2 "Откатить на предыдущую версию"
@@ -4447,6 +4981,10 @@ update_check_cached() { # раз в сутки тихо проверяет ре�
 DASH_PREV_RX=""
 DASH_PREV_TX=""
 DASH_PREV_TS=0
+DASH_PREV_IFACE=""
+DASH_CPU_IDLE=""
+DASH_CPU_TOTAL=""
+DASH_CPU_PCT=0
 DASH_CACHE_TS=0
 DASH_UPD_ALL=""
 DASH_UPD_SEC=""
@@ -4469,14 +5007,20 @@ dash_uptime() {
 
 dash_cpu_sample() { awk '/^cpu / {idle = $5 + $6; total = 0; for (i = 2; i <= NF; i++) total += $i; print idle, total}' /proc/stat; }
 
-dash_cpu_pct() { # загрузка CPU за короткий интервал по /proc/stat
-  local i1 t1 i2 t2 dt di
-  read -r i1 t1 < <(dash_cpu_sample)
-  sleep 0.25
-  read -r i2 t2 < <(dash_cpu_sample)
-  dt=$(( t2 - t1 )); di=$(( i2 - i1 ))
-  if (( dt > 0 )); then printf '%d' $(( 100 * (dt - di) / dt )); else printf '0'; fi
+dash_cpu_refresh() { # first sample uses 250ms, subsequent samples use elapsed render interval
+  local idle total dt di
+  read -r idle total < <(dash_cpu_sample) || return 1
+  if [[ -z $DASH_CPU_TOTAL ]]; then
+    DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
+    sleep 0.25
+    read -r idle total < <(dash_cpu_sample) || return 1
+  fi
+  dt=$(( total - DASH_CPU_TOTAL )); di=$(( idle - DASH_CPU_IDLE ))
+  if (( dt > 0 && di >= 0 && di <= dt )); then DASH_CPU_PCT=$((100 * (dt-di) / dt)); fi
+  DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
 }
+
+dash_cpu_pct() { dash_cpu_refresh && printf '%s' "$DASH_CPU_PCT"; }
 
 dash_system() {
   local cores l1 l5 l15 cpu mt ma mu mp st sf su sp size used avail pct mnt shown=0 diskhot=0
@@ -4485,17 +5029,21 @@ dash_system() {
   ui_kv "Ядро" "$(uname -r) · аптайм $(dash_uptime)"
   cores="$(nproc 2>/dev/null || echo 1)"
   read -r l1 l5 l15 _ </proc/loadavg
-  cpu="$(dash_cpu_pct)"
-  ui_meter "CPU" "$cpu" "load $l1 / $l5 / $l15 · ядер $cores"
+  dash_cpu_refresh
+  cpu=$DASH_CPU_PCT
+  ui_meter "CPU" "$cpu" "нагрузка $l1 / $l5 / $l15 · ядер $cores"
 
-  mt="$(dash_meminfo_kb MemTotal)"; ma="$(dash_meminfo_kb MemAvailable)"
+  read -r mt ma st sf < <(awk '
+    /^MemTotal:/ {mt=$2} /^MemAvailable:/ {ma=$2}
+    /^SwapTotal:/ {st=$2} /^SwapFree:/ {sf=$2}
+    END {print mt+0,ma+0,st+0,sf+0}
+  ' /proc/meminfo)
   mt=${mt:-0}; ma=${ma:-0}
   mu=$(( mt - ma )); mp=0
   if (( mt > 0 )); then mp=$(( 100 * mu / mt )); fi
   ui_meter "RAM" "$mp" "$(ui_human_kb "$mu") / $(ui_human_kb "$mt")"
 
-  st="$(dash_meminfo_kb SwapTotal)"; sf="$(dash_meminfo_kb SwapFree)"
-  st=${st:-0}; sf=${sf:-0}
+   st=${st:-0}; sf=${sf:-0}
   if (( st > 0 )); then
     su=$(( st - sf )); sp=$(( 100 * su / st ))
     ui_meter "Swap" "$sp" "$(ui_human_kb "$su") / $(ui_human_kb "$st")"
@@ -4510,7 +5058,7 @@ dash_system() {
     if [[ $pct =~ ^[0-9]+$ ]] && (( pct >= 85 )); then diskhot=1; fi
     shown=$(( shown + 1 ))
   done < <(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | tail -n +2)
-  if (( diskhot )); then ui_line warn "Диск заполнен на 85% или больше: открой Storage Analyzer клавишей m"; fi
+  if (( diskhot )); then ui_line warn "Диск заполнен на 85% или больше: открой анализ хранилища клавишей m"; fi
 }
 
 dash_network() {
@@ -4525,7 +5073,7 @@ dash_network() {
     case $state in UP) col=$C_GREEN ;; DOWN) col=$C_RED ;; *) col=$C_DIM ;; esac
     ui_kv "$(ui_trunc "$name" 9)" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
   done < <(ip -brief addr 2>/dev/null)
-  if (( hidden > 0 )); then ui_kv "docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
+  if (( hidden > 0 )); then ui_kv "Docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
   nbs="$(nb_summary)"
   if [[ ${nbs%%|*} != off ]]; then ui_kv "NetBird" "$(badge "${nbs%%|*}" "${nbs#*|}")"; fi
 
@@ -4533,7 +5081,7 @@ dash_network() {
   if [[ -n $iface ]]; then
     read -r rx tx < <(sed 's/^ *//; s/:/ /' /proc/net/dev | awk -v i="$iface" '$1 == i {print $2, $10}')
     now="$(date +%s)"
-    if [[ -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} ]]; then
+    if [[ $iface == "$DASH_PREV_IFACE" && -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} && -n ${tx:-} ]] && (( rx >= DASH_PREV_RX && tx >= DASH_PREV_TX )); then
       dt=$(( now - DASH_PREV_TS ))
       if (( dt > 0 )); then
         rrx=$(( (rx - DASH_PREV_RX) / dt / 1024 )); rtx=$(( (tx - DASH_PREV_TX) / dt / 1024 ))
@@ -4542,7 +5090,7 @@ dash_network() {
     fi
     if [[ -n ${rx:-} ]]; then
       ui_kv "Трафик" "$iface: ↓ $(ui_human_kb $(( rx / 1024 ))) ↑ $(ui_human_kb $(( tx / 1024 ))) с загрузки${rate}"
-      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now
+      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now; DASH_PREV_IFACE=$iface
     fi
   fi
 }
@@ -4551,8 +5099,10 @@ dash_services() {
   local sysstate failed n=0 u
   ui_section "Службы"
   if ! cmd_exists systemctl; then ui_line off "systemd недоступен"; return 0; fi
-  sysstate="$(systemctl is-system-running 2>/dev/null)"
-  failed="$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')"
+  sysstate="$(timeout 4 systemctl is-system-running 2>/dev/null)"
+  if ! failed="$(timeout 4 systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print $1}')"; then
+    ui_line warn "Состояние служб недоступно"; return 0
+  fi
   if [[ -z $failed ]]; then
     ui_line ok "Упавших служб нет ${C_DIM}(состояние системы: ${sysstate:-?})${C_RESET}"
   else
@@ -4560,9 +5110,9 @@ dash_services() {
     while read -r u; do
       n=$(( n + 1 ))
       if (( n > 5 )); then break; fi
-      printf '      %s%s%s\n' "$C_RED" "$u" "$C_RESET"
+      ui_wrap "    " "$C_RED$u$C_RESET" "    "
     done <<<"$failed"
-    printf '      %sразобраться: клавиша s в главном меню (Service Manager)%s\n' "$C_DIM" "$C_RESET"
+    hint "Разобраться: клавиша s в главном меню (управление службами)"
   fi
 }
 
@@ -4571,7 +5121,9 @@ dash_docker() {
   ui_section "Docker"
   if ! cmd_exists docker; then ui_line off "Docker не установлен"; return 0; fi
   if ! service_active docker; then ui_line bad "Docker не запущен"; return 0; fi
-  rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"
+  if ! rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"; then
+    ui_line warn "Список контейнеров недоступен"; return 0
+  fi
   if [[ -z $rows ]]; then
     ui_line off "Контейнеров нет"
   else
@@ -4583,7 +5135,7 @@ dash_docker() {
         *)          icon="●"; col=$C_YELLOW ;;
       esac
       if (( shown < 8 )); then
-        printf '  %s%s%s %s %s%s%s\n' "$col" "$icon" "$C_RESET" "$(ui_pad "$(ui_trunc "$name" 18)" 18)" "$C_DIM" "$(ui_trunc "$status" $(( UI_W - 26 )))" "$C_RESET"
+        ui_kv "$name" "$col$icon$C_RESET $status" 18
         shown=$(( shown + 1 ))
       fi
     done <<<"$rows"
@@ -4604,27 +5156,22 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get; then
-    out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
-    if [[ -z $out ]]; then
-      DASH_UPD_ALL=0; DASH_UPD_SEC=0
-    else
-      DASH_UPD_ALL="$(wc -l <<<"$out")"
-      DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
+  if cmd_exists apt-get && out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
+    read -r DASH_UPD_ALL DASH_UPD_SEC < <(apt_security_stats <<<"$out")
+  fi
+  if logtxt="$(timeout -k 1 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
+    if [[ -n $logtxt ]]; then
+      logtxt="$(grep -E 'Failed password|Invalid user|authentication failure' <<<"$logtxt")"
+      if [[ -z $logtxt ]]; then
+        DASH_SSH_FAILED=0
+      else
+        DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
+        DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | awk 'NR <= 3 {printf "%s (%s)  ", $2, $1}')"
+      fi
     fi
   fi
-  logtxt="$(timeout 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null | grep -E 'Failed password|Invalid user|authentication failure')"
-  if [[ -z $logtxt && -r /var/log/auth.log ]]; then
-    logtxt="$(grep -E 'Failed password|Invalid user' /var/log/auth.log | tail -n 5000)"
-  fi
-  if [[ -z $logtxt ]]; then
-    DASH_SSH_FAILED=0
-  else
-    DASH_SSH_FAILED="$(wc -l <<<"$logtxt")"
-    DASH_SSH_TOP="$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' <<<"$logtxt" | sort | uniq -c | sort -rn | head -n 3 | awk '{printf "%s (%s)  ", $2, $1}')"
-  fi
   if cmd_exists fail2ban-client && service_active fail2ban; then
-    out="$(fail2ban-client status sshd 2>/dev/null)"
+    out="$(timeout -k 1 4 fail2ban-client status sshd 2>/dev/null)" || out=""
     DASH_BANNED="$(sed -n 's/.*Currently banned:[[:space:]]*//p' <<<"$out")"
     DASH_BANNED_TOTAL="$(sed -n 's/.*Total banned:[[:space:]]*//p' <<<"$out")"
   fi
@@ -4632,7 +5179,7 @@ dash_security_refresh() { # тяжёлые проверки — результа
 }
 
 dash_security() { # dash_security [force]
-  local force=${1:-0} now who_n who_list lastaudit
+  local force=${1:-0} now who_n who_list lastaudit sessions
   now="$(date +%s)"
   ui_section "Безопасность"
   if (( force )) || (( now - DASH_CACHE_TS > 120 )); then
@@ -4641,9 +5188,13 @@ dash_security() { # dash_security [force]
     if [[ -t 1 ]]; then printf '\r\e[K'; fi
   fi
 
-  who_n="$(who 2>/dev/null | wc -l)"
-  who_list="$(who 2>/dev/null | awk '{ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}')"
-  ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  if sessions="$(who 2>/dev/null)"; then
+    who_n="$(awk 'NF {n++} END {print n+0}' <<<"$sessions")"
+    who_list="$(awk 'NF {ip = $NF; gsub(/[()]/, "", ip); printf "%s%s  ", $1, (ip != $2 && ip != "" ? "@" ip : "")}' <<<"$sessions")"
+    ui_kv "Сессии" "$who_n ${C_DIM}${who_list}${C_RESET}"
+  else
+    ui_kv "Сессии" "данные недоступны"
+  fi
   lastaudit="$(audit_last_line)"
   if [[ -n $lastaudit ]]; then
     ui_kv "Аудит" "$(badge "${lastaudit%%|*}" "${lastaudit#*|}")  ${C_DIM}(клавиша a в главном меню)${C_RESET}"
@@ -4658,11 +5209,13 @@ dash_security() { # dash_security [force]
       ui_line bad "Неудачных входов по SSH за 24 ч: $DASH_SSH_FAILED"
     fi
     if [[ -n $DASH_SSH_TOP ]]; then printf '      %sчаще всего: %s%s\n' "$C_DIM" "$DASH_SSH_TOP" "$C_RESET"; fi
+  else
+    ui_line off "Неудачные входы SSH: нет подтверждённых данных за 24 ч"
   fi
   if [[ -n $DASH_BANNED ]]; then
     ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
   elif cmd_exists fail2ban-client; then
-    ui_line warn "Fail2ban установлен, но не запущен"
+    ui_line warn "Fail2ban: состояние jail sshd не подтверждено"
   else
     ui_line off "Fail2ban не установлен"
   fi
@@ -4674,19 +5227,27 @@ dash_security() { # dash_security [force]
     else
       ui_line ok "Система обновлена"
     fi
+  else
+    ui_line off "Обновления: данные недоступны"
   fi
-  if [[ -f /var/run/reboot-required ]]; then ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)"; fi
+  local reboot_rc=0
+  reboot_state /var/run/reboot-required "$OS_ID" || reboot_rc=$?
+  case $reboot_rc in
+    0) ui_line warn "Нужна перезагрузка (обновилось ядро или библиотеки)" ;;
+    2) if [[ $OS_ID == debian ]]; then ui_line off "Перезагрузка: маркер отсутствует, необходимость не подтверждена"; fi ;;
+  esac
 }
 
 dash_render() { # dash_render [force] — выводит весь экран один раз
   local force=${1:-0}
-  header "Dashboard"
+  header "Панель состояния"
   dash_system
   dash_network
   dash_services
   dash_docker
   dash_security "$force"
-  printf '\n  %s%s%s\n' "$C_DIM" "обновлено $(date '+%d.%m.%Y %H:%M:%S')" "$C_RESET"
+  echo
+  hint "Обновлено $(date '+%d.%m.%Y %H:%M:%S')"
 }
 
 mod_dashboard() {
@@ -4695,8 +5256,8 @@ mod_dashboard() {
   while true; do
     dash_render "$force"
     force=0
-    printf '\n  %s[r]%s обновить   %s[a]%s авто каждые 5 с: %s   %s[q]%s назад\n' \
-      "${C_BOLD}${C_CYAN}" "$C_RESET" "${C_BOLD}${C_CYAN}" "$C_RESET" "$( ((auto)) && echo "${C_GREEN}вкл${C_RESET}" || echo "выкл")" "${C_BOLD}${C_CYAN}" "$C_RESET"
+    echo
+    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key
@@ -4814,13 +5375,14 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   esac
   nm="$(ui_pad "$(ui_trunc "$name" 26)" 26)"
   sb="$(ui_pad "$(ui_trunc "$s" 9)" 9)"
-  if (( UI_COMPACT )); then
-    printf '  %s%d%s %s%s%s %s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" "$col" "$s" "$C_RESET"
+  if (( UI_COMPACT || ${#name}>26 || ${#s}>9 || ${#etxt}>6 )); then
+    ui_numbered "$n" "$col$ic$C_RESET $name"
+    ui_wrap "    " "$s · автозапуск: $etxt" "    "
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    printf '  %s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
-      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET"
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
 
@@ -4838,11 +5400,12 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     if (( pages < 1 )); then pages=1; fi
     if (( page >= pages )); then page=$(( pages - 1 )); fi
     header "$title"
-    printf '  %sФильтр:%s %s%s%s' "$C_DIM" "$C_RESET" "$C_BOLD" "$(svc_filter_title "$filter")" "$C_RESET"
-    if [[ -n $query ]]; then printf '  %sПоиск:%s «%s»' "$C_DIM" "$C_RESET" "$query"; fi
-    printf '  %s· служб: %d · стр. %d/%d%s\n\n' "$C_DIM" "$total" "$(( page + 1 ))" "$pages" "$C_RESET"
+    ui_kv "Фильтр" "$(svc_filter_title "$filter")" 10
+    if [[ -n $query ]]; then ui_kv "Поиск" "$query" 10; fi
+    ui_kv "Службы" "$total · стр. $((page+1))/$pages" 10
+    echo
     if (( total == 0 )); then
-      printf '  %sничего не найдено — смени фильтр (f) или поиск (/)%s\n' "$C_DIM" "$C_RESET"
+      hint "Ничего не найдено — смени фильтр (f) или поиск (/)"
     else
       for (( i = 0; i < per; i++ )); do
         idx=$(( page * per + i ))
@@ -4852,7 +5415,8 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     fi
     if (( UI_COMPACT )); then hintline="1–9 выбор · n/p стр. · f фильтр · / поиск · q выход"
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$hintline" "$C_RESET"
+    echo
+    hint "$hintline"
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
@@ -4943,6 +5507,7 @@ svc_run() { # svc_run ДЕЙСТВИЕ ЮНИТ — действие с защи
         warn "Состояние после $action: ${st:-?}"
         hint "Последние записи журнала:"
         svc_show_log_tail "$unit" 15
+        return 1
       fi
       ;;
   esac
@@ -5019,7 +5584,7 @@ svc_card_render() { # svc_card_render ЮНИТ — карточка службы
   if [[ $mem =~ ^[0-9]+$ ]] && (( ${#mem} < 15 )); then ui_kv "Память" "$(ui_human_kb $(( mem / 1024 )))" 11; fi
   if [[ -n ${p[ActiveEnterTimestamp]:-} ]]; then ui_kv "С момента" "${p[ActiveEnterTimestamp]}" 11; fi
   if [[ -n ${p[NRestarts]:-} && ${p[NRestarts]} != 0 ]]; then ui_kv "Рестартов" "${C_YELLOW}${p[NRestarts]}${C_RESET}" 11; fi
-  if [[ -n ${p[Restart]:-} ]]; then ui_kv "Restart" "${p[Restart]}" 11; fi
+  if [[ -n ${p[Restart]:-} ]]; then ui_kv "Перезапуск" "${p[Restart]}" 11; fi
   if [[ -n ${p[FragmentPath]:-} ]]; then ui_kv "Юнит" "$(ui_trunc "${p[FragmentPath]}" $(( UI_W - 15 )))" 11; fi
   reason="$(svc_critical_reason "$unit")"
   if [[ -n $reason ]]; then echo; ui_line warn "Критичная служба — $reason"; fi
@@ -5096,14 +5661,14 @@ mod_svc_daemon_reload() {
 
 menu_services() {
   if ! cmd_exists systemctl || [[ ! -d /run/systemd/system ]]; then
-    header "Service Manager"
+    header "Управление службами"
     err "systemd недоступен на этой системе."
     pause
     return 1
   fi
   local nrun nfail
   while true; do
-    header "Service Manager"
+    header "Управление службами"
     nrun="$(systemctl list-units --type=service --state=running --no-legend --plain --no-pager 2>/dev/null | wc -l)"
     nfail="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
     ui_line ok "Работает служб: $nrun"
@@ -5242,9 +5807,11 @@ audit_grade() { # печатает «уровень|слово»
 # ── Источники данных (их можно подменить в тестах) ──────────────────────────
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
-  local out
-  out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
-  if [[ -z $out ]]; then echo 0; else grep -c -- '-security' <<<"$out"; fi
+  local out all security
+  out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  read -r all security < <(apt_security_stats <<<"$out")
+  [[ $all =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$security"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)
@@ -5283,14 +5850,16 @@ audit_docker_published() { # «контейнер порт/протокол» д
 audit_docker_inspect() { # «имя|privileged|монтирования|сеть» по запущенным контейнерам
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
   local ids
-  ids="$(timeout 8 docker ps -q 2>/dev/null)"
+  ids="$(timeout 8 docker ps -q 2>/dev/null)" || return 1
   [[ -n $ids ]] || return 0
   # shellcheck disable=SC2086
   timeout 10 docker inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{range .Mounts}}{{.Source}},{{end}}|{{.HostConfig.NetworkMode}}' $ids 2>/dev/null
 }
 
 audit_ufw_allows() { # audit_ufw_allows ПОРТ ПРОТОКОЛ — есть ли в UFW правило «разрешить всем» для порта
-  ufw_c status 2>/dev/null | sed 's/ (v6)//g' | awk -v port="$1" -v proto="$2" '
+  local rules
+  if [[ ${3+x} ]]; then rules=$3; else rules="$(ufw_c status 2>/dev/null)" || return 1; fi
+  sed 's/ (v6)//g' <<<"$rules" | awk -v port="$1" -v proto="$2" '
     {
       spec = $1
       if (spec == "Anywhere") next
@@ -5384,21 +5953,30 @@ audit_check_firewall() {
 }
 
 audit_check_netbird() {
-  local iface p public=0 via=0
+  local iface p public=0 via=0 unknown=0 rc detected
   local -a sshp=()
   nb_installed || return 0
   nb_collect
   nb_is_connected || return 0
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
+  if ! detected="$(detect_ssh_ports)" || [[ -z $detected || -z $iface ]]; then
+    audit_skip netbird_ssh firewall "SSH/NetBird: порты или интерфейс не определены"; return 0
+  fi
+  read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
-    if nb_ssh_public "$p"; then public=1; fi
-    if [[ -n $iface ]] && nb_ssh_rule_present "$p" "$iface"; then via=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    case $rc in 0) public=1 ;; 2) unknown=1 ;; esac
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    case $rc in 0) via=$((via+1)) ;; 2) unknown=1 ;; esac
   done
-  if (( ! public && via )); then
-    audit_ok netbird_ssh firewall "SSH доступен только через NetBird"
-  elif (( public )); then
-    audit_info netbird_ssh firewall "SSH открыт всему интернету, хотя NetBird подключён" "Закрой публичный SSH: NetBird → «SSH только через NetBird»"
+  if (( public )); then
+    audit_info netbird_ssh firewall "UFW не исключает публичный SSH при подключённом NetBird" "Проверь доступ и правила отдельно: NetBird → «SSH только через NetBird»"
+  elif (( unknown )); then
+    audit_skip netbird_ssh firewall "SSH/NetBird: состояние правил не подтверждено"
+  elif (( via == ${#sshp[@]} && via > 0 )); then
+    audit_ok netbird_ssh firewall "Правила NetBird найдены для всех SSH-портов; публичные правила не найдены"
+  else
+    audit_info netbird_ssh firewall "Правила NetBird найдены не для всех SSH-портов" "Проверь UFW и вход через отдельную сессию."
   fi
 }
 
@@ -5447,45 +6025,52 @@ audit_check_sudo() {
 }
 
 audit_check_ports() {
-  local proto port name sshp dp found=0
+  local proto port name sshp dp found=0 ufw_active=0 rules="" listeners
   sshp=" $(detect_ssh_ports) "
   dp=" $(audit_docker_published | awk '{print $2}' | tr '\n' ' ') "
+  if ufw_is_active; then
+    ufw_active=1
+    rules="$(ufw_c status 2>/dev/null)" || { audit_skip ports_ok ports "Не удалось получить правила UFW"; return 0; }
+  fi
+  listeners="$(audit_listen_list)" || { audit_skip ports_ok ports "Список слушающих портов недоступен"; return 0; }
   while read -r proto port name; do
     [[ -n $proto ]] || continue
     [[ $sshp == *" $port "* ]] && continue
     [[ $proto == udp && $port == 68 ]] && continue                      # DHCP-клиент
     [[ $dp == *" $port/$proto "* || $name == docker-proxy ]] && continue # порты Docker проверяются отдельно
     audit_port_expected "$port" "$proto" && continue
-    if ufw_is_active && ! audit_ufw_allows "$port" "$proto"; then continue; fi   # слушает, но закрыт UFW
+    if (( ufw_active )) && ! audit_ufw_allows "$port" "$proto" "$rules"; then continue; fi   # слушает, но закрыт UFW
     audit_issue "port:$port/$proto" ports medium "Порт $port/$proto ($name) доступен снаружи" "Закрой в UFW или отметь порт как ожидаемый (принять риск)" fn:menu_ufw
     found=1
-  done < <(audit_listen_list)
+  done <<<"$listeners"
   if (( ! found )); then audit_ok ports_ok ports "Лишних открытых портов нет"; fi
 }
 
 audit_check_docker() {
-  local name port clean=1
+  local name port clean=1 rows
   if ! cmd_exists docker || ! service_active docker; then
     audit_skip docker_ports docker "Docker не запущен — проверка портов пропущена"; return 0
   fi
+  rows="$(audit_docker_published)" || { audit_skip docker_ports docker "Docker: список портов недоступен"; return 0; }
   while read -r name port; do
     [[ -n $name ]] || continue
     audit_port_expected "${port%/*}" "${port#*/}" && continue
     audit_issue "dport:$port" docker medium "Docker: порт $port ($name) опубликован наружу" "UFW порты Docker НЕ закрывает. В compose укажи 127.0.0.1:ПОРТ:ПОРТ или отметь порт как ожидаемый." none
     clean=0
-  done < <(audit_docker_published)
+  done <<<"$rows"
   if (( clean )); then audit_ok docker_ports docker "Docker не публикует лишних портов наружу"; fi
 }
 
 audit_check_docker_deep() {
-  local name priv mounts privl="" sockl="" members
+  local name priv mounts privl="" sockl="" members rows
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
+  rows="$(audit_docker_inspect)" || { audit_skip docker_privileged docker "Docker inspect недоступен"; audit_skip docker_sock docker "Docker inspect недоступен"; return 0; }
   while IFS='|' read -r name priv mounts _; do
     name=${name#/}
     [[ -n $name ]] || continue
     if [[ $priv == true ]]; then privl+="$name "; fi
     if [[ $mounts == *docker.sock* ]]; then sockl+="$name "; fi
-  done < <(audit_docker_inspect)
+  done <<<"$rows"
   if [[ -n $privl ]]; then
     audit_issue docker_privileged docker medium "Docker: привилегированные контейнеры: ${privl% }" "privileged даёт контейнеру почти полный доступ к хосту. Используй точечные capabilities." none
   else
@@ -5496,8 +6081,8 @@ audit_check_docker_deep() {
   else
     audit_ok docker_sock docker "Docker: docker.sock в контейнеры не монтируется"
   fi
-  if audit_listen_list | awk '($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
-    audit_issue docker_tcp docker critical "Docker API слушает TCP (2375/2376) на всех интерфейсах" "Это root-доступ для всего интернета. Отключи tcp в daemon.json / docker.service." none
+  if audit_listen_list | awk '$1 == "tcp" && ($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
+    audit_issue docker_tcp docker high "Обнаружен слушающий TCP-порт 2375/2376" "Проверь процесс, адрес привязки, TLS и правила firewall. Незащищённый Docker API даёт root-доступ." none
   fi
   members="$(getent group docker 2>/dev/null | cut -d: -f4 | tr ',' ' ')"
   if [[ -n ${members// /} ]]; then audit_info docker_group docker "В группе docker: ${members% } (это равно root-доступу)"; fi
@@ -5519,15 +6104,18 @@ audit_check_updates() {
 audit_check_reboot() {
   if [[ -f $AUDIT_REBOOT_FLAG ]]; then
     audit_issue reboot system low "Нужна перезагрузка (обновлены ядро или библиотеки)" "Перезагрузи сервер в удобное время" fn:reboot_prompt
+  elif [[ $OS_ID == debian ]]; then
+    audit_skip reboot system "Маркер перезагрузки отсутствует; на Debian это не подтверждает актуальность ядра"
   else
-    audit_ok reboot system "Перезагрузка не требуется"
+    audit_ok reboot system "Маркер необходимости перезагрузки отсутствует"
   fi
 }
 
 audit_check_services() {
-  local n
+  local n rows
   if ! cmd_exists systemctl; then audit_skip services_failed system "systemd недоступен"; return 0; fi
-  n="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
+  rows="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null)" || { audit_skip services_failed system "Состояние systemd недоступно"; return 0; }
+  n="$(awk 'NF {n++} END {print n+0}' <<<"$rows")"
   if (( n == 0 )); then
     audit_ok services_failed system "Упавших служб нет"
   else
@@ -5693,7 +6281,7 @@ audit_last_line() { # печатает «уровень|текст» про по
 
 # ── Отчёт ───────────────────────────────────────────────────────────────────
 audit_report() { # печатает находки по категориям (без очистки экрана)
-  local i last="" mark col tw pen txt
+  local i last="" mark col tw pen txt adaptive=${1:-0}
   tw=$(( UI_W - 14 ))
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
@@ -5711,29 +6299,51 @@ audit_report() { # печатает находки по категориям (б
         else mark="[WARN]"; col=$C_YELLOW; pen="-${AUD_PEN[$i]}"; fi
         ;;
     esac
-    txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
-    printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    if (( adaptive )); then
+      txt="${AUD_TITLE[$i]}"
+      [[ -z $pen ]] || txt+=" · $pen"
+      ui_wrap "  $col$mark$C_RESET " "$txt" "    "
+    else
+      txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
+      printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    fi
     if [[ ${AUD_STATUS[$i]} == issue && ${AUD_ACC[$i]} == 0 && -n ${AUD_HINT[$i]} ]] || [[ ${AUD_STATUS[$i]} == info && -n ${AUD_HINT[$i]} ]]; then
-      printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      if (( adaptive )); then
+        ui_wrap "    → " "$C_DIM${AUD_HINT[$i]}$C_RESET" "      "
+      else
+        printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      fi
     fi
   done
 }
 
 audit_summary() {
-  local g lvl word col
+  local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
   ui_section "Итог"
+  if (( adaptive )); then
+    ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
+    bw=$((UI_W-4)); (( bw<=20 )) || bw=20
+    printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
+    ui_kv "Критичные" "${AUD_N[critical]}" 10
+    ui_kv "Высокие" "${AUD_N[high]}" 10
+    ui_kv "Средние" "${AUD_N[medium]}" 10
+    ui_kv "Низкие" "${AUD_N[low]}" 10
+    ui_kv "Принято" "${AUD_N[accepted]}" 10
+    ui_kv "Пройдено" "${AUD_N[ok]}" 10
+    return 0
+  fi
   printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
 }
 
 audit_show() { # экран с отчётом
-  local title="Quick Scan"
-  if [[ $AUD_MODE == full ]]; then title="Full Scan"; fi
+  local title="Быстрая проверка"
+  if [[ $AUD_MODE == full ]]; then title="Полная проверка"; fi
   header "$title"
-  { audit_report; audit_summary; } | show_paged
+  { audit_report 1; audit_summary 1; } | show_paged
 }
 
 audit_save_report() { # сохраняет отчёт в текстовый файл (только для root)
@@ -5742,7 +6352,7 @@ audit_save_report() { # сохраняет отчёт в текстовый фа
   f="$BACKUP_DIR/audit-${AUD_MODE}-$(date +%Y%m%d-%H%M%S).txt"
   (
     C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
-    printf 'Security Audit (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
+    printf 'Аудит безопасности (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
     audit_report
     audit_summary
   ) >"$f"
@@ -5772,8 +6382,9 @@ audit_run_fix() { # audit_run_fix СПЕЦИФИКАЦИЯ — fn:ИМЯ | chmod
       rest=${spec#chmod:}; mode=${rest%%:*}; path=${rest#*:}
       header "Права доступа"
       info "$path: сейчас $(audit_mode "$path"), нужно $mode"
+      if [[ -L $path || ! -e $path ]]; then err "Файл отсутствует или является символьной ссылкой."; pause; return 1; fi
       if confirm "Выставить права $mode на $path?" Y; then
-        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; fi
+        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; pause; return 1; fi
       fi
       pause
       ;;
@@ -5931,14 +6542,14 @@ audit_session() { # audit_session quick|full — отчёт с действия�
   local mode=$1 rescan=1
   while true; do
     if (( rescan )); then
-      header "$([[ $mode == full ]] && echo "Full Scan" || echo "Quick Scan")"
+      header "$([[ $mode == full ]] && echo "Полная проверка" || echo "Быстрая проверка")"
       audit_scan "$mode"
     fi
     rescan=0
     audit_show
     menu_item 1 "Исправить найденное / принять риск"
     menu_item r "Перепроверить"
-    menu_item m "Режим: $([[ $mode == full ]] && echo "переключить на Quick" || echo "переключить на Full")"
+    menu_item m "Режим: $([[ $mode == full ]] && echo "переключить на быструю" || echo "переключить на полную")"
     menu_item s "Сохранить отчёт в файл"
     menu_item h "Как считается оценка"
     menu_item 0 "Назад"
@@ -5958,11 +6569,11 @@ audit_session() { # audit_session quick|full — отчёт с действия�
 menu_audit() {
   local last
   while true; do
-    header "Security Audit"
+    header "Аудит безопасности"
     last="$(audit_last_line)"
     if [[ -n $last ]]; then ui_kv "Последний" "$(badge "${last%%|*}" "${last#*|}")" 10; echo; fi
-    menu_item 1 "Quick Scan — основные проверки за пару секунд"
-    menu_item 2 "Full Scan — SSH, файрвол, пользователи, права, Docker, обновления, сеть"
+    menu_item 1 "Быстрая проверка — основные проверки за пару секунд"
+    menu_item 2 "Полная проверка — SSH, файрвол, пользователи, права, Docker, обновления, сеть"
     menu_item 3 "Исключения (ожидаемые порты, принятые риски)"
     menu_item 4 "Как считается оценка"
     menu_item 0 "Назад"
@@ -6030,27 +6641,60 @@ nb_summary() { # печатает «уровень|текст» (для Dashboar
 }
 
 # ── SSH только через NetBird ────────────────────────────────────────────────
-nb_ssh_rule_present() { # nb_ssh_rule_present ПОРТ ИНТЕРФЕЙС
+nb_ssh_rule_present() { # 0 matching rule; 1 absent; 2 unknown
   local s
-  s="$(ufw_c status 2>/dev/null)"
-  grep -qE "^$1/tcp on $2[[:space:]]+(ALLOW|LIMIT)" <<<"$s"
+  s="$(ufw_c status 2>/dev/null)" || return 2
+  grep -q '^Status: active$' <<<"$s" || return 2
+  awk -v port="$1/tcp" -v iface="$2" '
+    $1==port && $2=="on" && $3==iface && ($4=="ALLOW" || $4=="LIMIT") {found=1}
+    END {exit !found}' <<<"$s"
 }
 
-nb_ssh_public() { # nb_ssh_public ПОРТ — доступен ли SSH-порт всем (UFW выключен или есть правило «для всех»)
+nb_ssh_public() { # 0 public rule or no active UFW; 1 no matching rule with deny incoming; 2 unknown
   local s
-  if ! ufw_is_active; then return 0; fi
-  if audit_ufw_allows "$1" tcp; then return 0; fi
-  s="$(ufw_c status 2>/dev/null)"
-  grep -qE '^OpenSSH[[:space:]]+(ALLOW|LIMIT)[[:space:]]+Anywhere' <<<"$s"
+  cmd_exists ufw || return 0
+  s="$(ufw_c status verbose 2>/dev/null)" || return 2
+  if grep -q '^Status: inactive$' <<<"$s"; then return 0; fi
+  grep -q '^Status: active$' <<<"$s" || return 2
+  if audit_ufw_allows "$1" tcp "$s" || grep -qE '^OpenSSH( \(v6\))?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere' <<<"$s"; then return 0; fi
+  grep -q 'Default: deny (incoming)' <<<"$s" || return 2
+  # Broad, application-profile and other unparsed public allowances are ambiguous.
+  if awk '
+    /[[:space:]](ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere( \(v6\))?[[:space:]]*$/ {
+      if ($0 ~ /[[:space:]]on[[:space:]]/) {if ($1=="Anywhere" || $1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1; next}
+      if ($1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1
+    } END {exit !unclear}' <<<"$s"; then return 2; fi
+  return 1
+}
+nb_ssh_public_label() {
+  local rc=0
+  nb_ssh_public "$1" || rc=$?
+  case $rc in
+    0) badge warn "UFW не исключает публичный доступ" ;;
+    1) badge off "Публичное правило не найдено" ;;
+    *) badge warn "Состояние UFW неизвестно" ;;
+  esac
+}
+nb_ssh_rule_label() {
+  local rc=0
+  nb_ssh_rule_present "$1" "$2" || rc=$?
+  case $rc in
+    0) printf 'правило NetBird: есть' ;;
+    1) printf 'правило NetBird: нет' ;;
+    *) printf 'правило NetBird: неизвестно' ;;
+  esac
 }
 
 nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
-  local iface=$1 ip=$2 p first
+  local iface=$1 ip=$2 p first rc
   shift 2
   first=$1
   for p in "$@"; do
-    if nb_ssh_rule_present "$p" "$iface"; then
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    if (( rc == 0 )); then
       ok "Правило для $p/tcp на интерфейсе $iface уже есть."
+    elif (( rc != 1 )); then
+      err "Правила UFW недоступны — изменение отменено."; return 1
     elif ufw allow in on "$iface" to any port "$p" proto tcp >/dev/null; then
       ok "UFW: SSH $p/tcp разрешён на интерфейсе $iface"
     else
@@ -6064,36 +6708,60 @@ nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
 }
 
 nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
-  local iface=$1 p missing=0 s
+  local iface=$1 p missing=0 s act rc
   shift
+  (( $# > 0 )) || return 1
+  s="$(ufw_c status verbose 2>/dev/null)" || { err "Статус UFW недоступен."; return 1; }
+  if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then
+    err "Нужен активный UFW с политикой deny incoming."; return 1
+  fi
   for p in "$@"; do
-    if ! nb_ssh_rule_present "$p" "$iface"; then err "Нет правила NetBird для $p/tcp — сначала шаг 1."; missing=1; fi
+    if ! nb_ssh_rule_present "$p" "$iface"; then err "Правило NetBird для $p/tcp отсутствует или не подтверждено — сначала шаг 1."; missing=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc == 2 )); then err "Публичные правила $p/tcp не удалось оценить — проверь UFW вручную."; missing=1; fi
   done
   if (( missing )); then return 1; fi
   echo
-  warn "После этого SSH будет доступен ТОЛЬКО через NetBird. Если NetBird отключится,"
-  hint "зайти можно будет лишь через консоль хостера. Текущие сессии не оборвутся."
+  warn "Будут удалены распознанные публичные правила SSH. Потеря доступа возможна."
+  hint "Сохрани текущую сессию и доступ к консоли хостера. Сложные правила UFW проверяй отдельно."
   hint "Если у хостера есть внешний файрвол — старый публичный доступ закрой и там."
   if ! confirm_word "Вход через NetBird проверен?" "да"; then info "Отменено. Изменений не вносилось."; return 1; fi
   for p in "$@"; do
-    ufw --force delete allow "${p}/tcp" >/dev/null 2>&1
-    ufw --force delete limit "${p}/tcp" >/dev/null 2>&1
+    for act in allow limit; do
+      s="$(ufw_c status 2>/dev/null)" || { err "Статус UFW недоступен. Проверь правила вручную."; return 1; }
+      if grep -qE "^$p/tcp( \(v6\))?[[:space:]]+${act^^}[[:space:]]+Anywhere" <<<"$s"; then
+        if ! ufw --force delete "$act" "$p/tcp" >/dev/null 2>&1; then
+          err "Не удалось удалить публичное правило $p/tcp. Проверь правила вручную."; return 1
+        fi
+      fi
+    done
   done
-  s="$(ufw_c status 2>/dev/null)"
-  if grep -qE '^OpenSSH[[:space:]]' <<<"$s"; then ufw --force delete allow OpenSSH >/dev/null 2>&1; fi
+  s="$(ufw_c status 2>/dev/null)" || return 1
+  if grep -qE '^OpenSSH[[:space:]]+ALLOW[[:space:]]+Anywhere' <<<"$s"; then
+    ufw --force delete allow OpenSSH >/dev/null 2>&1 || { err "Не удалось удалить правило OpenSSH."; return 1; }
+  fi
+  s="$(ufw_c status verbose 2>/dev/null)" || return 1
+  if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then err "Политика UFW не подтверждена."; return 1; fi
   missing=0
   for p in "$@"; do
-    if nb_ssh_public "$p"; then warn "SSH $p/tcp всё ещё доступен всем — проверь правила: ufw status numbered"; missing=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 1 )) || ! nb_ssh_rule_present "$p" "$iface"; then
+      warn "Ограничение SSH $p/tcp не подтверждено — проверь UFW."; missing=1
+    fi
   done
-  if (( ! missing )); then ok "Публичный SSH закрыт. Вход — только через NetBird ($iface)."; fi
-  log INFO "SSH ограничен интерфейсом $iface"
+  (( ! missing )) || return 1
+  ok "Публичные правила SSH не обнаружены; правило NetBird ($iface) сохранено."
+  hint "Проверь доступ извне и через NetBird в отдельных сессиях."
+  log INFO "Проверены правила SSH для интерфейса $iface"
 }
 
 nb_ssh_rollback() { # nb_ssh_rollback ПОРТ…
-  local p
+  local p failed=0
+  (( $# > 0 )) || return 1
   for p in "$@"; do
-    if ufw allow "${p}/tcp" >/dev/null; then ok "UFW: SSH $p/tcp снова открыт для всех."; else err "Не удалось открыть $p/tcp."; fi
+    if ufw allow "${p}/tcp" >/dev/null; then ok "UFW: SSH $p/tcp снова открыт для всех."; else err "Не удалось открыть $p/tcp."; failed=1; fi
   done
+  (( ! failed )) || return 1
   log INFO "Публичный SSH возвращён"
 }
 
@@ -6111,12 +6779,14 @@ mod_nb_ssh() {
     if confirm "Настроить UFW сейчас?" Y; then mod_ufw_setup; fi
     if ! cmd_exists ufw || ! ufw_is_active; then return 1; fi
   fi
-  read -r -a ports <<<"$(detect_ssh_ports)"
+  local detected
+  detected="$(detect_ssh_ports)" || { err "SSH-порты не определены."; pause; return 1; }
+  read -r -a ports <<<"$detected"
   while true; do
     header "SSH только через NetBird"
     ui_kv "NetBird" "$iface · $ip" 11
     for p in "${ports[@]}"; do
-      ui_kv "SSH $p" "$(nb_ssh_public "$p" && echo "${C_YELLOW}доступен всем${C_RESET}" || echo "${C_GREEN}закрыт для интернета${C_RESET}")$(nb_ssh_rule_present "$p" "$iface" && echo " · ${C_GREEN}через NetBird: да${C_RESET}" || echo " · через NetBird: нет")" 11
+      ui_kv "SSH $p" "$(nb_ssh_public_label "$p") · $(nb_ssh_rule_label "$p" "$iface")" 11
     done
     echo
     hint "Безопасная схема: шаг 1 добавляет правило, ты проверяешь вход, шаг 2 закрывает публичный SSH."
@@ -6167,7 +6837,7 @@ mod_nb_install() {
   header "NetBird: установка"
   if nb_installed; then
     ok "NetBird уже установлен: $(nb_version)"
-    echo "  service: $(systemctl is-active netbird 2>/dev/null) / $(systemctl is-enabled netbird 2>/dev/null)"
+    echo "  Служба: $(systemctl is-active netbird 2>/dev/null) / автозапуск: $(systemctl is-enabled netbird 2>/dev/null)"
     hint "Подключить к сети: пункт «Подключить к сети (setup-ключ)»."
     pause; return 0
   fi
@@ -6313,20 +6983,21 @@ mod_nb_logs() {
 }
 
 mod_nb_uninstall() {
-  local iface p restricted=0
+  local iface p restricted=0 rc
   local -a sshp=()
   header "NetBird: удаление"
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
-  if [[ -n $iface ]]; then
-    for p in "${sshp[@]}"; do
-      if nb_ssh_rule_present "$p" "$iface" && ! nb_ssh_public "$p"; then restricted=1; fi
-    done
-  fi
+  local detected
+  detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
+  read -r -a sshp <<<"$detected"
+  for p in "${sshp[@]}"; do
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 0 )); then restricted=1; fi
+  done
   if (( restricted )); then
-    err "SSH сейчас закрыт для интернета и доступен только через NetBird."
-    hint "Удаление NetBird отрежет тебя от сервера. Сначала: NetBird → «SSH только через NetBird» → «Откатить»."
+    err "Публичный доступ SSH не подтверждён — удаление NetBird отменено."
+    hint "Сначала проверь независимый вход и правила UFW; при необходимости используй «Откатить»."
     pause; return 1
   fi
   warn "NetBird будет остановлен и удалён вместе со службой."
@@ -6508,19 +7179,22 @@ st_docker_names() { # «ID имя» всех контейнеров (для ра
 
 st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов контейнеров, крупные первыми
   local f dir id size name names
+  local -A by_id=()
   [[ -d $ST_DOCKER_DIR ]] || return 0
   names="$(st_docker_names)"
+  while read -r id name; do
+    [[ -n $id && -n $name ]] && by_id[$id]=$name
+  done <<<"$names"
   for f in "$ST_DOCKER_DIR"/*/*-json.log; do
-    [[ -f $f && ! -L $f && ! -L "$(dirname "$f")" ]] || continue
-    dir="$(basename "$(dirname "$f")")"
-    id=${dir:0:12}
-    size="$(stat -c %s "$f" 2>/dev/null)"
-    name="$(awk -v i="$id" '$1 == i {print $2; exit}' <<<"$names")"
-    printf '%s\t%s\t%s\n' "${size:-0}" "${name:-$id}" "$f"
+    dir=${f%/*}
+    [[ -f $f && ! -L $f && ! -L $dir ]] || continue
+    id=${dir##*/}; id=${id:0:12}
+    size="$(stat -c %s "$f" 2>/dev/null)" || continue
+    printf '%s\t%s\t%s\n' "$size" "${by_id[$id]:-$id}" "$f"
   done | sort -rn
 }
 
-st_autoremove_sim() { apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -6595,8 +7269,9 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 
 # ── Обзор: куда ушло место ──────────────────────────────────────────────────
 st_overview_render() {
-  local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
+  local kb path pct shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
+  local snapshot
   ui_section "Диски и файловые системы"
   while read -r fs fstype size used _ pct mnt; do
     pct=${pct%\%}
@@ -6625,28 +7300,30 @@ st_overview_render() {
   for line in "${ST_ROWS[@]}"; do
     kb=${line%%|*}; path=${line#*|}
     pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-    printf '  %s %s%4d%%%s %s  %s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+    ui_meter "$path" "$pct" "$(ui_human_kb "$kb")"
     line="$(st_hint_for "$path")"
-    if [[ -n $line && $shown -lt 4 ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 19)" "$C_DIM" "$line" "$C_RESET"; shown=$(( shown + 1 )); fi
+    if [[ -n $line && $shown -lt 4 ]]; then hint "↳ $line"; shown=$(( shown + 1 )); fi
   done
 
   ui_section "Что можно почистить"
   jkb="$(st_journal_kb)"
   ui_kv "Журнал" "$(ui_human_kb "$jkb") ${C_DIM}systemd (journalctl)${C_RESET}" 11
-  rkb="$(st_logs_rotated_list | st_sum_bytes_kb)"; rcount="$(st_logs_rotated_list | wc -l)"
+  snapshot="$(st_logs_rotated_list)"
+  read -r rkb rcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s/1024,n}' <<<"$snapshot")
   ui_kv "Логи" "архивы старше ${ST_LOG_AGE_DAYS} дн.: $(ui_human_kb "${rkb:-0}") ${C_DIM}($rcount файлов)${C_RESET}" 11
   mapfile -t rows < <(st_logs_big_list 50 3)
   for line in "${rows[@]}"; do
     [[ -n $line ]] || continue
-    printf '  %s %s%s  %s%s\n' "$(ui_pad "" 11)" "$C_DIM" "$(ui_pad "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" 7)" "$(ui_trunc "${line#*$'\t'}" $(( UI_W - 24 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( ${line%%$'\t'*} / 1024 )))" "${line#*$'\t'}" 11
   done
   if st_docker_ok; then
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
-      printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
+      ui_kv "Docker" "$t: $total шт., активных $active · $size · освобождаемо $recl" 11
     done
-    docker_kb="$(st_docker_logs_list | st_sum_bytes_kb)"
+    snapshot="$(st_docker_logs_list)"
+    docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
     if (( ${docker_kb:-0} > 0 )); then
-      name="$(st_docker_logs_list | head -n 1 | cut -f2)"
+      name="$(awk -F '\t' 'NR==1 {print $2}' <<<"$snapshot")"
       ui_kv "Docker" "логи контейнеров: $(ui_human_kb "$docker_kb") ${C_DIM}(больше всего у «$name»)${C_RESET}" 11
     fi
   else
@@ -6654,10 +7331,12 @@ st_overview_render() {
   fi
   ak="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$ak")" 11
-  kern_kb="$(st_old_kernels | awk -F'\t' '{s += $1} END {printf "%d", s}')"; kcount="$(st_old_kernels | wc -l)"
+  snapshot="$(st_old_kernels)"
+  read -r kern_kb kcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
   ui_kv "Ядра" "устаревших пакетов: $kcount · $(ui_human_kb "${kern_kb:-0}") ${C_DIM}(снимет autoremove)${C_RESET}" 11
   if cmd_exists snap; then
-    snap_kb="$(st_snap_old_list | awk -F'\t' '{s += $1} END {printf "%d", s}')"; scount="$(st_snap_old_list | wc -l)"
+    snapshot="$(st_snap_old_list)"
+    read -r snap_kb scount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
     ui_kv "Snap" "старых ревизий: $scount · $(ui_human_kb "${snap_kb:-0}")" 11
   fi
   crash_kb="$(st_crash_list | st_sum_bytes_kb)"
@@ -6685,19 +7364,21 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
       scan=0
     fi
     header "Проводник: $dir"
-    printf '  %sВсего в каталоге:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$(ui_human_kb "$ST_TOTAL_KB")" "$C_RESET"
+    ui_kv "Всего" "$(ui_human_kb "$ST_TOTAL_KB")" 10
     if (( ST_PARTIAL )); then ui_line warn "Подсчёт остановлен по времени — результат неполный"; fi
     echo
     if (( ${#ST_ROWS[@]} == 0 )); then printf '  %sвнутри нет вложенных каталогов или файлов%s\n' "$C_DIM" "$C_RESET"; fi
     for i in "${!ST_ROWS[@]}"; do
       line=${ST_ROWS[$i]}; kb=${line%%|*}; path=${line#*|}
       pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-      printf '  %s%d%s %s %s%3d%%%s %s %s\n' "${C_BOLD}${C_CYAN}" "$(( i + 1 ))" "$C_RESET" "$(ui_bar "$pct" 10)" "$C_BOLD" "$pct" "$C_RESET" \
-        "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+      ui_numbered "$((i+1))" "$path"
+      ui_wrap "    " "$(ui_bar "$pct" 8) $pct% · $(ui_human_kb "$kb")" "    "
       hintt="$(st_hint_for "$path")"
-      if [[ -n $hintt ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 21)" "$C_DIM" "$hintt" "$C_RESET"; fi
+      if [[ -n $hintt ]]; then hint "↳ $hintt"; fi
     done
-    printf '\n  %s1–9 зайти · u вверх · q назад%s\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+    echo
+    hint "1–9 зайти · u вверх · q назад"
+    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])
@@ -6784,14 +7465,14 @@ mod_st_safe_clean() {
   for i in "${!ST_PLAN_IDS[@]}"; do
     est=${ST_PLAN_EST[$i]}
     if (( est >= 0 )); then
-      printf '   %s•%s %s %s%s%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_BOLD" "$(ui_human_kb "$est")" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · $(ui_human_kb "$est")"
       total=$(( total + est ))
     else
-      printf '   %s•%s %s %sпо данным docker%s\n' "$C_GREEN" "$C_RESET" "$(ui_pad "$(ui_trunc "${ST_PLAN_TITLES[$i]}" $(( UI_W - 16 )))" $(( UI_W - 16 )))" "$C_DIM" "$C_RESET"
+      ui_line ok "${ST_PLAN_TITLES[$i]} · по данным Docker"
     fi
   done
   echo
-  printf '  Ориентировочно освободится: %s%s%s и ещё сколько-то в Docker\n' "$C_BOLD" "$(ui_human_kb "$total")" "$C_RESET"
+  ui_kv "Освободится" "Ориентировочно $(ui_human_kb "$total") и дополнительно в Docker" 12
   hint "Не затрагиваются: тома Docker, остановленные контейнеры, старые ядра, ваши файлы."
   echo
   confirm "Выполнить очистку?" N || { info "Отменено."; pause; return 0; }
@@ -6817,7 +7498,7 @@ st_pick_file() { # st_pick_file «байты<TAB>[имя<TAB>]путь»… → 
     line=${lines[$i]}
     sz=${line%%$'\t'*}
     label=${line#*$'\t'}
-    menu_item "$(( i + 1 ))" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 7) $(ui_trunc "${label//$'\t'/  }" $(( UI_W - 14 )))"
+    menu_item "$(( i + 1 ))" "$(ui_human_kb $(( sz / 1024 ))) · ${label//$'\t'/  }"
   done
   menu_item 0 "Назад"
   echo; read_choice
@@ -6877,7 +7558,7 @@ mod_st_logs_rotated() {
   if (( n == 0 )); then ok "Архивов старше $ST_LOG_AGE_DAYS дн. нет."; pause; return 0; fi
   info "Будет удалено файлов: $n, около $(ui_human_kb "${kb:-0}"). Самые крупные:"
   st_logs_rotated_list | sort -rn | head -n 5 | while IFS=$'\t' read -r f path; do
-    printf '    %s%s  %s%s\n' "$C_DIM" "$(ui_pad "$(ui_human_kb $(( f / 1024 )))" 7)" "$(ui_trunc "$path" $(( UI_W - 14 )))" "$C_RESET"
+    ui_kv "$(ui_human_kb $(( f / 1024 )))" "$path" 8
   done
   hint "Текущие (активные) журналы не затрагиваются."
   confirm "Удалить эти архивы?" N || { info "Отменено."; pause; return 0; }
@@ -7012,7 +7693,7 @@ mod_st_snap_crash() {
 }
 
 mod_st_report() {
-  header "Отчёт Storage Analyzer"
+  header "Отчёт анализатора хранилища"
   if st_report_generate; then
     ok "Отчёт сохранён: $ST_REPORT_PATH"
     hint "Права доступа: 600. В отчёте — файловые системы, inode, крупные каталоги и Docker."
@@ -7032,7 +7713,7 @@ mod_st_bigfiles() {
   if [[ -z $found ]]; then ok "Файлов от $mb МБ не найдено."; pause; return 0; fi
   echo
   while IFS=$'\t' read -r sz path; do
-    printf '  %s%s%s  %s\n' "$C_BOLD" "$(ui_pad "$(ui_human_kb $(( sz / 1024 )))" 8)" "$C_RESET" "$(ui_trunc "$path" $(( UI_W - 14 )))"
+    ui_kv "$(ui_human_kb $(( sz / 1024 )))" "$path" 8
   done <<<"$found"
   echo
   hint "Удалять такие файлы автоматически я не берусь: это может быть база данных или образ."
@@ -7043,7 +7724,7 @@ mod_st_bigfiles() {
 menu_storage() {
   local av
   while true; do
-    header "Storage Analyzer"
+    header "Анализ хранилища"
     av="$(df -P / 2>/dev/null | awk 'NR == 2 {gsub("%", "", $5); print $5}')"
     if [[ $av =~ ^[0-9]+$ ]]; then ui_meter "Диск /" "$av" "свободно $(ui_human_kb "$(st_avail_kb)")"; echo; fi
     menu_item 1 "Куда ушло место (обзор)"
@@ -7073,11 +7754,13 @@ menu_storage() {
   done
 }
 
-# ══════════════════════════ Log Analyzer ══════════════════════════
+# ══════════════════════════ Анализ журналов ══════════════════════════
 # Диагностика журналов. Модуль только читает логи и не меняет состояние сервера.
 
 LA_REPORT_DIR=/var/backups/vpsmenu
 LA_TIMEOUT=12
+LA_SCAN_BUDGET=60
+LA_DEADLINE=0
 LA_PERIOD=24h
 LA_PRIORITY=3
 LA_RAW=
@@ -7086,6 +7769,22 @@ LA_STATUS=
 LA_SSH_OK=0
 LA_SSH_FAIL=0
 
+la_budget_remaining() {
+  local remaining=$LA_TIMEOUT
+  if (( LA_DEADLINE > 0 )); then
+    remaining=$((LA_DEADLINE - SECONDS))
+    (( remaining > 0 )) || return 1
+    (( remaining <= LA_TIMEOUT )) || remaining=$LA_TIMEOUT
+  fi
+  printf '%s\n' "$remaining"
+}
+
+la_query() { # budget applies to external collection, not interactive context queries
+  local limit
+  limit="$(la_budget_remaining)" || return 124
+  timeout -k 1 "$limit" "$@"
+}
+
 la_since() {
   case "$1" in
     1h) echo "1 hour ago" ;; 6h) echo "6 hours ago" ;; 24h) echo "24 hours ago" ;;
@@ -7093,66 +7792,95 @@ la_since() {
   esac
 }
 
-la_normalize() {
+la_normalize_stream() {
   sed -E -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<IPV4>/g' \
     -e 's/([[:xdigit:]]{1,4}:){2,7}[[:xdigit:]]{0,4}/<IPV6>/g' \
     -e 's/(sshd|sudo|dockerd|containerd|systemd)\[[0-9]+\]/\1[PID]/g' \
     -e 's/(pid|PID)[=: ]+[0-9]+/\1=<PID>/g' \
     -e 's/(port|PORT)[=: ]+[0-9]+/\1=<PORT>/g' \
     -e 's/(user|username)[=: ]+[^ ,;]+/\1=<USER>/g' \
-    -e 's/for (invalid user|user) [^ ]+/for \1 <USER>/Ig' <<<"$1"
+    -e 's/for (invalid user|user) [^ ]+/for \1 <USER>/Ig'
+}
+
+la_normalize() { la_normalize_stream <<<"$1"; }
+
+la_parse_lines() { # batch parsing: journal strips hostname, Docker strips timestamp only
+  local src=$1 unit=$2 kind=$3 file=$4
+  LA_PARSE_SRC="$src" LA_PARSE_UNIT="$unit" awk -v kind="$kind" -v priority="$LA_PRIORITY" '
+    BEGIN {OFS="\t"; src=ENVIRON["LA_PARSE_SRC"]; unit=ENVIRON["LA_PARSE_UNIT"]}
+    NF {
+      ts=$1; body=$0
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      if (kind=="journal") sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      gsub(/[[:cntrl:]|]/," ",body)
+      low=tolower(body)
+      if (src=="system" && low ~ /sshd\[[0-9]+\]|sshd:/) next
+      if (kind=="docker" && low !~ /error|fatal|panic|failed|exception|critical/ &&
+          (priority==3 || low !~ /warn(ing)?/)) next
+      if (body!="") print src,unit,ts,body
+    }
+  ' "$file" >>"$LA_RAW"
 }
 la_collect_journal() {
-  local src="$1" unit="$2" priority="$3" line ts body tmp rc
+  local src="$1" unit="$2" priority="$3" tmp rc
   shift 3
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS$src: unavailable"$'\n'; return 1; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS$src: temp-file error"$'\n'; return 1; }
-  timeout "$LA_TIMEOUT" journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -p "$priority" "$@" >"$tmp" 2>&1
+  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -p "$priority" "$@" >"$tmp" 2>&1
   rc=$?
   if (( rc == 0 )); then
     if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS$src: permission denied"$'\n'
     elif grep -qiE 'no journal files|journal files are not accessible' "$tmp"; then LA_STATUS="$LA_STATUS$src: unavailable"$'\n'
     elif [[ ! -s $tmp ]]; then LA_STATUS="$LA_STATUS$src: empty"$'\n'
     else
-      LA_STATUS="$LA_STATUS$src: ok"$'\n'
-      while IFS= read -r line; do
-        [[ -n $line ]] || continue
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(awk '{$1="";$2="";sub(/^  */,"");print}' <<<"$line" | tr '\t|' '  ')"
-        if [[ $src == system ]] && grep -qiE 'sshd\[[0-9]+\]|sshd:' <<<"$body"; then continue; fi
-        printf '%s\t%s\t%s\t%s\n' "$src" "$unit" "$ts" "$body" >>"$LA_RAW"
-      done <"$tmp"
+      if la_parse_lines "$src" "$unit" journal "$tmp"; then LA_STATUS+="$src: ok"$'\n'
+      else LA_STATUS+="$src: parse failed"$'\n'; fi
     fi
   elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS$src: permission denied"$'\n'
   elif (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS$src: timeout"$'\n'
   else LA_STATUS="$LA_STATUS$src: query failed (exit $rc)"$'\n'; fi
   rm -f "$tmp"
 }
+la_parse_ssh() {
+  local file=$1 result ok_count fail_count details
+  result="$(awk -v raw="$LA_RAW" '
+    NF {
+      ts=$1; body=$0
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      gsub(/[[:cntrl:]|]/," ",body); low=tolower(body)
+      if (low ~ /accepted (password|publickey|keyboard-interactive)/) {
+        ok++; if(ok<=5) examples=examples "SSH accepted: " ts " " body "\n"
+      } else if (low ~ /failed (password|publickey)|authentication failure|invalid user|maximum authentication attempts/) {
+        fail++; printf "SSH\tsshd\t%s\t%s\n",ts,body >>raw
+      }
+    }
+    END {printf "%d %d\n%s",ok,fail,examples}
+  ' "$file")" || return 1
+  read -r ok_count fail_count <<<"${result%%$'\n'*}"
+  LA_SSH_OK=$ok_count; LA_SSH_FAIL=$fail_count
+  if [[ $result == *$'\n'* ]]; then
+    details=${result#*$'\n'}
+    [[ -z $details ]] || LA_STATUS+="$details"$'\n'
+  fi
+}
+
 la_collect_ssh() {
-  local tmp line ts body rc shown=0
+  local tmp rc
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS""SSH: unavailable"$'\n'; return; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""SSH: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd >"$tmp" 2>&1
+  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd >"$tmp" 2>&1
   rc=$?
   if (( rc == 0 )) && ! grep -qiE 'permission denied|access denied' "$tmp"; then
-    LA_SSH_OK="$(grep -Eic 'Accepted (password|publickey|keyboard-interactive)' "$tmp" || true)"
-    LA_SSH_FAIL="$(grep -Eic 'Failed (password|publickey)|authentication failure|Invalid user|maximum authentication attempts' "$tmp" || true)"
-    if [[ -s $tmp ]]; then
-      while IFS= read -r line; do
-        grep -qiE 'Accepted (password|publickey|keyboard-interactive)|Failed (password|publickey)|authentication failure|Invalid user|maximum authentication attempts' <<<"$line" || continue
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(awk '{$1="";$2="";sub(/^  */,"");print}' <<<"$line" | tr '\t|' '  ')"
-        if grep -qiE 'Accepted ' <<<"$body"; then
-          if (( shown < 5 )); then
-            LA_STATUS="$LA_STATUS""SSH accepted: $ts $body"$'\n'
-            shown=$((shown + 1))
-          fi
-        else
-          printf 'SSH\tsshd\t%s\t%s\n' "$ts" "$body" >>"$LA_RAW"
-        fi
-      done <"$tmp"
-      LA_STATUS="$LA_STATUS""SSH: ok (успешных: $LA_SSH_OK; неудачных: $LA_SSH_FAIL)"$'\n'
-    else LA_STATUS="$LA_STATUS""SSH: empty"$'\n'; fi
+    if grep -qiE 'no journal files|journal files are not accessible' "$tmp"; then
+      LA_STATUS+="SSH: unavailable"$'\n'
+    elif [[ ! -s $tmp ]]; then
+      LA_STATUS+="SSH: empty"$'\n'
+    elif la_parse_ssh "$tmp"; then
+      LA_STATUS+="SSH: проверено (успешных: $LA_SSH_OK; неудачных: $LA_SSH_FAIL)"$'\n'
+    else
+      LA_STATUS+="SSH: parse failed"$'\n'
+    fi
   elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""SSH: permission denied"$'\n'
   elif (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS""SSH: timeout"$'\n'
   else LA_STATUS="$LA_STATUS""SSH: query failed (exit $rc)"$'\n'; fi
@@ -7162,7 +7890,7 @@ la_collect_systemd() {
   local tmp units unit rc count=0
   if ! cmd_exists systemctl || [[ ! -d /run/systemd/system ]]; then LA_STATUS="$LA_STATUS""systemd: unavailable"$'\n'; return; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""systemd: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" systemctl --failed --type=service --no-legend --plain --no-pager >"$tmp" 2>&1
+  la_query systemctl --failed --type=service --no-legend --plain --no-pager >"$tmp" 2>&1
   rc=$?
   if (( rc != 0 )); then
     if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""systemd: permission denied"$'\n'
@@ -7185,9 +7913,9 @@ la_collect_systemd() {
   rm -f "$tmp"
 }
 la_collect_docker() {
-  local tmp names name line ts body rc count=0 failed=0
+  local tmp names name rc count=0 failed=0
   if ! cmd_exists docker; then LA_STATUS="$LA_STATUS""Docker: unavailable (docker missing)"$'\n'; return; fi
-  timeout "$LA_TIMEOUT" docker info >/dev/null 2>&1
+  la_query docker info >/dev/null 2>&1
   rc=$?
   if (( rc != 0 )); then
     if (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS""Docker: timeout"$'\n'
@@ -7195,7 +7923,7 @@ la_collect_docker() {
     return
   fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""Docker: temp-file error"$'\n'; return; }
-  timeout "$LA_TIMEOUT" docker ps -a --format '{{.Names}}' >"$tmp" 2>&1
+  la_query docker ps -a --format '{{.Names}}' >"$tmp" 2>&1
   rc=$?
   if (( rc != 0 )); then LA_STATUS="$LA_STATUS""Docker: container list failed (exit $rc)"$'\n'; rm -f "$tmp"; return; fi
   names="$(head -n 10 "$tmp")"
@@ -7204,19 +7932,10 @@ la_collect_docker() {
     [[ -n $name ]] || continue
     [[ $name == "$REMNA_CONTAINER" ]] && continue
     count=$((count + 1))
-    timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 300 --timestamps "$name" >"$tmp" 2>&1
+    la_query docker logs --since "$LA_PERIOD" --tail 300 --timestamps "$name" >"$tmp" 2>&1
     rc=$?
     if (( rc == 0 )); then
-      while IFS= read -r line; do
-        if [[ $LA_PRIORITY == 3 ]]; then
-          grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$line" || continue
-        else
-          grep -qiE 'error|fatal|panic|failed|exception|critical|warn(ing)?' <<<"$line" || continue
-        fi
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(cut -d' ' -f2- <<<"$line" | tr '\t|' '  ')"
-        printf 'Docker\t%s\t%s\t%s\n' "$name" "$ts" "$body" >>"$LA_RAW"
-      done <"$tmp"
+      la_parse_lines Docker "$name" docker "$tmp" || failed=$((failed + 1))
     else
       failed=$((failed + 1))
       if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""Docker/$name: permission denied"$'\n'
@@ -7224,26 +7943,38 @@ la_collect_docker() {
       else LA_STATUS="$LA_STATUS""Docker/$name: query failed (exit $rc)"$'\n'; fi
     fi
   done <<<"$names"
-  if (( failed == 0 )); then LA_STATUS="$LA_STATUS""Docker: ok (containers checked: $count)"$'\n'
+  if (( failed == 0 )); then LA_STATUS="$LA_STATUS""Docker: проверено (контейнеров: $count)"$'\n'
   else LA_STATUS="$LA_STATUS""Docker: partial ($failed container log queries failed)"$'\n'; fi
   rm -f "$tmp"
 }
 la_build_groups() {
-  local source unit timestamp message normalized epoch severity tmp group_tmp
-  tmp="$(mktemp)" || return 1
-  : >"$tmp"
-  while IFS=$'\t' read -r source unit timestamp message; do
-    [[ -n $source && -n $timestamp && -n $message ]] || continue
-    normalized="$(la_normalize "$message")"
-    epoch="$(date -d "$timestamp" +%s 2>/dev/null)" || continue
-    severity=error
-    if [[ $LA_PRIORITY == 4 ]]; then severity=warning; fi
-    grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$message" && severity=error
-    message="$(printf '%s' "$message" | tr '\t\r\n' '   ')"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$source" "$unit" "$timestamp" "$epoch" "$severity" "$message" "$normalized" >>"$tmp"
-  done <"$LA_RAW"
-  group_tmp="$(mktemp)" || { rm -f "$tmp"; return 1; }
-  awk -F '\t' -v OFS='\t' '
+  local tmp group_tmp work timestamp
+  work="$(mktemp -d)" || return 1
+  tmp="$work/rows"
+  group_tmp="$(mktemp)" || { rm -rf "$work"; return 1; }
+  # Preserve empty TSV fields; normalize the messages in one sed invocation.
+  if ! awk -F '\t' -v OFS='\t' 'NF>=4 && $1!="" && $3!="" && $4!="" {
+      gsub(/[[:cntrl:]]/," ",$4); if ($2=="") $2="-"; print $1,$2,$3,$4
+    }' "$LA_RAW" >"$work/raw" ||
+    ! cut -f4 "$work/raw" | la_normalize_stream >"$work/normalized" ||
+    ! cut -f3 "$work/raw" >"$work/timestamps"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  # GNU date accepts a batch of ISO timestamps. Fall back only for malformed input,
+  # retaining a placeholder so every epoch stays aligned with its source record.
+  if ! date -f "$work/timestamps" +%s >"$work/epochs" 2>/dev/null; then
+    while IFS= read -r timestamp; do
+      date -d "$timestamp" +%s 2>/dev/null || printf 'invalid\n'
+    done <"$work/timestamps" >"$work/epochs"
+  fi
+  if ! paste "$work/raw" "$work/epochs" "$work/normalized" | awk -F '\t' -v OFS='\t' -v priority="$LA_PRIORITY" '
+    $5 ~ /^-?[0-9]+$/ {
+      severity=(priority==4 && tolower($4) !~ /error|fatal|panic|failed|exception|critical/) ? "warning" : "error"
+      print $1,$2,$3,$5,severity,$4,$6
+    }' >"$tmp"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  if ! awk -F '\t' -v OFS='\t' '
     NF >= 7 {
       key=$1 SUBSEP $2 SUBSEP $7
       count[key]++
@@ -7258,12 +7989,16 @@ la_build_groups() {
         severity=(has_error[key] ? "error" : "warning")
         print count[key],source[key],unit[key],first[key],last[key],severity,normalized[key],example[key,1],example[key,2],example[key,3],first_epoch[key]
       }
-    }' "$tmp" | sort -t "$(printf '\t')" -k1,1nr -k11,11n >"$group_tmp"
-  rm -f "$tmp"
+    }' "$tmp" | sort -t "$(printf '\t')" -k1,1nr -k11,11n >"$group_tmp"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  rm -rf "$work"
   [[ -n $LA_GROUP_FILE ]] && rm -f "$LA_GROUP_FILE"
   LA_GROUP_FILE="$group_tmp"
 }
 la_scan() {
+  # Bash dynamic scope shares one collection deadline across every collector.
+  local LA_DEADLINE=$((SECONDS + LA_SCAN_BUDGET))
   [[ -n $LA_RAW && -f $LA_RAW ]] && rm -f "$LA_RAW"
   [[ -n $LA_GROUP_FILE && -f $LA_GROUP_FILE ]] && rm -f "$LA_GROUP_FILE"
   LA_RAW="$(mktemp)" || return 1
@@ -7277,25 +8012,16 @@ la_scan() {
   if ! cmd_exists docker; then
     LA_STATUS+="Remnanode: unavailable (docker missing)"$'\n'
   else
-    timeout "$LA_TIMEOUT" docker inspect "$REMNA_CONTAINER" >/dev/null 2>&1
+    la_query docker inspect "$REMNA_CONTAINER" >/dev/null 2>&1
     local inspect_rc=$?
     if (( inspect_rc == 0 )); then
-      local tmp line ts body rc
+      local tmp rc
       tmp="$(mktemp)" || { LA_STATUS+="Remnanode: temp-file error"$'\n'; la_build_groups; return $?; }
-      timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 500 --timestamps "$REMNA_CONTAINER" >"$tmp" 2>&1
+      la_query docker logs --since "$LA_PERIOD" --tail 500 --timestamps "$REMNA_CONTAINER" >"$tmp" 2>&1
       rc=$?
       if (( rc == 0 )); then
-        while IFS= read -r line; do
-          if [[ $LA_PRIORITY == 3 ]]; then
-            grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$line" || continue
-          else
-            grep -qiE 'error|fatal|panic|failed|exception|critical|warn(ing)?' <<<"$line" || continue
-          fi
-          ts="$(awk '{print $1}' <<<"$line")"
-          body="$(cut -d' ' -f2- <<<"$line" | tr '\t|' '  ')"
-          printf 'Remnanode\t%s\t%s\t%s\n' "$REMNA_CONTAINER" "$ts" "$body" >>"$LA_RAW"
-        done <"$tmp"
-        LA_STATUS+="Remnanode: ok"$'\n'
+        if la_parse_lines Remnanode "$REMNA_CONTAINER" docker "$tmp"; then LA_STATUS+="Remnanode: ok"$'\n'
+        else LA_STATUS+="Remnanode: parse failed"$'\n'; fi
       elif (( rc == 124 || rc == 137 )); then LA_STATUS+="Remnanode: timeout"$'\n'
       elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS+="Remnanode: permission denied"$'\n'
       else LA_STATUS+="Remnanode: query failed (exit $rc)"$'\n'; fi
@@ -7306,10 +8032,11 @@ la_scan() {
       LA_STATUS+="Remnanode: not configured (container not found)"$'\n'
     fi
   fi
+  if (( SECONDS >= LA_DEADLINE )); then LA_STATUS+="Scan: partial (collection budget ${LA_SCAN_BUDGET}s exhausted)"$'\n'; fi
   la_build_groups || return 1
 }
 la_export() {
-  local stamp path count source unit first last severity normalized e1 e2 e3 epoch
+  local stamp path count source unit first last severity normalized e1 e2 e3 _epoch
   [[ -n $LA_RAW && -f $LA_RAW && -n $LA_GROUP_FILE && -f $LA_GROUP_FILE ]] || return 1
   mkdir -p "$LA_REPORT_DIR" || return 1
   chmod 700 "$LA_REPORT_DIR" 2>/dev/null || true
@@ -7317,27 +8044,41 @@ la_export() {
   stamp="$(date +%Y%m%d-%H%M%S)"
   path="$(mktemp "$LA_REPORT_DIR/log-analyzer-$stamp-XXXXXX.txt")" || return 1
   {
-    echo "VPSMENU LOG ANALYZER"
-    echo "Generated: $(date -Is)"
-    echo "Period: $LA_PERIOD; priority: $LA_PRIORITY"
-    echo "Events: $(wc -l <"$LA_RAW"); groups: $(wc -l <"$LA_GROUP_FILE")"
-    echo; echo "[SOURCE STATUS]"; printf '%s' "$LA_STATUS"
-    echo; echo "[SSH]"; printf 'Successful logins: %s\nFailed logins: %s\n' "$LA_SSH_OK" "$LA_SSH_FAIL"
-    echo; echo "[GROUPED EVENTS]"
-    printf 'Count\tSource\tUnit\tFirst\tLast\tSeverity\tNormalized\tExample 1\tExample 2\tExample 3\n'
-    while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch; do
+    echo "VPSMENU — АНАЛИЗ ЖУРНАЛОВ"
+    echo "Создано: $(date -Is)"
+    echo "Период: $LA_PERIOD; уровень: $LA_PRIORITY"
+    echo "Событий: $(wc -l <"$LA_RAW"); групп: $(wc -l <"$LA_GROUP_FILE")"
+    echo; echo "[СТАТУС ИСТОЧНИКОВ]"; printf '%s' "$LA_STATUS"
+    echo; echo "[SSH]"; printf 'Успешные входы: %s\nНеудачные входы: %s\n' "$LA_SSH_OK" "$LA_SSH_FAIL"
+    echo; echo "[СГРУППИРОВАННЫЕ СОБЫТИЯ]"
+    printf 'Повторы\tИсточник\tОбъект\tПервое\tПоследнее\tТип\tШаблон\tПример 1\tПример 2\tПример 3\n'
+    while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$count" "$source" "$unit" "$first" "$last" "$severity" "$normalized" "$e1" "$e2" "$e3"
     done <"$LA_GROUP_FILE"
-    echo; echo "[RAW EVENTS: first 500]"; head -n 500 "$LA_RAW"
+    echo; echo "[СЫРЫЕ СОБЫТИЯ: первые 500]"; head -n 500 "$LA_RAW"
   } >"$path" || { rm -f "$path"; return 1; }
   chmod 600 "$path" || { rm -f "$path"; return 1; }
   printf '%s\n' "$path"
 }
+la_render_group() {
+  local idx=$1 count=$2 severity=$3 source=$4 unit=$5 normalized=$6 row room
+  row="$(printf '%2d. [%s] %-7s %-10s %-22s ' "$idx" "$count" "$severity" "$source" "$unit")"
+  room=$((UI_W-2-${#row}))
+  if (( UI_COMPACT || room<16 || ${#unit}>22 || ${#source}>10 || ${#severity}>7 )); then
+    ui_numbered "$idx" "[$count] $severity · $source"
+    ui_wrap "    " "$unit" "    "
+    ui_wrap "    " "$(ui_trunc "$normalized" "$(( (UI_W-4)*2 ))")" "    "
+  else
+    ui_table_line "$row$(ui_trunc "$normalized" "$room")"
+  fi
+}
 menu_logs() {
-  local page pages index line count source unit first last severity normalized e1 e2 e3 epoch report start end idx from until
+  local page pages index line count source unit first last severity normalized e1 e2 e3 _epoch report start end idx from until group_count
   while true; do
-    header "Log Analyzer"
-    printf '  Период: %s · уровень: %s\n\n' "$LA_PERIOD" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)"
+    header "Анализ журналов"
+    ui_kv "Период" "$LA_PERIOD" 12
+    ui_kv "Уровень" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)" 12
+    echo
     menu_item 1 "Сканировать журналы"
     menu_item 2 "Период: 1h / 6h / 24h / 3d / 7d"
     menu_item 3 "Ошибки / ошибки + предупреждения"
@@ -7347,54 +8088,68 @@ menu_logs() {
     case $CHOICE in
       1)
         if ! la_scan; then err "Не удалось выполнить сканирование."; pause; continue; fi
-        header "Log Analyzer — сводка"
-        printf '  Период: %s · приоритет: %s\n' "$LA_PERIOD" "$LA_PRIORITY"
-        printf '  Событий: %s · групп: %s · SSH: %s успешных / %s неудачных\n\n' "$(wc -l <"$LA_RAW")" "$(wc -l <"$LA_GROUP_FILE")" "$LA_SSH_OK" "$LA_SSH_FAIL"
+        header "Сводка журналов"
+        ui_section "Сводка"
+        ui_kv "Период" "$LA_PERIOD" 12
+        ui_kv "Приоритет" "$LA_PRIORITY" 12
+        ui_kv "События" "$(wc -l <"$LA_RAW")" 12
+        ui_kv "Группы" "$(wc -l <"$LA_GROUP_FILE")" 12
+        ui_kv "SSH" "$LA_SSH_OK успешных / $LA_SSH_FAIL неудачных" 12
+        echo
         printf '%s' "$LA_STATUS"
         page=1
+        group_count="$(wc -l <"$LA_GROUP_FILE")"
         while true; do
-          pages=$(( ( $(wc -l <"$LA_GROUP_FILE") + 14 ) / 15 ))
+          pages=$(( ( group_count + 14 ) / 15 ))
           (( pages > 0 )) || pages=1
           start=$(( (page - 1) * 15 + 1 )); end=$(( start + 14 ))
-          (( end > $(wc -l <"$LA_GROUP_FILE") )) && end=$(wc -l <"$LA_GROUP_FILE")
-          printf '\n  Группы %d–%d · страница %d/%d\n\n' "$start" "$end" "$page" "$pages"
-          idx=0
-          while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch; do
+          (( end > group_count )) && end=$group_count
+          ui_section "Группы $start–$end"
+          ui_kv "Страница" "$page/$pages" 12
+          echo
+          idx=$((start - 1))
+          while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch; do
             idx=$((idx + 1))
-            (( idx >= start && idx <= end )) || continue
-            printf '  %2d. [%s] %-7s %-10s %-22s %s\n' "$idx" "$count" "$severity" "$source" "$unit" "$(ui_trunc "$normalized" $(( UI_W - 52 )))"
-          done <"$LA_GROUP_FILE"
-          (( $(wc -l <"$LA_GROUP_FILE") == 0 )) && info "Событий не найдено."
+            la_render_group "$idx" "$count" "$severity" "$source" "$unit" "$normalized"
+          done < <(if (( group_count > 0 )); then sed -n "${start},${end}p;${end}q" "$LA_GROUP_FILE"; fi)
+          (( group_count == 0 )) && info "Событий не найдено."
           echo
           (( page > 1 )) && menu_item p "Предыдущая страница"
           (( page < pages )) && menu_item n "Следующая страница"
-          (( $(wc -l <"$LA_GROUP_FILE") > 0 )) && menu_item o "Открыть группу по номеру"
-          menu_item 0 "Назад к Log Analyzer"
+          (( group_count > 0 )) && menu_item o "Открыть группу по номеру"
+          menu_item 0 "Назад к анализу журналов"
           echo; read_choice
           case $CHOICE in
             p|P) (( page > 1 )) && page=$((page - 1)) ;;
             n|N) (( page < pages )) && page=$((page + 1)) ;;
             o|O)
-              ask "Номер группы (1-$(wc -l <"$LA_GROUP_FILE"))" "1"
+              ask "Номер группы (1-$group_count)" "1"
               index=$ASK_RESULT
-              if [[ $index =~ ^[0-9]+$ ]] && (( index >= 1 && index <= $(wc -l <"$LA_GROUP_FILE") )); then
+              if [[ $index =~ ^[0-9]+$ ]] && (( index >= 1 && index <= group_count )); then
                 line="$(sed -n "$index"'p' "$LA_GROUP_FILE")"
-                IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch <<<"$line"
+                IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 _epoch <<<"$line"
                 header "Контекст события"
-                printf '  Источник: %s · %s\n  Повторов: %s · первое: %s · последнее: %s\n  Шаблон: %s\n' "$source" "$unit" "$count" "$first" "$last" "$normalized"
-                printf '  Примеры:\n    - %s\n    - %s\n    - %s\n' "$e1" "$e2" "$e3"
+                ui_kv "Источник" "$source · $unit" 12
+                ui_kv "Повторов" "$count" 12
+                ui_kv "Первое" "$first" 12
+                ui_kv "Последнее" "$last" 12
+                ui_kv "Шаблон" "$normalized" 12
+                ui_section "Примеры"
+                ui_wrap "    - " "$e1" "      "
+                ui_wrap "    - " "$e2" "      "
+                ui_wrap "    - " "$e3" "      "
                 from="$(date -d "$first - 2 minutes" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 until="$(date -d "$first + 1 minute" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
                 if [[ $source == Docker || $source == Remnanode ]]; then
-                  docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
                 elif [[ $source == SSH ]]; then
-                  journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ $unit == kernel ]]; then
-                  journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
-                elif [[ -n $unit ]]; then
-                  journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                elif [[ -n $unit && $unit != "-" ]]; then
+                  timeout "$LA_TIMEOUT" journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 else
-                  journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 fi
                 pause
               else warn "Некорректный номер группы."; pause; fi ;;
@@ -7420,55 +8175,1191 @@ menu_logs() {
   done
 }
 
+# ══════════════════════════ VPS Toolkit ══════════════════════════
+# Fixed, owner-selected upstream diagnostic tools. Fetch on demand; do not
+# source them into VPSMenu or pass arbitrary commands/URLs through the menu.
+
+toolkit_require_iperf() {
+  local -a packages=()
+  cmd_exists iperf3 || packages+=(iperf3)
+  cmd_exists jq || packages+=(jq)
+  cmd_exists ping || packages+=(iputils-ping)
+  (( ${#packages[@]} )) || return 0
+  info "Для теста нужны пакеты: ${packages[*]}."
+  confirm "Установить недостающие пакеты?" N || { info "Тест отменён."; return 2; }
+  # Avoid an unnecessary listening iperf3 daemon on Debian package installation.
+  # The test uses iperf3 only as a client.
+  if [[ " ${packages[*]} " == *" iperf3 "* ]]; then
+    if cmd_exists debconf-set-selections; then
+      printf '%s\n' 'iperf3 iperf3/start_daemon boolean false' | debconf-set-selections || return 1
+    fi
+  fi
+  apt_install "${packages[@]}" || return 1
+  cmd_exists iperf3 && cmd_exists jq && cmd_exists ping || { err "Зависимости теста недоступны после установки."; return 1; }
+}
+
+toolkit_fetch_run() ( # separate process and private temporary directory; preserve terminal stdin
+  local url=$1 rc tmp
+  shift
+  tmp="$(mktemp -d)" || { err "Не удалось создать временный каталог."; return 1; }
+  trap 'rm -rf -- "$tmp"' EXIT
+  info "Загрузка: $url"
+  run_interruptible curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp/tool.sh" "$url"
+  rc=$?
+  if (( rc != 0 )); then
+    if (( rc == 130 )); then info "Загрузка прервана."; else err "Не удалось загрузить инструмент (код $rc)."; fi
+    return "$rc"
+  fi
+  if [[ ! -s $tmp/tool.sh ]] || ! bash -n "$tmp/tool.sh"; then
+    err "Получен пустой или некорректный Bash-скрипт."
+    return 1
+  fi
+  run_interruptible bash "$tmp/tool.sh" "$@"
+  rc=$?
+  case $rc in
+    0) info "Инструмент завершился." ;;
+    130) info "Тест прерван." ;;
+    *) err "Инструмент завершился с кодом $rc." ;;
+  esac
+  return "$rc"
+)
+
+toolkit_run() {
+  local name url rc=0
+  local -a args=()
+  case $1 in
+    davoyan) name="Проверка региона IP (Davoyan)"
+      url="https://raw.githubusercontent.com/Davoyan/ipregion/main/ipregion.sh" ;;
+    ipregion) name="Проверка региона IP (vernette)"
+      url="https://ipregion.vrnt.xyz" ;;
+    geoblock) name="Проверка геоблокировок (CensorCheck)"
+      url="https://github.com/vernette/censorcheck/raw/master/censorcheck.sh"
+      args=(--mode geoblock) ;;
+    iperf) name="Тест скорости до России (iPerf3)"
+      url="https://github.com/itdoginfo/russian-iperf3-servers/raw/main/speedtest.sh" ;;
+    bench) name="Комплексный тест VPS (bench.sh)"
+      url="https://bench.sh" ;;
+    *) return 2 ;;
+  esac
+  header "$name"
+  hint "Сторонний инструмент · актуальная версия · Ctrl+C — прервать"
+  if [[ $1 == iperf ]]; then
+    toolkit_require_iperf || return $?
+  fi
+  if [[ $1 == iperf || $1 == bench ]]; then
+    hint "Тест может занять несколько минут, использовать значительный трафик и нагрузить сервер."
+  fi
+  if ! cmd_exists curl; then
+    confirm "Для загрузки нужен curl. Установить?" N || return 2
+    ensure_curl || return 1
+  fi
+  toolkit_fetch_run "$url" "${args[@]}" || rc=$?
+  return "$rc"
+}
+
+menu_toolkit() {
+  while true; do
+    header "VPS Toolkit"
+    hint "Расширенная диагностика сервера"
+    echo
+    menu_item 1 "Проверка региона IP (Davoyan)"
+    menu_item 2 "Проверка региона IP (vernette)"
+    menu_item 3 "Проверка геоблокировок (CensorCheck)"
+    echo
+    menu_item 4 "Тест скорости до России (iPerf3)"
+    menu_item 5 "Комплексный тест VPS (bench.sh)"
+    menu_item 0 "Назад"
+    echo; read_choice
+    case $CHOICE in
+      1) toolkit_run davoyan; pause ;;
+      2) toolkit_run ipregion; pause ;;
+      3) toolkit_run geoblock; pause ;;
+      4) toolkit_run iperf; pause ;;
+      5) toolkit_run bench; pause ;;
+      0) return 0 ;;
+      *) warn "Нет такого пункта."; sleep 1 ;;
+    esac
+  done
+}
+
+# ══════════════════════════ VPS Doctor: diagnostic engine ══════════════════════════
+# Read-only collectors, explicit unknown state, no automatic repair or external scripts.
+declare -a DOC_IDS=() DOC_GROUPS=() DOC_STATUS=() DOC_TITLES=() DOC_EVIDENCE=() DOC_ADVICE=()
+declare -A DOC_FACT=() DOC_COUNTS=()
+DOC_MODE=quick
+DOC_DEADLINE=0
+DOC_ELAPSED=0
+
+doctor_reset() {
+  DOC_IDS=(); DOC_GROUPS=(); DOC_STATUS=(); DOC_TITLES=(); DOC_EVIDENCE=(); DOC_ADVICE=()
+  DOC_FACT=(); DOC_COUNTS=([ok]=0 [warn]=0 [bad]=0 [unknown]=0 [info]=0)
+  doctor_causes_reset
+}
+doctor_add() { # stable id, group, status, title, evidence, advice
+  local id=$1 state=$3
+  [[ $id =~ ^[a-z0-9_]+$ ]] || return 1
+  case $state in ok|warn|bad|unknown|info) ;; *) return 1 ;; esac
+  local existing
+  for existing in "${DOC_IDS[@]}"; do [[ $existing != "$id" ]] || return 1; done
+  DOC_IDS+=("$id"); DOC_GROUPS+=("$2"); DOC_STATUS+=("$state"); DOC_TITLES+=("$4")
+  DOC_EVIDENCE+=("${5:-}"); DOC_ADVICE+=("${6:-}")
+  DOC_COUNTS[$state]=$((DOC_COUNTS[$state]+1))
+}
+doctor_query() {
+  local remaining=$((DOC_DEADLINE-SECONDS)) limit=5
+  (( remaining > 0 )) || return 124
+  (( remaining >= limit )) || limit=$remaining
+  LC_ALL=C timeout -k 1 "$limit" "$@"
+}
+doctor_fact() { printf '%s' "${DOC_FACT[$1]:-}"; }
+doctor_uint() { [[ $1 =~ ^(0|[1-9][0-9]{0,12})$ ]]; }
+doctor_exit_status() {
+  if (( DOC_COUNTS[bad] )); then return 2; fi
+  if (( DOC_COUNTS[warn] )); then return 1; fi
+  if (( DOC_COUNTS[unknown] )); then return 3; fi
+  return 0
+}
+doctor_scan() {
+  case $1 in quick|full|resources|network|services) ;; *) return 64 ;; esac
+  doctor_reset
+  DOC_MODE=$1
+  local start=$SECONDS budget
+  case $DOC_MODE in quick) budget=15 ;; full) budget=60 ;; *) budget=30 ;; esac
+  DOC_DEADLINE=$((start+budget))
+  case $DOC_MODE in
+    quick|full) doctor_system_collect; doctor_network_collect; doctor_services_collect ;;
+    resources) doctor_system_collect ;;
+    network) doctor_network_collect ;;
+    services) doctor_services_collect ;;
+  esac
+  if (( SECONDS >= DOC_DEADLINE )); then
+    doctor_add budget system unknown "Лимит времени диагностики достигнут" "Некоторые внешние проверки могли не выполниться." "Повтори нужную целевую диагностику."
+  fi
+  doctor_correlate
+  DOC_ELAPSED=$((SECONDS-start))
+  return 0
+}
+
+# ══════════════════════════ VPS Doctor: system resources ══════════════════════════
+
+doctor_cpu_delta() { # two /proc/stat aggregate lines, guest already included in user/nice
+  awk -v first="$1" -v second="$2" 'BEGIN {
+    na=split(first,a); nb=split(second,b)
+    if (na<9 || nb<9 || a[1]!="cpu" || b[1]!="cpu") exit 1
+    for(i=2;i<=9;i++) {
+      if(a[i]!~/^[0-9]+$/ || b[i]!~/^[0-9]+$/ || b[i]<a[i]) exit 1
+      d[i]=b[i]-a[i]; total+=d[i]
+    }
+    if(total<=0) exit 1
+    printf "%d %d %d\n",100*(total-d[5]-d[6]-d[9])/total,100*d[6]/total,100*d[9]/total
+  }'
+}
+doctor_cpu() {
+  local a b busy wait steal sample
+  if ! read -r a </proc/stat; then
+    doctor_add cpu resources unknown "CPU: нет данных" "" "Проверь /proc/stat."
+    return
+  fi
+  sleep 1
+  if ! read -r b </proc/stat || ! sample="$(doctor_cpu_delta "$a" "$b")"; then
+    doctor_add cpu resources unknown "CPU: измерение не удалось" "" "Повтори замер."
+    return
+  fi
+  read -r busy wait steal <<<"$sample"
+  DOC_FACT[cpu_busy]=$busy; DOC_FACT[cpu_iowait]=$wait; DOC_FACT[cpu_steal]=$steal
+  local state=ok advice="Наблюдай при повторении симптомов."
+  if (( steal >= 15 )); then state=warn; advice="Повтори замеры под нагрузкой; возможна конкуренция за CPU гипервизора."
+  elif (( wait >= 15 )); then state=warn; advice="Проверь задержки диска и процессы с интенсивным I/O."
+  elif (( busy >= 90 )); then state=warn; advice="Проверь наиболее активные процессы."
+  fi
+  doctor_add cpu resources "$state" "CPU: короткий замер" "Загрузка $busy%, I/O wait $wait%, steal $steal% (окно 1 с)" "$advice"
+}
+doctor_memory_values() {
+  awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
+      if($2!~/^[0-9]+$/ || $3!="kB" || seen[$1]++) bad=1
+      v[$1]=$2+0
+    }
+    END {t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
+      if(bad || t<=0 || !seen["MemAvailable:"] || a>t || !seen["SwapTotal:"] || !seen["SwapFree:"] || f>s) exit 1
+      printf "%d %.0f %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
+}
+doctor_memory() {
+  local values available swap swap_pct state=ok advice="Резерв памяти достаточен по текущему снимку."
+  if ! values="$(doctor_memory_values /proc/meminfo)"; then
+    doctor_add memory resources unknown "RAM: данные недоступны" "" "Проверь /proc/meminfo."
+    return
+  fi
+  read -r available swap swap_pct <<<"$values"
+  DOC_FACT[mem_available_pct]=$available; DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+  if (( available <= 5 )); then state=bad; advice="Проверь потребителей RAM, OOM и давление памяти; не отключай swap."
+  elif (( available <= 15 )); then state=warn; advice="Проверь потребителей RAM и динамику давления памяти."
+  fi
+  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; swap $swap KiB, занят $swap_pct%" "$advice"
+}
+doctor_load() {
+  local load cores ratio state=ok
+  if ! read -r load _ </proc/loadavg || ! cores="$(doctor_query nproc 2>/dev/null)" || ! doctor_uint "$cores" || (( cores == 0 )); then
+    doctor_add load resources unknown "Load Average недоступен" "" ""
+    return
+  fi
+  if ! ratio="$(awk -v l="$load" -v c="$cores" 'BEGIN {if(l!~/^[0-9]+([.][0-9]+)?$/) exit 1; printf "%d",100*l/c}')"; then
+    doctor_add load resources unknown "Load Average недоступен" "" ""
+    return
+  fi
+  DOC_FACT[load_per_cpu_pct]=$ratio
+  (( ratio < 150 )) || state=warn
+  doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
+}
+doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
+  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; for(i=7;i<=NF;i++)mount=mount " " $i; gsub(/[[:cntrl:]]/,"?",mount); seen=1}}
+    END {if(!seen || !root) exit 1; print max,mount}'
+}
+doctor_disks() {
+  local kind data value pct mount state
+  for kind in disk inode; do
+    local -a options=(-P -k)
+    [[ $kind != inode ]] || options=(-P -i)
+    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_summary <<<"$data")"; then
+      doctor_add "$kind" resources unknown "$kind: данные недоступны" "" "Проверь df и точки монтирования."
+      continue
+    fi
+    read -r pct mount <<<"$value"
+    DOC_FACT["${kind}_max_pct"]=$pct
+    state=ok
+    if (( pct >= 95 )); then state=bad; elif (( pct >= 85 )); then state=warn; fi
+    doctor_add "$kind" resources "$state" "$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')" "Максимум $pct% (локальная точка $mount)" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
+  done
+}
+doctor_pressure() {
+  local kind path v state
+  for kind in cpu memory io; do
+    path="/proc/pressure/$kind"
+    if [[ ! -r $path ]] || ! v="$(awk '$1=="some" {for(i=2;i<=NF;i++) if($i~/^avg10=[0-9]+([.][0-9]+)?$/){sub(/^avg10=/,"",$i); print int($i); found=1}} END{if(!found)exit 1}' "$path")"; then
+      doctor_add "psi_$kind" resources unknown "PSI $kind недоступен" "" "Ядро или виртуализация могут не предоставлять PSI."
+      continue
+    fi
+    DOC_FACT["psi_$kind"]=$v
+    state=ok
+    (( v < 20 )) || state=warn
+    doctor_add "psi_$kind" resources "$state" "Давление ресурсов: $kind" "some avg10 ≈ $v%" "PSI отражает время ожидания ресурсов; оценивай вместе с другими измерениями."
+  done
+}
+doctor_kernel() {
+  local data oom io
+  if ! cmd_exists journalctl || ! data="$(doctor_query journalctl -k --since '1 hour ago' -n 2000 --no-pager -o cat 2>/dev/null)"; then
+    doctor_add kernel system unknown "Журнал ядра недоступен" "" "Проверь доступ к systemd journal."
+    return
+  fi
+  if [[ -z $data || $data == '-- No entries --' ]]; then
+    doctor_add kernel system unknown "Нет записей ядра в выборке" "" "Отсутствие записей не доказывает отсутствие ошибок."
+    return
+  fi
+  oom="$(awk 'tolower($0) ~ /out of memory:|oom-kill:|killed process [0-9]+/ {n++} END{print n+0}' <<<"$data")"
+  io="$(awk 'tolower($0) ~ /i\/o error|buffer i\/o|ext4-fs error|xfs.*corruption/ {n++} END{print n+0}' <<<"$data")"
+  DOC_FACT[oom_records]=$oom; DOC_FACT[io_error_records]=$io
+  if (( oom || io )); then
+    doctor_add kernel system bad "В журнале ядра обнаружены ошибки" "OOM-записей $oom; I/O/FS-записей $io (до 2000 строк за час)" "Открой Log Analyzer; не считай число записей количеством отдельных инцидентов."
+  else
+    doctor_add kernel system ok "Известные признаки OOM/I/O не найдены" "Ограниченная выборка: до 2000 строк за час" "При повторении симптома расширь анализ журналов."
+  fi
+}
+doctor_system_collect() {
+  doctor_cpu
+  doctor_memory
+  doctor_load
+  doctor_disks
+  if [[ $DOC_MODE == full || $DOC_MODE == resources ]]; then
+    doctor_pressure
+    doctor_kernel
+  fi
+}
+
+# ══════════════════════════ VPS Doctor: network ══════════════════════════
+# Quick scan: local route lookup and passive counters, no external probes.
+doctor_route() {
+  local family=$1 dest=$2 output state rc=0
+  output="$(doctor_query ip "-$family" route get "$dest" 2>&1)" || rc=$?
+  if (( rc == 0 )) && [[ $output == *" dev "* && $output != unreachable* && $output != prohibit* && $output != blackhole* ]]; then
+    DOC_FACT["route$family"]=present
+    doctor_add "route$family" network ok "IPv$family: маршрут найден" "Локальный поиск маршрута; доступность интернета не проверена." ""
+  elif (( rc != 0 && rc != 124 && rc != 137 )) && [[ $output == *"Network is unreachable"* || $output == *"No route to host"* ]]; then
+    DOC_FACT["route$family"]=absent
+    state=warn; [[ $family != 6 ]] || state=info
+    doctor_add "route$family" network "$state" "IPv$family: нет маршрута к контрольному адресу" "" "Проверь маршрутизацию, если этот протокол нужен."
+  else
+    doctor_add "route$family" network unknown "IPv$family: маршрут не подтверждён" "" "Проверь iproute2 и policy routing."
+  fi
+}
+doctor_tcp_values() {
+  awk '$1=="Tcp:" && !header {for(i=2;i<=NF;i++) k[$i]=i; header=1; next}
+    $1=="Tcp:" && header {
+      if(!("OutSegs" in k) || !("RetransSegs" in k) || !("CurrEstab" in k)) exit 1
+      a=$(k["OutSegs"]); b=$(k["RetransSegs"]); c=$(k["CurrEstab"])
+      if(a!~/^[0-9]+$/ || b!~/^[0-9]+$/ || c!~/^[0-9]+$/) exit 1
+      print a,b,c; found=1; exit
+    } END{if(!found)exit 1}' "$1"
+}
+doctor_tcp_delta() {
+  awk -v before="$1" -v after="$2" 'BEGIN {
+    if(split(before,a)!=3 || split(after,b)!=3) exit 1
+    for(i=1;i<=3;i++) if(a[i]!~/^[0-9]+$/ || b[i]!~/^[0-9]+$/) exit 1
+    sent=b[1]-a[1]; ret=b[2]-a[2]; if(sent<0 || ret<0)exit 1
+    printf "%.0f %.0f %s\n",sent,ret,b[3]
+  }'
+}
+doctor_tcp() {
+  local first second delta sent ret established state=info
+  if ! first="$(doctor_tcp_values /proc/net/snmp)"; then
+    doctor_add tcp network unknown "TCP: счётчики недоступны" "" ""
+    return
+  fi
+  read -r sent ret established <<<"$first"
+  if [[ $DOC_MODE == quick ]]; then
+    doctor_add tcp network info "TCP: текущие соединения" "Established $established; накопленные retransmissions $ret (не текущие потери)." ""
+    return
+  fi
+  sleep 1
+  if ! second="$(doctor_tcp_values /proc/net/snmp)" || ! delta="$(doctor_tcp_delta "$first" "$second")"; then
+    doctor_add tcp network unknown "TCP: изменение счётчиков не определено" "" "Повтори измерение."
+    return
+  fi
+  read -r sent ret established <<<"$delta"
+  DOC_FACT[tcp_sent]=$sent; DOC_FACT[tcp_retrans]=$ret
+  if awk -v s="$sent" -v r="$ret" 'BEGIN {exit !(s>=100 && r>=5 && r/s>=0.05)}'; then state=warn; fi
+  doctor_add tcp network "$state" "TCP: активность за 1 с" "OutSegs +$sent; RetransSegs +$ret; established $established." "Повторные передачи не равны потерям пакетов; повтори замер под нагрузкой."
+}
+doctor_external() {
+  local family rc state
+  if ! cmd_exists getent; then
+    doctor_add dns network unknown "Resolver: getent недоступен" "" ""
+  else
+    rc=0; doctor_query getent ahostsv4 example.com >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      DOC_FACT[dns]=ok
+      doctor_add dns network ok "Разрешение имени example.com" "Системный resolver вернул IPv4-адрес (возможен кеш)." ""
+    elif (( rc == 124 || rc == 137 )); then
+      doctor_add dns network unknown "Resolver: истёк лимит запроса" "" ""
+    else
+      DOC_FACT[dns]=failed
+      doctor_add dns network warn "Не удалось разрешить example.com" "Один контрольный запрос." "Проверь resolver, маршруты и другие домены."
+    fi
+  fi
+  for family in 4 6; do
+    if [[ $(doctor_fact "route$family") == absent ]]; then
+      doctor_add "https$family" network info "HTTPS IPv$family: пропущено" "Нет маршрута к контрольному адресу." ""
+      continue
+    fi
+    if ! cmd_exists curl; then
+      doctor_add "https$family" network unknown "HTTPS IPv$family: curl недоступен" "" "Не устанавливается автоматически."
+      continue
+    fi
+    rc=0
+    doctor_query curl --disable "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      DOC_FACT["https$family"]=ok
+      doctor_add "https$family" network ok "HTTPS IPv$family: контрольный ресурс доступен" "example.com, прямое соединение, проверка TLS включена." ""
+    elif (( rc == 124 || rc == 137 )); then
+      doctor_add "https$family" network unknown "HTTPS IPv$family: истёк лимит запроса" "" ""
+    else
+      DOC_FACT["https$family"]=failed; DOC_FACT["https${family}_rc"]=$rc
+      state=warn; [[ $family != 6 ]] || state=info
+      doctor_add "https$family" network "$state" "HTTPS IPv$family: запрос не прошёл" "curl code $rc; причина пока не установлена." "Проверь DNS, TLS, время и маршруты. Один ресурс не определяет состояние всего интернета."
+    fi
+  done
+}
+doctor_network_collect() {
+  doctor_route 4 1.1.1.1
+  doctor_route 6 2606:4700:4700::1111
+  doctor_tcp
+  if [[ $DOC_MODE == full || $DOC_MODE == network ]]; then doctor_external; fi
+}
+
+# ══════════════════════════ VPS Doctor: services and containers ══════════════════════════
+doctor_systemd() {
+  local rows n state=ok
+  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)"; then
+    doctor_add systemd services unknown "Состояние systemd недоступно" "" "Проверь systemd и права доступа."
+    return
+  fi
+  n="$(awk 'NF{n++} END{print n+0}' <<<"$rows")"
+  DOC_FACT[failed_services]=$n
+  (( n == 0 )) || state=warn
+  doctor_add systemd services "$state" "Службы systemd" "Failed services: $n" "Открой Service Manager и Log Analyzer."
+}
+doctor_unit_state() {
+  local data
+  data="$(doctor_query systemctl show "$1" -p LoadState -p ActiveState --no-pager 2>/dev/null)" || return 1
+  awk -F= '$1=="LoadState"{l=$2} $1=="ActiveState"{a=$2}
+    END{if(l=="not-found"){print "missing";exit} if(l==""||a=="")exit 1;print a}' <<<"$data"
+}
+doctor_ssh() {
+  local unit value active=0 known=0 missing=0 config ports
+  for unit in ssh.service sshd.service ssh.socket sshd.socket; do
+    if value="$(doctor_unit_state "$unit")"; then
+      known=$((known+1))
+      case $value in active) active=1; break ;; missing) missing=$((missing+1));; esac
+    fi
+  done
+  if (( active )); then
+    DOC_FACT[ssh_active]=yes
+    doctor_add ssh services ok "SSH: активна служба или socket" "Удалённый вход не проверялся." ""
+  elif (( known == 4 && missing == 4 )); then
+    doctor_add ssh services info "SSH: стандартные юниты не обнаружены" "" "Может использоваться другой SSH-сервер."
+  elif (( known == 4 )); then
+    DOC_FACT[ssh_active]=no
+    doctor_add ssh services warn "SSH: активные стандартные юниты не найдены" "" "Проверь текущую сессию и консоль хостера."
+  else
+    doctor_add ssh services unknown "SSH: состояние юнитов не подтверждено" "" ""
+  fi
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if cmd_exists sshd && config="$(doctor_query sshd -T 2>/dev/null)" && ports="$(detect_ssh_ports "$config")"; then
+      doctor_add ssh_config services info "SSH: эффективная конфигурация прочитана" "Порты sshd -T: $ports; фактическая доступность не подтверждена." ""
+      doctor_ssh_listeners "$ports"
+    else
+      doctor_add ssh_config services unknown "SSH: конфигурация недоступна" "" "Проверь sshd -t вручную; Doctor не создаёт /run/sshd."
+    fi
+  fi
+}
+doctor_ssh_missing_ports() { # expected list, ss -H -ltn rows; no process identity inferred
+  awk -v expected="$1" '
+    BEGIN {n=split(expected,p,/ +/);if(n==0)exit 1}
+    NF {if(NF<5 || $1!="LISTEN"){bad=1;next}; addr=$4;sub(/^.*:/,"",addr);if(addr!~/^[0-9]+$/){bad=1;next};seen[addr]=1}
+    END {if(bad)exit 1; for(i=1;i<=n;i++)if(!(p[i] in seen))printf "%s%s",(out++?" ":""),p[i]}' <<<"$2"
+}
+doctor_ssh_listeners() {
+  local rows missing
+  if ! rows="$(doctor_query ss -H -ltn 2>/dev/null)" || ! missing="$(doctor_ssh_missing_ports "$1" "$rows")"; then
+    doctor_add ssh_listeners services unknown "SSH: слушающие порты не подтверждены" "" ""
+  elif [[ -n $missing ]]; then
+    doctor_add ssh_listeners services warn "SSH: часть настроенных портов не слушается" "Не найдены TCP listener: $missing." "В socket-режиме проверь ListenStream и фактические порты. Не закрывай текущую SSH-сессию."
+  else
+    doctor_add ssh_listeners services info "TCP listener найдены для настроенных SSH-портов" "Не проверено, какой процесс владеет сокетом, и доступен ли он извне." ""
+  fi
+}
+doctor_docker_counts() {
+  awk -F'|' 'NF {
+    if(NF!=3 || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
+    total++; if($2=="running")run++; if($2=="restarting")restart++; if($2=="dead")dead++;
+    if($3~/[(]unhealthy[)]/)unhealthy++;
+  } END{if(bad)exit 1;print total+0,run+0,restart+0,dead+0,unhealthy+0}'
+}
+doctor_docker() {
+  local rows summary total running restarting dead unhealthy state=ok
+  if ! cmd_exists docker; then
+    DOC_FACT[docker]=absent
+    doctor_add docker services info "Docker: команда не найдена" "" ""
+    return
+  fi
+  if ! rows="$(doctor_query docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)" || ! summary="$(doctor_docker_counts <<<"$rows")"; then
+    DOC_FACT[docker]=unknown
+    local unit
+    if unit="$(doctor_unit_state docker.service)"; then DOC_FACT[docker_unit]=$unit; fi
+    doctor_add docker services unknown "Docker: состояние контейнеров недоступно" "" "Проверь службу Docker, контекст и доступность daemon."
+    return
+  fi
+  DOC_FACT[docker]=ok
+  read -r total running restarting dead unhealthy <<<"$summary"
+  DOC_FACT[docker_restarting]=$restarting; DOC_FACT[docker_unhealthy]=$unhealthy
+  DOC_FACT[remna_container_state]="$(awk -F'|' -v n="$REMNA_CONTAINER" '$1==n{print $2;exit}' <<<"$rows")"
+  if (( dead || unhealthy )); then state=bad; elif (( restarting )); then state=warn; fi
+  doctor_add docker services "$state" "Docker: контейнеры" "Всего $total; running $running; restarting $restarting; dead $dead; unhealthy $unhealthy." "Остановленные контейнеры могут быть намеренными."
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if doctor_query docker compose version >/dev/null 2>&1; then
+      doctor_add compose services ok "Compose v2 доступен" "" ""
+    else
+      doctor_add compose services unknown "Compose v2 не подтверждён" "" "Проверь наличие совместимого плагина."
+    fi
+    doctor_docker_inspect
+  fi
+}
+doctor_docker_inspect() {
+  local ids summary count oom restarted id
+  local -a containers=()
+  if ! ids="$(doctor_query docker ps -aq --no-trunc 2>/dev/null)"; then
+    doctor_add docker_inspect services unknown "Docker inspect: список недоступен" "" ""
+    return
+  fi
+  if [[ -z $ids ]]; then
+    doctor_add docker_inspect services info "Docker inspect: контейнеров нет" "" ""
+    return
+  fi
+  mapfile -t containers <<<"$ids"
+  if (( ${#containers[@]} > 40 )); then
+    doctor_add docker_inspect services unknown "Docker inspect: превышен лимит 40 контейнеров" "" "Проверь конкретные контейнеры отдельно."
+    return
+  fi
+  for id in "${containers[@]}"; do
+    if [[ ! $id =~ ^[0-9a-f]{12,64}$ ]]; then
+      doctor_add docker_inspect services unknown "Docker inspect: некорректный ID" "" ""
+      return
+    fi
+  done
+  if ! summary="$(doctor_query docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "${containers[@]}" 2>/dev/null | awk 'NF==2 && $1~/^(true|false)$/ && $2~/^[0-9]+$/ {n++;if($1=="true")oom++;if($2>0)r++;next} {bad=1} END{if(bad)exit 1;print n+0,oom+0,r+0}')"; then
+    doctor_add docker_inspect services unknown "Docker inspect: запрос не выполнен" "" ""
+    return
+  fi
+  read -r count oom restarted <<<"$summary"
+  if (( count != ${#containers[@]} )); then
+    doctor_add docker_inspect services unknown "Docker inspect: неполная выборка" "" ""
+    return
+  fi
+  DOC_FACT[docker_oom]=$oom
+  local state=info; (( oom == 0 )) || state=warn
+  doctor_add docker_inspect services "$state" "Docker: OOM и история рестартов" "OOMKilled $oom; контейнеров с RestartCount > 0: $restarted." "Сохранённые состояния и накопленные счётчики, не доказательство текущего цикла."
+}
+doctor_remna() {
+  local docker state stopped=0
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    DOC_FACT[remna_restore_pending]=yes
+    doctor_add remna_restore services bad "Remnanode: восстановление не завершено" "Запуск, перезапуск и Watchdog заблокированы в VPSMenu." "Проверь резервную копию и заверши восстановление; не запускай ноду вручную."
+  fi
+  if [[ ! -s $REMNA_COMPOSE ]]; then
+    doctor_add remna services info "Remnanode: Compose не настроен в стандартном каталоге" "" ""
+    return
+  fi
+  DOC_FACT[remna_configured]=yes
+  [[ ! -f $REMNA_STOP_FLAG ]] || stopped=1
+  DOC_FACT[remna_stop_flag]=$stopped
+  docker="$(doctor_fact docker)"; state="$(doctor_fact remna_container_state)"
+  if [[ $docker != ok ]]; then
+    doctor_add remna services unknown "Remnanode: зависит от доступности Docker" "Docker: ${docker:-unknown}." "Сначала установи причину недоступности Docker."
+  elif [[ $state == running ]]; then
+    DOC_FACT[remna]=running
+    if (( stopped )); then
+      doctor_add remna services warn "Remnanode работает при маркере ручной остановки" "" "Проверь согласованность состояния Watchdog."
+    else
+      doctor_add remna services ok "Remnanode: стандартный контейнер запущен" "Не проверяет работоспособность Xray." ""
+    fi
+  elif (( stopped )); then
+    DOC_FACT[remna]=manual_stop
+    doctor_add remna services info "Remnanode: отмечена ручная остановка" "" "Doctor ничего не запускает."
+  elif [[ -z $state ]]; then
+    doctor_add remna services unknown "Remnanode: стандартное имя контейнера не найдено" "" "Имя контейнера может отличаться; проверь проект Compose."
+  else
+    DOC_FACT[remna]=not_running
+    doctor_add remna services warn "Remnanode: контейнер не в состоянии running" "Docker state: $state." "Проверь Compose и журналы; остановка могла быть намеренной."
+  fi
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if [[ $docker == ok ]]; then
+      if doctor_query docker compose --project-directory "$REMNA_DIR" -f "$REMNA_COMPOSE" config -q >/dev/null 2>&1; then
+        doctor_add remna_config services ok "Remnanode: Compose config -q пройден" "" ""
+      else
+        doctor_add remna_config services unknown "Remnanode: Compose config -q не подтверждён" "" "Проверь YAML, переменные окружения и Compose."
+      fi
+    fi
+    doctor_watchdog
+  fi
+}
+doctor_watchdog() {
+  local value last now age interval state
+  if ! value="$(doctor_unit_state "${APP_NAME}-watchdog.timer")"; then
+    doctor_add watchdog services unknown "Watchdog: статус таймера недоступен" "" ""
+    return
+  fi
+  if [[ $value != active ]]; then
+    doctor_add watchdog services info "Watchdog: таймер не активен" "Состояние $value; контроль необязателен." ""
+    return
+  fi
+  last="$(wd_state_get last_check)"; now="$(date +%s)"; interval="$(wd_interval)"
+  if ! doctor_uint "$last" || ! doctor_uint "$now" || (( last > now )); then
+    doctor_add watchdog services unknown "Watchdog: время последней проверки недоступно" "" ""
+    return
+  fi
+  age=$((now-last)); state=ok
+  (( age <= interval*120+120 )) || state=warn
+  doctor_add watchdog services "$state" "Watchdog: актуальность проверки" "Последняя проверка $age с назад; интервал $interval мин." "Проверь журнал таймера при устаревших данных."
+}
+doctor_firewall_time() {
+  local out state
+  if cmd_exists ufw; then
+    if out="$(doctor_query ufw status 2>/dev/null)"; then
+      case $out in "Status: active"*) doctor_add ufw services info "UFW: активен" "Не доказательство внешней доступности или блокировки." "" ;;
+        "Status: inactive"*) doctor_add ufw services info "UFW: неактивен" "Возможны другие фильтры." "" ;;
+        *) doctor_add ufw services unknown "UFW: неизвестный статус" "" "" ;; esac
+    else doctor_add ufw services unknown "UFW: запрос не выполнен" "" ""; fi
+  fi
+  if cmd_exists nft; then
+    if doctor_query nft list tables >/dev/null 2>&1; then
+      doctor_add nft services info "nftables: таблицы доступны для чтения" "Не проверяет разрешения отдельных соединений." ""
+    else doctor_add nft services unknown "nftables: запрос недоступен" "" ""; fi
+  fi
+  if ! out="$(doctor_query timedatectl show -p NTPSynchronized --value 2>/dev/null)"; then
+    doctor_add ntp system unknown "NTP: статус синхронизации недоступен" "" ""
+  elif [[ $out == yes || $out == no ]]; then
+    state=ok; [[ $out == yes ]] || state=warn
+    DOC_FACT[ntp]=$out
+    doctor_add ntp system "$state" "Синхронизация времени" "NTPSynchronized=$out" "При ошибках TLS проверь время и службу NTP."
+  else
+    doctor_add ntp system unknown "NTP: неизвестный ответ" "" ""
+  fi
+}
+doctor_services_collect() {
+  doctor_systemd
+  doctor_docker
+  doctor_remna
+  doctor_ssh
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then doctor_firewall_time; fi
+}
+
+# ══════════════════════════ VPS Doctor: evidence-based correlation ══════════════════════════
+# Hypotheses are separate from raw observations: no double counting, no automatic repair.
+# Priority = investigation order, confidence = support for stated hypothesis, not a probability.
+declare -a DOC_CAUSE_ID=() DOC_CAUSE_PRIORITY=() DOC_CAUSE_CONF=() DOC_CAUSE_TITLE=()
+declare -a DOC_CAUSE_EVIDENCE=() DOC_CAUSE_NEXT=() DOC_CAUSE_LIMIT=()
+
+doctor_causes_reset() {
+  DOC_CAUSE_ID=(); DOC_CAUSE_PRIORITY=(); DOC_CAUSE_CONF=(); DOC_CAUSE_TITLE=()
+  DOC_CAUSE_EVIDENCE=(); DOC_CAUSE_NEXT=(); DOC_CAUSE_LIMIT=()
+}
+doctor_cause_add() { # id priority confidence title evidence next limitation
+  local id=$1
+  [[ $id =~ ^[a-z0-9_]+$ ]] || return 1
+  case $2 in urgent|high|normal) ;; *) return 1 ;; esac
+  case $3 in observed|supported|possible) ;; *) return 1 ;; esac
+  local seen
+  for seen in "${DOC_CAUSE_ID[@]}"; do [[ $seen != "$id" ]] || return 1; done
+  DOC_CAUSE_ID+=("$id"); DOC_CAUSE_PRIORITY+=("$2"); DOC_CAUSE_CONF+=("$3"); DOC_CAUSE_TITLE+=("$4")
+  DOC_CAUSE_EVIDENCE+=("$5"); DOC_CAUSE_NEXT+=("$6"); DOC_CAUSE_LIMIT+=("$7")
+}
+doctor_fact_ge() {
+  local value
+  value="$(doctor_fact "$1")"
+  doctor_uint "$value" && (( value >= $2 ))
+}
+doctor_fact_le() {
+  local value
+  value="$(doctor_fact "$1")"
+  doctor_uint "$value" && (( value <= $2 ))
+}
+doctor_correlate_resources() {
+  local mem oom docker_oom psi swap wait steal busy load io disk inode confidence evidence
+  mem="$(doctor_fact mem_available_pct)"; oom="$(doctor_fact oom_records)"
+  docker_oom="$(doctor_fact docker_oom)"; psi="$(doctor_fact psi_memory)"
+  swap="$(doctor_fact swap_used_pct)"
+  if doctor_fact_le mem_available_pct 15 && { doctor_fact_ge oom_records 1 || doctor_fact_ge docker_oom 1 || doctor_fact_ge psi_memory 20; }; then
+    confidence=supported
+    evidence="Доступно RAM $mem%; OOM-записи ${oom:-н/д}; OOMKilled контейнеров ${docker_oom:-н/д}; PSI memory ${psi:-н/д}%."
+    doctor_cause_add memory_pressure urgent "$confidence" "Вероятная нехватка памяти под нагрузкой" "$evidence" "Сопоставь время OOM с симптомами, проверь процессы и лимиты контейнеров." "OOMKilled может относиться к лимиту контейнера или прошлому запуску; не доказано, что проблема общесистемная."
+  elif doctor_fact_ge oom_records 1 || doctor_fact_ge docker_oom 1; then
+    doctor_cause_add memory_oom high observed "Обнаружены признаки OOM" "OOM-записи ${oom:-н/д}; OOMKilled контейнеров ${docker_oom:-н/д}; доступно RAM ${mem:-н/д}%." "Проверь время событий, cgroup-лимиты и журналы." "Текущий объём RAM может быть нормальным после завершения процесса."
+  elif doctor_fact_le mem_available_pct 5; then
+    doctor_cause_add memory_low high observed "Мало доступной оперативной памяти" "Доступно RAM $mem%; swap занят ${swap:-н/д}%." "Проверь динамику RAM, PSI и потребителей памяти." "Один снимок не подтверждает OOM или постоянный дефицит."
+  fi
+  disk="$(doctor_fact disk_max_pct)"; inode="$(doctor_fact inode_max_pct)"
+  if doctor_fact_ge disk_max_pct 95 || doctor_fact_ge inode_max_pct 95; then
+    doctor_cause_add storage_capacity urgent observed "Риск исчерпания диска или inode" "Максимум заполнения диска ${disk:-н/д}%; inode ${inode:-н/д}%." "Открой Storage Analyzer и проверь затронутую точку монтирования." "Максимумы могут относиться к разным файловым системам; не установлена связь с конкретной службой."
+  fi
+  wait="$(doctor_fact cpu_iowait)"; io="$(doctor_fact psi_io)"
+  if doctor_fact_ge io_error_records 1; then
+    doctor_cause_add storage_errors urgent observed "Ошибки I/O или файловой системы в журнале" "Записи: $(doctor_fact io_error_records); I/O wait ${wait:-н/д}%; PSI I/O ${io:-н/д}%." "Проверь точное устройство, время ошибки и резервные копии; не запускай fsck на смонтированном диске." "Совпадение по времени с текущей нагрузкой не подтверждено."
+  elif doctor_fact_ge cpu_iowait 15 && doctor_fact_ge psi_io 20; then
+    doctor_cause_add io_pressure high supported "Вероятное узкое место I/O" "I/O wait $wait%; PSI I/O $io%." "Повтори измерения, проверь интенсивность I/O по процессам и задержки диска." "I/O wait и PSI не различают нагрузку гостя и проблемы хранилища хостера."
+  elif doctor_fact_ge cpu_iowait 15; then
+    doctor_cause_add io_wait normal possible "Возможное ожидание I/O" "I/O wait $wait%; PSI I/O ${io:-н/д}%." "Повтори замер под нагрузкой и проверь диск." "Одного короткого измерения недостаточно для определения причины."
+  fi
+  steal="$(doctor_fact cpu_steal)"; busy="$(doctor_fact cpu_busy)"; load="$(doctor_fact load_per_cpu_pct)"
+  if doctor_fact_ge cpu_steal 15; then
+    doctor_cause_add cpu_steal high supported "Возможна конкуренция за CPU гипервизора" "Steal $steal%; собственная загрузка ${busy:-н/д}%; load/CPU ${load:-н/д}%." "Повтори замеры в разные моменты, сохрани результаты для хостера." "Steal наблюдался в коротком окне; причины планирования CPU и состояние соседей неизвестны."
+  elif doctor_fact_ge cpu_busy 90 && doctor_fact_ge load_per_cpu_pct 150; then
+    if doctor_fact_le cpu_iowait 14 && doctor_fact_le cpu_steal 14; then
+      doctor_cause_add cpu_saturation high supported "Вероятная перегрузка доступных CPU" "CPU $busy%; load/CPU $load%; I/O wait $wait%; steal $steal%." "Проверь наиболее активные процессы и ограничения CPU." "Load усреднён за минуту, CPU — за секунду; повтори замеры."
+    else
+      doctor_cause_add cpu_load normal possible "Повышенная нагрузка на CPU" "CPU $busy%; load/CPU $load%." "Проверь процессы, I/O и steal." "Не все альтернативные причины исключены."
+    fi
+  fi
+}
+doctor_correlate_network() {
+  local dns https rc route ntp sent ret
+  dns="$(doctor_fact dns)"; https="$(doctor_fact https4)"; rc="$(doctor_fact https4_rc)"
+  route="$(doctor_fact route4)"; ntp="$(doctor_fact ntp)"
+  if [[ $route == absent ]]; then
+    doctor_cause_add ipv4_route high observed "Нет IPv4-маршрута к контрольному адресу" "Локальный ip route get не нашёл маршрут." "Проверь интерфейсы, таблицы маршрутов и policy routing; не меняй их в текущей SSH-сессии вслепую." "Не проверено, нужен ли IPv4 на этом сервере; другие адреса могут маршрутизироваться иначе."
+  elif [[ $dns == failed && $https == failed && $rc == 6 && $route == present ]]; then
+    doctor_cause_add dns_failure high supported "Вероятная проблема разрешения имён" "Маршрут найден, getent не разрешил example.com, curl code 6." "Проверь системный resolver и другие домены." "Один домен и локальный маршрут не доказывают общую доступность сети или отказ всех DNS."
+  elif [[ $https == failed && $rc == 60 && $ntp == no ]]; then
+    doctor_cause_add tls_time high possible "Возможная связь ошибки TLS с системным временем" "curl code 60; NTPSynchronized=no." "Сравни фактическое время UTC, срок сертификата и цепочку доверия; не отключай TLS-проверку." "Отсутствие синхронизации не означает неверное время; возможна проблема CA или сертификата."
+  elif [[ $https == failed ]]; then
+    case $rc in
+      6) doctor_cause_add dns_probe normal possible "Контрольный HTTPS-запрос не разрешил имя" "curl code 6; getent: ${dns:-н/д}." "Сравни resolver и другие домены." "Недостаточно данных для общего диагноза DNS." ;;
+      7|28) doctor_cause_add connection_probe normal possible "Контрольное соединение не установлено или превысило лимит" "curl code $rc; маршрут: ${route:-н/д}." "Проверь другие ресурсы и путь до них." "Причина может быть локальной, внешней или связана с удалённым сервером." ;;
+      35|60) doctor_cause_add tls_probe normal possible "Ошибка TLS контрольного соединения" "curl code $rc; NTP: ${ntp:-н/д}." "Проверь время, CA и сертификат." "Причина не установлена." ;;
+    esac
+  fi
+  sent="$(doctor_fact tcp_sent)"; ret="$(doctor_fact tcp_retrans)"
+  if doctor_uint "$sent" && doctor_uint "$ret" && (( sent >= 100 && ret >= 5 )) && awk -v s="$sent" -v r="$ret" 'BEGIN{exit !(r/s>=0.05)}'; then
+    doctor_cause_add tcp_retrans normal possible "Повышенные повторные передачи TCP" "OutSegs +$sent; RetransSegs +$ret за короткое окно." "Повтори измерение во время проблемы; сравни направления и удалённые узлы." "Счётчики не дают точный процент потерь и не указывают, на каком участке проблема."
+  fi
+}
+doctor_correlate_services() {
+  local docker unit remna flag
+  docker="$(doctor_fact docker)"; unit="$(doctor_fact docker_unit)"
+  remna="$(doctor_fact remna)"; flag="$(doctor_fact remna_stop_flag)"
+  if [[ $(doctor_fact remna_restore_pending) == yes ]]; then
+    doctor_cause_add remna_restore_pending urgent observed "Незавершённое восстановление Remnanode" "Сохранён защитный маркер восстановления." "Открой Remnanode и проверь резервную копию; заверши восстановление." "Маркер не доказывает остановку уже работающего контейнера; не обходи защиту ручным запуском."
+  elif [[ $(doctor_fact remna_configured) == yes && $flag == 0 && $docker != ok && -n $docker ]]; then
+    case $unit in
+      inactive|failed)
+        doctor_cause_add docker_dependency high supported "Сначала проверь Docker, затем Remnanode" "Docker API недоступен; docker.service=$unit; Compose Remnanode настроен." "Открой Service Manager и журналы Docker, затем повтори диагностику ноды." "Не установлено, почему служба остановлена; возможен иной Docker context." ;;
+      *)
+        doctor_cause_add docker_dependency high observed "Диагностика Remnanode ограничена доступом к Docker" "Docker: $docker; состояние юнита ${unit:-н/д}." "Проверь daemon, контекст и доступ к Docker." "Недоступные данные не доказывают, что Docker или Xray упали." ;;
+    esac
+  elif [[ $remna == not_running && $flag == 0 ]]; then
+    doctor_cause_add remna_state high observed "Remnanode не в состоянии running" "Docker доступен; стандартный контейнер $(doctor_fact remna_container_state)." "Проверь Compose и журналы контейнера; только потом решай, нужен ли запуск." "Причина остановки и работоспособность Xray неизвестны."
+  elif [[ $remna == running && $flag == 1 ]]; then
+    doctor_cause_add remna_marker normal observed "Несогласованность маркера ручной остановки" "Контейнер running, маркер остановки присутствует." "Проверь, как была запущена нода, и состояние Watchdog." "Не удаляй маркер автоматически."
+  fi
+}
+doctor_correlate() {
+  doctor_causes_reset
+  doctor_correlate_resources
+  doctor_correlate_network
+  doctor_correlate_services
+  return 0
+}
+doctor_render_causes() {
+  local p i conf title
+  ui_section "Приоритетные причины"
+  if (( ${#DOC_CAUSE_ID[@]} == 0 )); then
+    if (( DOC_COUNTS[unknown] )); then
+      hint "Недостаточно данных для уверенного вывода."
+    else
+      hint "Правила корреляции не выявили приоритетных причин."
+    fi
+    hint "Это не гарантирует исправность сервера; смотри отдельные проверки."
+    return 0
+  fi
+  for p in urgent high normal; do
+    case $p in urgent) title="Срочно проверить" ;; high) title="Высокий приоритет" ;; normal) title="Дополнительно проверить" ;; esac
+    for i in "${!DOC_CAUSE_ID[@]}"; do
+      [[ ${DOC_CAUSE_PRIORITY[i]} == "$p" ]] || continue
+      case ${DOC_CAUSE_CONF[i]} in observed) conf="наблюдаемый факт" ;; supported) conf="поддержано данными" ;; possible) conf="гипотеза" ;; esac
+      ui_wrap "  " "${C_CYAN}[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
+      ui_wrap "    " "Факты: ${DOC_CAUSE_EVIDENCE[i]}" "    "
+      ui_wrap "    " "Далее: ${DOC_CAUSE_NEXT[i]}" "    "
+      ui_wrap "    " "Ограничение: ${DOC_CAUSE_LIMIT[i]}" "    "
+    done
+  done
+}
+
+# ══════════════════════════ VPS Doctor: guided recovery ══════════════════════════
+# Fixed dispatch only; no eval, command strings, or automatic repair.
+doctor_action_route() {
+  case $1 in
+    memory_pressure|memory_oom|memory_low|cpu_steal|cpu_saturation|cpu_load|io_pressure|io_wait) echo resources ;;
+    storage_capacity) echo storage ;;
+    storage_errors) echo logs ;;
+    ipv4_route|dns_failure|dns_probe|connection_probe|tls_time|tls_probe|tcp_retrans) echo network ;;
+    docker_dependency) echo services ;;
+    remna_state|remna_marker|remna_restore_pending) echo remna ;;
+    *) return 1 ;;
+  esac
+}
+doctor_action_open() {
+  local route
+  route="$(doctor_action_route "$1")" || return 1
+  case $route in
+    resources) mod_dashboard ;;
+    storage) menu_storage ;;
+    logs) menu_logs ;;
+    network) menu_net ;;
+    services) menu_services ;;
+    remna) menu_remna ;;
+    *) return 1 ;;
+  esac
+}
+doctor_actions_menu() {
+  local i pick
+  header "VPS Doctor — рекомендации"
+  if (( ${#DOC_CAUSE_ID[@]} == 0 )); then info "Приоритетных направлений нет. Изучи отдельные проверки."; pause; return 0; fi
+  for i in "${!DOC_CAUSE_ID[@]}"; do
+    ui_numbered "$((i+1))" "${DOC_CAUSE_TITLE[i]}"
+    hint "${DOC_CAUSE_NEXT[i]}"
+  done
+  ask_re "Номер рекомендации (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
+  pick=$((10#$ASK_RESULT))
+  (( pick > 0 && pick <= ${#DOC_CAUSE_ID[@]} )) || return 0
+  i=$((pick-1))
+  hint "${DOC_CAUSE_LIMIT[i]}"
+  warn "Откроется существующий модуль. Doctor сам ничего не изменяет; действия выполняются по его штатным подтверждениям."
+  confirm "Открыть инструмент?" N || return 0
+  doctor_action_open "${DOC_CAUSE_ID[i]}" || warn "Инструмент завершился с ошибкой или был прерван."
+  info "После проверки или исправления выбери повторную диагностику, чтобы сравнить состояние."
+  pause
+}
+
+# ══════════════════════════ VPS Doctor: private history and reports ══════════════════════════
+# Persist only a closed set of structured IDs, states and numeric facts.
+# No hostnames, IPs, mount names, command lines, raw logs or config contents.
+DOC_HISTORY_LIMIT=30
+DOC_SAVED_PATH=""
+DOC_PREVIOUS_PATH=""
+declare -a DOC_HISTORY_FILES=()
+
+doctor_history_dir() { printf '%s/doctor-history' "$STATE_DIR"; }
+doctor_history_safe_dir() { # reject foreign or writable directory, including symlink
+  local owner mode
+  [[ -d $1 && ! -L $1 ]] || return 1
+  read -r owner mode < <(stat -c '%u %a' -- "$1") || return 1
+  [[ $owner == "$EUID" && $mode =~ ^[0-7]{3,4}$ ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
+doctor_history_prepare() {
+  local dir
+  dir="$(doctor_history_dir)"
+  [[ ! -L $STATE_DIR && ! -L $dir ]] || return 1
+  (umask 077; mkdir -p -- "$STATE_DIR") || return 1
+  doctor_history_safe_dir "$STATE_DIR" || return 1
+  (umask 077; mkdir -p -- "$dir") || return 1
+  doctor_history_safe_dir "$dir" || return 1
+  chmod 700 -- "$dir"
+}
+doctor_history_safe_file() {
+  local owner links mode
+  [[ -f $1 && ! -L $1 ]] || return 1
+  read -r owner links mode < <(stat -c '%u %h %a' -- "$1") || return 1
+  [[ $owner == "$EUID" && $links == 1 && $mode == 600 ]]
+}
+doctor_fact_keys() {
+  printf '%s\n' cpu_busy cpu_iowait cpu_steal mem_available_pct swap_total_kb swap_used_pct load_per_cpu_pct disk_max_pct inode_max_pct psi_cpu psi_memory psi_io oom_records io_error_records tcp_sent tcp_retrans failed_services docker_restarting docker_unhealthy docker_oom
+}
+doctor_snapshot_write() {
+  local i key value
+  local stamp
+  stamp="$(date -u +%FT%TZ)" || return 1
+  printf 'schema\t1\nmode\t%s\ntime\t%s\n' "$DOC_MODE" "$stamp" || return 1
+  for i in "${!DOC_IDS[@]}"; do
+    [[ ${DOC_IDS[i]} =~ ^[a-z0-9_]+$ ]] || continue
+    case ${DOC_STATUS[i]} in ok|warn|bad|unknown|info) printf 'finding\t%s\t%s\n' "${DOC_IDS[i]}" "${DOC_STATUS[i]}" || return 1 ;; esac
+  done
+  for i in "${!DOC_CAUSE_ID[@]}"; do
+    [[ ${DOC_CAUSE_ID[i]} =~ ^[a-z0-9_]+$ ]] || continue
+    printf 'cause\t%s\t%s\t%s\n' "${DOC_CAUSE_ID[i]}" "${DOC_CAUSE_PRIORITY[i]}" "${DOC_CAUSE_CONF[i]}" || return 1
+  done
+  while IFS= read -r key; do
+    value="$(doctor_fact "$key")"
+    if doctor_uint "$value"; then printf 'fact\t%s\t%s\n' "$key" "$value" || return 1; fi
+  done < <(doctor_fact_keys)
+  return 0
+}
+doctor_history_list() {
+  local dir path
+  dir="$(doctor_history_dir)"
+  DOC_HISTORY_FILES=()
+  doctor_history_safe_dir "$STATE_DIR" && doctor_history_safe_dir "$dir" || return 0
+  while IFS= read -r path; do
+    doctor_history_safe_file "$path" || continue
+    [[ ${path##*/} =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]{9}-(quick|full|resources|network|services)\.tsv$ ]] || continue
+    DOC_HISTORY_FILES+=("$path")
+  done < <(find "$dir" -maxdepth 1 -type f -name '*.tsv' -print | LC_ALL=C sort -r)
+  return 0
+}
+doctor_history_save_locked() {
+  local dir tmp stamp path i
+  doctor_history_prepare || return 1
+  dir="$(doctor_history_dir)"
+  [[ ! -L $dir/.lock ]] || return 1
+  if [[ -e $dir/.lock ]]; then
+    # Upgrade the old root-owned regular lock (created with the old umask).
+    local owner links
+    [[ -f $dir/.lock ]] || return 1
+    read -r owner links < <(stat -c '%u %h' -- "$dir/.lock") || return 1
+    [[ $owner == "$EUID" && $links == 1 ]] || return 1
+    chmod 600 -- "$dir/.lock" || return 1
+  fi
+  umask 077
+  exec 8>>"$dir/.lock" || return 1
+  doctor_history_safe_file "$dir/.lock" || return 1
+  flock -x -w 5 8 || return 1
+  stamp="$(date -u +%Y%m%dT%H%M%SZ-%N)" || return 1
+  path="$dir/$stamp-$DOC_MODE.tsv"
+  tmp="$(mktemp "$dir/.snapshot.XXXXXXXX")" || return 1
+  if ! doctor_snapshot_write >"$tmp" || ! chmod 600 "$tmp" || ! doctor_snapshot_valid "$tmp" || ! mv -T -- "$tmp" "$path"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  doctor_history_list
+  for ((i=DOC_HISTORY_LIMIT;i<${#DOC_HISTORY_FILES[@]};i++)); do
+    rm -f -- "${DOC_HISTORY_FILES[i]}" || true
+  done
+  printf '%s\n' "$path"
+}
+doctor_history_save() {
+  local previous=$DOC_SAVED_PATH
+  DOC_SAVED_PATH=""
+  DOC_PREVIOUS_PATH=""
+  # Command substitution confines lock descriptor to child.
+  DOC_SAVED_PATH="$(doctor_history_save_locked)" || return 1
+  local path
+  if [[ -n $previous && $previous != "$DOC_SAVED_PATH" && $previous == *-"$DOC_MODE".tsv ]] && doctor_snapshot_valid "$previous"; then
+    DOC_PREVIOUS_PATH=$previous; return 0
+  fi
+  doctor_history_list
+  for path in "${DOC_HISTORY_FILES[@]}"; do
+    [[ $path < "$DOC_SAVED_PATH" && $path == *-"$DOC_MODE".tsv ]] || continue
+    doctor_snapshot_valid "$path" || continue
+    DOC_PREVIOUS_PATH=$path; break
+  done
+  return 0
+}
+doctor_snapshot_valid() {
+  doctor_history_safe_file "$1" || return 1
+  local bytes
+  bytes="$(stat -c %s -- "$1")" || return 1
+  (( bytes > 0 && bytes <= 65536 )) || return 1
+  LC_ALL=C awk -F '\t' -v allowed="$(doctor_fact_keys | paste -sd ' ' -)" '
+    BEGIN {n=split(allowed,k," ");for(i=1;i<=n;i++)keys[k[i]]=1}
+    NR==1 {if(NF!=2 || $1!="schema" || $2!="1")exit 1;next}
+    NR==2 {if(NF!=2 || $1!="mode" || $2!~/^(quick|full|resources|network|services)$/)exit 1;next}
+    NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/)exit 1;next}
+    $1=="finding" && NF==3 && length($2)<=64 && $2~/^[a-z0-9_]+$/ && $3~/^(ok|warn|bad|unknown|info)$/ {if(seen[$1,$2]++)exit 1;next}
+    $1=="cause" && NF==4 && length($2)<=64 && $2~/^[a-z0-9_]+$/ && $3~/^(urgent|high|normal)$/ && $4~/^(observed|supported|possible)$/ {if(seen[$1,$2]++)exit 1;next}
+    $1=="fact" && NF==3 && ($2 in keys) && $3~/^(0|[1-9][0-9]{0,12})$/ {if(seen[$1,$2]++)exit 1;next}
+    {exit 1} END{if(NR<3 || NR>300)exit 1}' "$1"
+}
+doctor_compare() {
+  local before=$1 after=$2
+  doctor_snapshot_valid "$before" && doctor_snapshot_valid "$after" || return 1
+  [[ $(awk -F '\t' '$1=="mode"{print $2}' "$before") == "$(awk -F '\t' '$1=="mode"{print $2}' "$after")" ]] || return 1
+  awk -F '\t' '
+    NR==FNR {if($1=="finding") old[$2]=$3;if($1=="fact") f[$2]=$3;next}
+    $1=="finding" {
+      present[$2]=1
+      if($2 in old && old[$2]!=$3) {
+        if(old[$2]=="unknown" || $3=="unknown" || old[$2]=="info" || $3=="info") label="Изменилась доступность/категория"
+        else if($3=="ok") label="Проверка теперь OK"
+        else if(old[$2]=="ok" || (old[$2]=="warn" && $3=="bad")) label="Ухудшение"
+        else label="Изменение"
+        printf "  %s: %s (%s → %s)\n",label,$2,old[$2],$3; n++
+      } else if(!($2 in old)) {printf "  Новая проверка: %s (%s)\n",$2,$3;n++}
+    }
+    $1=="fact" && $2 in f && $3!=f[$2] && $2 !~ /^(tcp_|oom_records|io_error_records)/ {
+      printf "  Метрика %s: %s → %s\n",$2,f[$2],$3;n++
+    }
+    END {
+      for(k in old)if(!(k in present)){printf "  Не проверено повторно: %s (было %s)\n",k,old[k];n++}
+      if(!n)print "  Изменений сопоставимых статусов и метрик не найдено."
+      print "  Сравнение снимков не доказывает устранение первопричины."
+    }' "$before" "$after"
+}
+doctor_report_txt() {
+  doctor_snapshot_valid "$1" || return 1
+  printf 'VPS Doctor — структурированный отчёт\n'
+  awk -F '\t' '{if($1=="finding")printf "Проверка: %s — %s\n",$2,$3;else if($1=="cause")printf "Гипотеза: %s — %s / %s\n",$2,$3,$4;else if($1=="fact")printf "Метрика: %s = %s\n",$2,$3;else printf "%s: %s\n",$1,$2}' "$1"
+}
+doctor_report_json() {
+  # All interpolated tokens are validated by doctor_snapshot_valid. No arbitrary text.
+  doctor_snapshot_valid "$1" || return 1
+  awk -F '\t' '
+    $1=="schema"{schema=$2}
+    $1=="mode"{mode=$2}
+    $1=="time"{time=$2}
+    $1=="finding"{a[++n]=sprintf("{\"id\":\"%s\",\"status\":\"%s\"}",$2,$3)}
+    $1=="cause"{b[++m]=sprintf("{\"id\":\"%s\",\"priority\":\"%s\",\"support\":\"%s\"}",$2,$3,$4)}
+    $1=="fact"{c[++k]=sprintf("\"%s\":%s",$2,$3)}
+    END {
+      printf "{\"schema\":%s,\"mode\":\"%s\",\"time\":\"%s\",\"findings\":[",schema,mode,time
+      for(i=1;i<=n;i++)printf "%s%s",(i>1?",":""),a[i]
+      printf "],\"causes\":["
+      for(i=1;i<=m;i++)printf "%s%s",(i>1?",":""),b[i]
+      printf "],\"facts\":{"
+      for(i=1;i<=k;i++)printf "%s%s",(i>1?",":""),c[i]
+      print "}}"
+    }' "$1"
+}
+doctor_export() ( # explicit export; private independent pair, no overwrite
+  local snapshot=$1 dir out
+  doctor_snapshot_valid "$snapshot" || return 1
+  doctor_history_prepare || return 1
+  dir="$(doctor_history_dir)"
+  out="$(mktemp -d "$dir/export.XXXXXXXX")" || return 1
+  umask 077
+  if ! doctor_report_txt "$snapshot" >"$out/report.txt" || ! doctor_report_json "$snapshot" >"$out/report.json"; then
+    rm -rf -- "$out"; return 1
+  fi
+  printf '  TXT:  %s/report.txt\n  JSON: %s/report.json\n' "$out" "$out"
+)
+doctor_history_menu() {
+  local i pick selected
+  header "VPS Doctor — история"
+  if ! doctor_history_prepare; then err "История недоступна: проверь владельца и права каталога."; pause; return 1; fi
+  doctor_history_list
+  if (( ${#DOC_HISTORY_FILES[@]} == 0 )); then info "История пока пуста."; pause; return 0; fi
+  for i in "${!DOC_HISTORY_FILES[@]}"; do
+    ui_numbered "$((i+1))" "${DOC_HISTORY_FILES[i]##*/}"
+  done
+  ask_re "Номер снимка (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
+  pick=$((10#$ASK_RESULT))
+  (( pick > 0 && pick <= ${#DOC_HISTORY_FILES[@]} )) || return 0
+  selected="${DOC_HISTORY_FILES[pick-1]}"
+  if ! doctor_snapshot_valid "$selected"; then err "Снимок повреждён или недоступен."; pause; return 1; fi
+  doctor_report_txt "$selected" | show_paged
+  if confirm "Экспортировать TXT и JSON?" N; then doctor_export "$selected" || err "Не удалось экспортировать."; fi
+  pause
+}
+
+# ══════════════════════════ VPS Doctor: interface ══════════════════════════
+
+doctor_render_summary() {
+  ui_section "Результат"
+  ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
+  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
+  ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
+  ui_kv "Информация" "${DOC_COUNTS[info]}" 12
+  echo
+  doctor_render_causes
+  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
+}
+doctor_render_details() {
+  local i state label color
+  ui_section "Отдельные проверки"
+  for state in bad warn unknown ok info; do
+    case $state in
+      bad) label="ПРОБЛЕМА"; color=$C_RED ;;
+      warn) label="ВНИМАНИЕ"; color=$C_YELLOW ;;
+      unknown) label="НЕИЗВЕСТНО"; color=$C_DIM ;;
+      ok) label="OK"; color=$C_GREEN ;;
+      info) label="ИНФО"; color=$C_CYAN ;;
+    esac
+    for i in "${!DOC_IDS[@]}"; do
+      [[ ${DOC_STATUS[i]} == "$state" ]] || continue
+      ui_wrap "  " "${color}[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
+      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
+    done
+  done
+  echo
+}
+doctor_render() {
+  doctor_render_summary
+  hr
+  doctor_render_details
+}
+doctor_session_result() {
+  header "VPS Doctor — результат"
+  doctor_render_summary
+  if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then
+    hint "Доступно сравнение с предыдущим снимком того же режима (пункт 5)."
+  fi
+}
+doctor_cli() {
+  case $1 in quick|full|resources|network|services) ;; *) err "Режим Doctor: quick, full, resources, network, services"; return 64 ;; esac
+  doctor_scan "$1" || return $?
+  doctor_render
+  doctor_exit_status
+}
+doctor_session() {
+  local mode=$1
+  while true; do
+    header "VPS Doctor — диагностика"
+    info "Собираю системные данные (без изменения настроек)…"
+    doctor_scan "$mode" || return $?
+    if ! doctor_history_save; then warn "Не удалось сохранить снимок; диагностика доступна."; fi
+    doctor_session_result
+    while true; do
+      UI_MENU_ITEMS=()
+      echo
+      menu_item 1 "Рекомендации и переход к инструменту"
+      menu_item 2 "Повторить диагностику"
+      menu_item 3 "Экспорт TXT и JSON"
+      menu_item 4 "Подробные результаты"
+      menu_item 5 "Сравнение диагностик"
+      menu_item 0 "Назад"
+      read_choice
+      case $CHOICE in
+        1) doctor_actions_menu; doctor_session_result ;;
+        2) break ;;
+        3) if [[ -n $DOC_SAVED_PATH ]]; then doctor_export "$DOC_SAVED_PATH" || err "Не удалось экспортировать."; else warn "Снимок не сохранён."; fi; pause; doctor_session_result ;;
+        4) doctor_render_details | show_paged; pause; doctor_session_result ;;
+        5) if [[ -n $DOC_PREVIOUS_PATH && -n $DOC_SAVED_PATH ]]; then doctor_compare "$DOC_PREVIOUS_PATH" "$DOC_SAVED_PATH" | show_paged || warn "Сравнение недоступно."; else info "Нет предыдущего сопоставимого снимка."; fi; pause; doctor_session_result ;;
+        0) return 0 ;;
+        *) warn "Нет такого пункта." ;;
+      esac
+    done
+  done
+}
+mod_doctor_scan() {
+  # Child owns scan/results; interruption cannot terminate parent menu.
+  run_interruptible bash -c 'VPSMENU_SOURCE_ONLY=1 source "$1"; os_pretty_init; doctor_session "$2"' _ "$SELF" "$1"
+}
+menu_doctor() {
+  while true; do
+    header "VPS Doctor"
+    hint "Диагностика и поиск причин неисправностей"
+    echo
+    menu_item 1 "Быстрая проверка (локальная)"
+    menu_item 2 "Полная диагностика (включая внешние запросы)"
+    echo
+    menu_item 3 "Сервер тормозит — ресурсы и ядро"
+    menu_item 4 "Проблемы с сетью и интернетом"
+    menu_item 5 "Службы, Docker, Remnanode и SSH"
+    menu_item 6 "История диагностик"
+    menu_item 0 "Назад"
+    echo; read_choice
+    case $CHOICE in
+      1) mod_doctor_scan quick ;;
+      2) mod_doctor_scan full ;;
+      3) mod_doctor_scan resources ;;
+      4) mod_doctor_scan network ;;
+      5) mod_doctor_scan services ;;
+      6) doctor_history_menu ;;
+      0) return 0 ;;
+      *) warn "Нет такого пункта."; sleep 1 ;;
+    esac
+  done
+}
+
 # ══════════════════════════ Панель статусов и обзор системы ══════════════════════════
 
 status_panel() {
-  local s ports pass txt
+  local s ports pass txt ssh_data
 
   if cmd_exists sshd; then
-    s="$(sshd_effective permitrootlogin)"
-    ports="$(detect_ssh_ports)"
-    pass="$(sshd_effective passwordauthentication)"
+    ssh_data="$(sshd_snapshot)" || ssh_data=""
+    s="$(sshd_effective permitrootlogin "$ssh_data")"
+    ports="$(detect_ssh_ports "$ssh_data")"
+    pass="$(sshd_effective passwordauthentication "$ssh_data")"
     if [[ $pass == yes ]]; then pass=да; elif [[ $pass == no ]]; then pass=нет; else pass="?"; fi
-    txt="порт ${ports} · пароль: ${pass}"
-    if [[ $s == no ]]; then printf '  %-10s %s\n' "SSH" "$(badge ok "root запрещён · $txt")"
-    else printf '  %-10s %s\n' "SSH" "$(badge warn "root разрешён · $txt")"; fi
+    txt="порт ${ports:-?} · пароль: ${pass}"
+    if [[ $s == no ]]; then ui_kv "SSH" "$(badge ok "root запрещён · $txt")" 10
+    elif [[ -n $s ]]; then ui_kv "SSH" "$(badge warn "root разрешён · $txt")" 10
+    else ui_kv "SSH" "$(badge warn "конфигурация недоступна")" 10; fi
   else
-    printf '  %-10s %s\n' "SSH" "$(badge off 'sshd не найден')"
+    ui_kv "SSH" "$(badge off 'sshd не найден')" 10
   fi
 
+  local public6=0
+  ipv6_has_public && public6=1
   if ipv6_is_disabled; then
-    printf '  %-10s %s\n' "IPv6" "$(badge ok 'выключен')"
-  elif ipv6_has_public && ipv6_has_default_route; then
-    printf '  %-10s %s\n' "IPv6" "$(badge ok 'публичный адрес и маршрут есть')"
-  elif ipv6_has_public; then
-    printf '  %-10s %s\n' "IPv6" "$(badge warn 'адрес есть, маршрута нет')"
+    ui_kv "IPv6" "$(badge ok 'выключен')" 10
+  elif (( public6 )) && ipv6_has_default_route; then
+    ui_kv "IPv6" "$(badge ok 'публичный адрес и маршрут есть')" 10
+  elif (( public6 )); then
+    ui_kv "IPv6" "$(badge warn 'адрес есть, маршрута нет')" 10
   else
-    printf '  %-10s %s\n' "IPv6" "$(badge warn 'включён, публичный адрес не найден')"
+    ui_kv "IPv6" "$(badge warn 'включён, публичный адрес не найден')" 10
   fi
 
-  if ! cmd_exists ufw; then printf '  %-10s %s\n' "UFW" "$(badge off 'не установлен')"
-  elif ufw_is_active; then printf '  %-10s %s\n' "UFW" "$(badge ok 'активен')"
-  else printf '  %-10s %s\n' "UFW" "$(badge warn 'установлен, выключен')"; fi
+  if ! cmd_exists ufw; then ui_kv "UFW" "$(badge off 'не установлен')" 10
+  elif ufw_is_active; then ui_kv "UFW" "$(badge ok 'активен')" 10
+  else ui_kv "UFW" "$(badge warn 'установлен, выключен')" 10; fi
 
-  if ! cmd_exists nft; then printf '  %-10s %s\n' "nftables" "$(badge off 'не установлен')"
-  elif service_active nftables; then printf '  %-10s %s\n' "nftables" "$(badge ok 'активен')"
-  else printf '  %-10s %s\n' "nftables" "$(badge warn 'установлен, служба не запущена')"; fi
+  if ! cmd_exists nft; then ui_kv "nftables" "$(badge off 'не установлен')" 10
+  elif service_active nftables; then ui_kv "nftables" "$(badge ok 'активен')" 10
+  else ui_kv "nftables" "$(badge warn 'установлен, служба не запущена')" 10; fi
 
-  if ! cmd_exists fail2ban-client; then printf '  %-10s %s\n' "Fail2ban" "$(badge off 'не установлен')"
-  elif service_active fail2ban; then printf '  %-10s %s\n' "Fail2ban" "$(badge ok 'работает')"
-  else printf '  %-10s %s\n' "Fail2ban" "$(badge warn 'установлен, не запущен')"; fi
+  if ! cmd_exists fail2ban-client; then ui_kv "Fail2ban" "$(badge off 'не установлен')" 10
+  elif service_active fail2ban; then ui_kv "Fail2ban" "$(badge ok 'работает')" 10
+  else ui_kv "Fail2ban" "$(badge warn 'установлен, не запущен')" 10; fi
 
-  if ! cmd_exists docker; then printf '  %-10s %s\n' "Docker" "$(badge off 'не установлен')"
-  elif service_active docker; then printf '  %-10s %s\n' "Docker" "$(badge ok 'работает')"
-  else printf '  %-10s %s\n' "Docker" "$(badge warn 'установлен, не запущен')"; fi
+  if ! cmd_exists docker; then ui_kv "Docker" "$(badge off 'не установлен')" 10
+  elif service_active docker; then ui_kv "Docker" "$(badge ok 'работает')" 10
+  else ui_kv "Docker" "$(badge warn 'установлен, не запущен')" 10; fi
 
   local rs
   rs="$(remna_panel_state)"
-  printf '  %-10s %s\n' "Remnanode" "$(badge "${rs%%|*}" "${rs#*|}")"
+  ui_kv "Remnanode" "$(badge "${rs%%|*}" "${rs#*|}")" 10
 
-  if warp_detected; then printf '  %-10s %s\n' "WARP" "$(badge ok 'обнаружен')"
-  else printf '  %-10s %s\n' "WARP" "$(badge off 'не обнаружен')"; fi
+  if warp_detected; then ui_kv "WARP" "$(badge ok 'обнаружен')" 10
+  else ui_kv "WARP" "$(badge off 'не обнаружен')" 10; fi
 
   local cc swp lvl=ok
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
@@ -7480,16 +9371,16 @@ status_panel() {
   else
     txt+=" · автообновл. выкл"; lvl=warn
   fi
-  printf '  %-10s %s\n' "Tuning" "$(badge "$lvl" "$txt")"
+  ui_kv "Оптимизация" "$(badge "$lvl" "$txt")" 10
 }
 
 mod_overview() {
   header "9. Обзор системы"
-  printf '  %-10s %s\n' "Kernel" "$(uname -r)"
-  printf '  %-10s %s\n' "Uptime" "$(uptime -p 2>/dev/null | sed 's/^up //')"
-  printf '  %-10s %s\n' "IP" "$(hostname -I 2>/dev/null | awk '{print $1}')"
-  printf '  %-10s %s\n' "Memory" "$(free -h | awk '/^Mem:/ {print $3 " / " $2}')"
-  printf '  %-10s %s\n' "Disk /" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 ")"}')"
+  ui_kv "Ядро" "$(uname -r)" 10
+  ui_kv "Аптайм" "$(uptime -p 2>/dev/null | sed 's/^up //')" 10
+  ui_kv "IP-адрес" "$(hostname -I 2>/dev/null | awk '{print $1}')" 10
+  ui_kv "Память" "$(free -h | awk '/^Mem:/ {print $3 " / " $2}')" 10
+  ui_kv "Диск /" "$(df -h / | awk 'NR==2 {print $3 " / " $2 " (" $5 ")"}')" 10
   hr
   status_panel
   hr
@@ -7507,15 +9398,15 @@ main_menu() {
       hr
     fi
     if [[ -n $UPDATE_AVAILABLE ]]; then
-      printf '  %s▲ Доступна новая версия скрипта: %s → %s (пункт 12 → 1)%s\n' "$C_YELLOW" "$APP_VERSION" "$UPDATE_AVAILABLE" "$C_RESET"
+      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
       hr
     fi
-    menu_item d "Dashboard — состояние сервера"
-    menu_item s "Service Manager — службы systemd"
-    menu_item a "Security Audit — проверка безопасности"
+    menu_item d "Панель состояния сервера"
+    menu_item s "Управление службами systemd"
+    menu_item a "Аудит безопасности"
     menu_item n "NetBird — приватная сеть (VPN)"
-    menu_item m "Storage Analyzer — куда ушло место"
-    menu_item l "Log Analyzer — журналы и ошибки"
+    menu_item m "Анализ диска и хранилища"
+    menu_item l "Журналы и ошибки"
     echo
     menu_item 1 "Пользователи"
     menu_item 2 "SSH: root, ключи, порт"
@@ -7528,9 +9419,11 @@ main_menu() {
     menu_item 9 "Оптимизация и обслуживание"
     menu_item 10 "Мастер быстрой настройки"
     menu_item 11 "Обзор системы"
-    menu_item 12 "Сам скрипт (обновление, установка)"
+    menu_item 12 "Управление скриптом (установка, обновление)"
     menu_item 13 "Профили серверов"
     menu_item 14 "Диагностика сети (speedtest, ping)"
+    menu_item 15 "VPS Toolkit — расширенная диагностика"
+    menu_item 16 "VPS Doctor — поиск причин неисправностей"
     menu_item 0 "Выход"
     echo; read_choice
     case $CHOICE in
@@ -7554,6 +9447,8 @@ main_menu() {
       12) menu_self ;;
       13) menu_profiles ;;
       14) menu_net ;;
+      15) menu_toolkit ;;
+      16) menu_doctor ;;
       0|q|Q) echo; ok "Пока!"; exit 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
@@ -7563,10 +9458,13 @@ main_menu() {
 main() {
   case "${1:-}" in
     --install)  self_install; exit $? ;;
-    --update)   check_os; mod_update; exit 0 ;;
+    --update)   check_os; mod_update; exit $? ;;
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    --doctor)   os_pretty_init; doctor_cli "${2:-quick}"; exit $? ;;
+    "") ;;
+    *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac
   check_os
   log INFO "Запуск ${APP_NAME} ${APP_VERSION} (${SUDO_USER:-root})"

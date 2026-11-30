@@ -45,39 +45,111 @@ download() { # download URL DEST
 
 ssh_service_name() { if systemctl cat ssh.service >/dev/null 2>&1; then echo ssh; else echo sshd; fi; }
 
-sshd_effective() { # значение параметра sshd с учётом всех include-файлов
-  install -d -m 0755 /run/sshd 2>/dev/null
-  sshd -T 2>/dev/null | awk -v k="$1" '$1==k {print $2; exit}'
+sshd_snapshot() {
+  [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd 2>/dev/null || return 1
+  sshd -T 2>/dev/null
+}
+
+sshd_effective() { # optional per-render snapshot; mutations always read live
+  local data
+  if [[ ${2+x} ]]; then data=$2; else data="$(sshd_snapshot)" || return 1; fi
+  awk -v k="$1" '$1==k {print $2; exit}' <<<"$data"
 }
 
 detect_ssh_ports() {
-  install -d -m 0755 /run/sshd 2>/dev/null
-  local p
-  p="$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -un | tr '\n' ' ')"
-  p="${p% }"
-  echo "${p:-22}"
+  local output ports p
+  if [[ ${1+x} ]]; then output=$1; else output="$(sshd_snapshot)" || return 1; fi
+  ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
+  ports="$(trim "$ports")"
+  [[ -n $ports ]] || return 1
+  for p in $ports; do valid_port "$p" || return 1; done
+  printf '%s\n' "$ports"
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
-os_pretty_init() { # название ОС для заголовка (без вопросов)
-  if [[ -r /etc/os-release ]]; then OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"; fi
+os_read() { # parse trusted OS release without executing shell code
+  local file=${1:-/etc/os-release} key value
+  OS_ID=""; OS_VERSION=""; OS_CODENAME=""; OS_PRETTY="Linux"
+  [[ -r $file ]] || return 1
+  while IFS='=' read -r key value; do
+    if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:-1}; fi
+    case $key in
+      ID) OS_ID=$value ;;
+      VERSION_ID) OS_VERSION=$value ;;
+      VERSION_CODENAME) OS_CODENAME=$value ;;
+      PRETTY_NAME) OS_PRETTY=$value ;;
+    esac
+  done <"$file"
+}
+
+os_target() { # 0 established, 1 compatibility candidate, 2 other
+  case "$1:$2" in
+    ubuntu:22.04|ubuntu:24.04) return 0 ;;
+    ubuntu:26.04|debian:12|debian:13) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+os_apt_endpoint() {
+  case ${1:-$OS_ID} in
+    debian) printf '%s\n' 'Debian apt|https://deb.debian.org/debian/' ;;
+    ubuntu) printf '%s\n' 'Ubuntu apt|https://archive.ubuntu.com/ubuntu/' ;;
+    *) return 1 ;;
+  esac
+}
+
+os_pretty_init() { os_read /etc/os-release || true; }
+
+host_missing_commands() {
+  local tool
+  for tool in apt-get dpkg-query systemctl flock timeout ip ss awk sed grep find sort tar gzip df du; do
+    if ! cmd_exists "$tool"; then printf '%s\n' "$tool"; fi
+  done
   return 0
 }
 
-check_os() {
-  if [[ -r /etc/os-release ]]; then
-    OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"
-    local id; id="$(. /etc/os-release; echo "${ID:-}")"
-    if [[ $id != ubuntu ]]; then
-      warn "Скрипт рассчитан на Ubuntu, обнаружено: $OS_PRETTY."
-      confirm "Продолжить на свой риск?" N || exit 1
-    fi
+ensure_sudo() {
+  if ! cmd_exists sudo; then
+    info "sudo отсутствует — устанавливаю пакет sudo."
+    apt_install sudo || return 1
   fi
+  cmd_exists sudo && getent group sudo >/dev/null 2>&1 || {
+    err "sudo или группа sudo недоступны."; return 1
+  }
+}
+
+reboot_state() { # 0 required, 1 no marker on Ubuntu, 2 unknown
+  local marker=${1:-/var/run/reboot-required} distro=${2:-$OS_ID}
+  [[ ! -f $marker ]] || return 0
+  [[ $distro == ubuntu ]] && return 1
+  return 2
+}
+
+check_os() {
+  local support=0 missing
+  os_read /etc/os-release || true
+  os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
+  missing="$(host_missing_commands)"
+  if [[ -n $missing ]]; then
+    err "Отсутствуют обязательные системные команды: ${missing//$'\n'/, }"
+    hint "На минимальном образе установи недостающие базовые пакеты (iproute2, util-linux, coreutils и др.)."
+    exit 1
+  fi
+  case $support in
+    1) hint "$OS_PRETTY (${OS_CODENAME:-?}) — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    2) warn "Совместимость с $OS_PRETTY не подтверждена."
+       confirm "Продолжить на свой риск?" N || exit 1 ;;
+  esac
+}
+
+apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidates
+  awk '/^Inst / {all++; if ($0 ~ /-security([\/:,[:space:]]|$)/ || $0 ~ /Debian-Security:/) sec++}
+       END {print all+0,sec+0}'
 }
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }

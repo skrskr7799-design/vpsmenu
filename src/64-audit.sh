@@ -100,9 +100,11 @@ audit_grade() { # печатает «уровень|слово»
 # ── Источники данных (их можно подменить в тестах) ──────────────────────────
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
-  local out
-  out="$(apt-get -s upgrade 2>/dev/null | grep '^Inst')"
-  if [[ -z $out ]]; then echo 0; else grep -c -- '-security' <<<"$out"; fi
+  local out all security
+  out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  read -r all security < <(apt_security_stats <<<"$out")
+  [[ $all =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$security"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)
@@ -141,14 +143,16 @@ audit_docker_published() { # «контейнер порт/протокол» д
 audit_docker_inspect() { # «имя|privileged|монтирования|сеть» по запущенным контейнерам
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
   local ids
-  ids="$(timeout 8 docker ps -q 2>/dev/null)"
+  ids="$(timeout 8 docker ps -q 2>/dev/null)" || return 1
   [[ -n $ids ]] || return 0
   # shellcheck disable=SC2086
   timeout 10 docker inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{range .Mounts}}{{.Source}},{{end}}|{{.HostConfig.NetworkMode}}' $ids 2>/dev/null
 }
 
 audit_ufw_allows() { # audit_ufw_allows ПОРТ ПРОТОКОЛ — есть ли в UFW правило «разрешить всем» для порта
-  ufw_c status 2>/dev/null | sed 's/ (v6)//g' | awk -v port="$1" -v proto="$2" '
+  local rules
+  if [[ ${3+x} ]]; then rules=$3; else rules="$(ufw_c status 2>/dev/null)" || return 1; fi
+  sed 's/ (v6)//g' <<<"$rules" | awk -v port="$1" -v proto="$2" '
     {
       spec = $1
       if (spec == "Anywhere") next
@@ -242,21 +246,30 @@ audit_check_firewall() {
 }
 
 audit_check_netbird() {
-  local iface p public=0 via=0
+  local iface p public=0 via=0 unknown=0 rc detected
   local -a sshp=()
   nb_installed || return 0
   nb_collect
   nb_is_connected || return 0
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
+  if ! detected="$(detect_ssh_ports)" || [[ -z $detected || -z $iface ]]; then
+    audit_skip netbird_ssh firewall "SSH/NetBird: порты или интерфейс не определены"; return 0
+  fi
+  read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
-    if nb_ssh_public "$p"; then public=1; fi
-    if [[ -n $iface ]] && nb_ssh_rule_present "$p" "$iface"; then via=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    case $rc in 0) public=1 ;; 2) unknown=1 ;; esac
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    case $rc in 0) via=$((via+1)) ;; 2) unknown=1 ;; esac
   done
-  if (( ! public && via )); then
-    audit_ok netbird_ssh firewall "SSH доступен только через NetBird"
-  elif (( public )); then
-    audit_info netbird_ssh firewall "SSH открыт всему интернету, хотя NetBird подключён" "Закрой публичный SSH: NetBird → «SSH только через NetBird»"
+  if (( public )); then
+    audit_info netbird_ssh firewall "UFW не исключает публичный SSH при подключённом NetBird" "Проверь доступ и правила отдельно: NetBird → «SSH только через NetBird»"
+  elif (( unknown )); then
+    audit_skip netbird_ssh firewall "SSH/NetBird: состояние правил не подтверждено"
+  elif (( via == ${#sshp[@]} && via > 0 )); then
+    audit_ok netbird_ssh firewall "Правила NetBird найдены для всех SSH-портов; публичные правила не найдены"
+  else
+    audit_info netbird_ssh firewall "Правила NetBird найдены не для всех SSH-портов" "Проверь UFW и вход через отдельную сессию."
   fi
 }
 
@@ -305,45 +318,52 @@ audit_check_sudo() {
 }
 
 audit_check_ports() {
-  local proto port name sshp dp found=0
+  local proto port name sshp dp found=0 ufw_active=0 rules="" listeners
   sshp=" $(detect_ssh_ports) "
   dp=" $(audit_docker_published | awk '{print $2}' | tr '\n' ' ') "
+  if ufw_is_active; then
+    ufw_active=1
+    rules="$(ufw_c status 2>/dev/null)" || { audit_skip ports_ok ports "Не удалось получить правила UFW"; return 0; }
+  fi
+  listeners="$(audit_listen_list)" || { audit_skip ports_ok ports "Список слушающих портов недоступен"; return 0; }
   while read -r proto port name; do
     [[ -n $proto ]] || continue
     [[ $sshp == *" $port "* ]] && continue
     [[ $proto == udp && $port == 68 ]] && continue                      # DHCP-клиент
     [[ $dp == *" $port/$proto "* || $name == docker-proxy ]] && continue # порты Docker проверяются отдельно
     audit_port_expected "$port" "$proto" && continue
-    if ufw_is_active && ! audit_ufw_allows "$port" "$proto"; then continue; fi   # слушает, но закрыт UFW
+    if (( ufw_active )) && ! audit_ufw_allows "$port" "$proto" "$rules"; then continue; fi   # слушает, но закрыт UFW
     audit_issue "port:$port/$proto" ports medium "Порт $port/$proto ($name) доступен снаружи" "Закрой в UFW или отметь порт как ожидаемый (принять риск)" fn:menu_ufw
     found=1
-  done < <(audit_listen_list)
+  done <<<"$listeners"
   if (( ! found )); then audit_ok ports_ok ports "Лишних открытых портов нет"; fi
 }
 
 audit_check_docker() {
-  local name port clean=1
+  local name port clean=1 rows
   if ! cmd_exists docker || ! service_active docker; then
     audit_skip docker_ports docker "Docker не запущен — проверка портов пропущена"; return 0
   fi
+  rows="$(audit_docker_published)" || { audit_skip docker_ports docker "Docker: список портов недоступен"; return 0; }
   while read -r name port; do
     [[ -n $name ]] || continue
     audit_port_expected "${port%/*}" "${port#*/}" && continue
     audit_issue "dport:$port" docker medium "Docker: порт $port ($name) опубликован наружу" "UFW порты Docker НЕ закрывает. В compose укажи 127.0.0.1:ПОРТ:ПОРТ или отметь порт как ожидаемый." none
     clean=0
-  done < <(audit_docker_published)
+  done <<<"$rows"
   if (( clean )); then audit_ok docker_ports docker "Docker не публикует лишних портов наружу"; fi
 }
 
 audit_check_docker_deep() {
-  local name priv mounts privl="" sockl="" members
+  local name priv mounts privl="" sockl="" members rows
   if ! cmd_exists docker || ! service_active docker; then return 0; fi
+  rows="$(audit_docker_inspect)" || { audit_skip docker_privileged docker "Docker inspect недоступен"; audit_skip docker_sock docker "Docker inspect недоступен"; return 0; }
   while IFS='|' read -r name priv mounts _; do
     name=${name#/}
     [[ -n $name ]] || continue
     if [[ $priv == true ]]; then privl+="$name "; fi
     if [[ $mounts == *docker.sock* ]]; then sockl+="$name "; fi
-  done < <(audit_docker_inspect)
+  done <<<"$rows"
   if [[ -n $privl ]]; then
     audit_issue docker_privileged docker medium "Docker: привилегированные контейнеры: ${privl% }" "privileged даёт контейнеру почти полный доступ к хосту. Используй точечные capabilities." none
   else
@@ -354,8 +374,8 @@ audit_check_docker_deep() {
   else
     audit_ok docker_sock docker "Docker: docker.sock в контейнеры не монтируется"
   fi
-  if audit_listen_list | awk '($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
-    audit_issue docker_tcp docker critical "Docker API слушает TCP (2375/2376) на всех интерфейсах" "Это root-доступ для всего интернета. Отключи tcp в daemon.json / docker.service." none
+  if audit_listen_list | awk '$1 == "tcp" && ($2 == 2375 || $2 == 2376) {f = 1} END {exit f ? 0 : 1}'; then
+    audit_issue docker_tcp docker high "Обнаружен слушающий TCP-порт 2375/2376" "Проверь процесс, адрес привязки, TLS и правила firewall. Незащищённый Docker API даёт root-доступ." none
   fi
   members="$(getent group docker 2>/dev/null | cut -d: -f4 | tr ',' ' ')"
   if [[ -n ${members// /} ]]; then audit_info docker_group docker "В группе docker: ${members% } (это равно root-доступу)"; fi
@@ -377,15 +397,18 @@ audit_check_updates() {
 audit_check_reboot() {
   if [[ -f $AUDIT_REBOOT_FLAG ]]; then
     audit_issue reboot system low "Нужна перезагрузка (обновлены ядро или библиотеки)" "Перезагрузи сервер в удобное время" fn:reboot_prompt
+  elif [[ $OS_ID == debian ]]; then
+    audit_skip reboot system "Маркер перезагрузки отсутствует; на Debian это не подтверждает актуальность ядра"
   else
-    audit_ok reboot system "Перезагрузка не требуется"
+    audit_ok reboot system "Маркер необходимости перезагрузки отсутствует"
   fi
 }
 
 audit_check_services() {
-  local n
+  local n rows
   if ! cmd_exists systemctl; then audit_skip services_failed system "systemd недоступен"; return 0; fi
-  n="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
+  rows="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null)" || { audit_skip services_failed system "Состояние systemd недоступно"; return 0; }
+  n="$(awk 'NF {n++} END {print n+0}' <<<"$rows")"
   if (( n == 0 )); then
     audit_ok services_failed system "Упавших служб нет"
   else
@@ -551,7 +574,7 @@ audit_last_line() { # печатает «уровень|текст» про по
 
 # ── Отчёт ───────────────────────────────────────────────────────────────────
 audit_report() { # печатает находки по категориям (без очистки экрана)
-  local i last="" mark col tw pen txt
+  local i last="" mark col tw pen txt adaptive=${1:-0}
   tw=$(( UI_W - 14 ))
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
@@ -569,29 +592,51 @@ audit_report() { # печатает находки по категориям (б
         else mark="[WARN]"; col=$C_YELLOW; pen="-${AUD_PEN[$i]}"; fi
         ;;
     esac
-    txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
-    printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    if (( adaptive )); then
+      txt="${AUD_TITLE[$i]}"
+      [[ -z $pen ]] || txt+=" · $pen"
+      ui_wrap "  $col$mark$C_RESET " "$txt" "    "
+    else
+      txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
+      printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    fi
     if [[ ${AUD_STATUS[$i]} == issue && ${AUD_ACC[$i]} == 0 && -n ${AUD_HINT[$i]} ]] || [[ ${AUD_STATUS[$i]} == info && -n ${AUD_HINT[$i]} ]]; then
-      printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      if (( adaptive )); then
+        ui_wrap "    → " "$C_DIM${AUD_HINT[$i]}$C_RESET" "      "
+      else
+        printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      fi
     fi
   done
 }
 
 audit_summary() {
-  local g lvl word col
+  local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
   ui_section "Итог"
+  if (( adaptive )); then
+    ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
+    bw=$((UI_W-4)); (( bw<=20 )) || bw=20
+    printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
+    ui_kv "Критичные" "${AUD_N[critical]}" 10
+    ui_kv "Высокие" "${AUD_N[high]}" 10
+    ui_kv "Средние" "${AUD_N[medium]}" 10
+    ui_kv "Низкие" "${AUD_N[low]}" 10
+    ui_kv "Принято" "${AUD_N[accepted]}" 10
+    ui_kv "Пройдено" "${AUD_N[ok]}" 10
+    return 0
+  fi
   printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
 }
 
 audit_show() { # экран с отчётом
-  local title="Quick Scan"
-  if [[ $AUD_MODE == full ]]; then title="Full Scan"; fi
+  local title="Быстрая проверка"
+  if [[ $AUD_MODE == full ]]; then title="Полная проверка"; fi
   header "$title"
-  { audit_report; audit_summary; } | show_paged
+  { audit_report 1; audit_summary 1; } | show_paged
 }
 
 audit_save_report() { # сохраняет отчёт в текстовый файл (только для root)
@@ -600,7 +645,7 @@ audit_save_report() { # сохраняет отчёт в текстовый фа
   f="$BACKUP_DIR/audit-${AUD_MODE}-$(date +%Y%m%d-%H%M%S).txt"
   (
     C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
-    printf 'Security Audit (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
+    printf 'Аудит безопасности (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
     audit_report
     audit_summary
   ) >"$f"
@@ -630,8 +675,9 @@ audit_run_fix() { # audit_run_fix СПЕЦИФИКАЦИЯ — fn:ИМЯ | chmod
       rest=${spec#chmod:}; mode=${rest%%:*}; path=${rest#*:}
       header "Права доступа"
       info "$path: сейчас $(audit_mode "$path"), нужно $mode"
+      if [[ -L $path || ! -e $path ]]; then err "Файл отсутствует или является символьной ссылкой."; pause; return 1; fi
       if confirm "Выставить права $mode на $path?" Y; then
-        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; fi
+        if chmod "$mode" "$path"; then ok "Готово: $(audit_mode "$path")"; else err "Не удалось изменить права."; pause; return 1; fi
       fi
       pause
       ;;
@@ -789,14 +835,14 @@ audit_session() { # audit_session quick|full — отчёт с действия�
   local mode=$1 rescan=1
   while true; do
     if (( rescan )); then
-      header "$([[ $mode == full ]] && echo "Full Scan" || echo "Quick Scan")"
+      header "$([[ $mode == full ]] && echo "Полная проверка" || echo "Быстрая проверка")"
       audit_scan "$mode"
     fi
     rescan=0
     audit_show
     menu_item 1 "Исправить найденное / принять риск"
     menu_item r "Перепроверить"
-    menu_item m "Режим: $([[ $mode == full ]] && echo "переключить на Quick" || echo "переключить на Full")"
+    menu_item m "Режим: $([[ $mode == full ]] && echo "переключить на быструю" || echo "переключить на полную")"
     menu_item s "Сохранить отчёт в файл"
     menu_item h "Как считается оценка"
     menu_item 0 "Назад"
@@ -816,11 +862,11 @@ audit_session() { # audit_session quick|full — отчёт с действия�
 menu_audit() {
   local last
   while true; do
-    header "Security Audit"
+    header "Аудит безопасности"
     last="$(audit_last_line)"
     if [[ -n $last ]]; then ui_kv "Последний" "$(badge "${last%%|*}" "${last#*|}")" 10; echo; fi
-    menu_item 1 "Quick Scan — основные проверки за пару секунд"
-    menu_item 2 "Full Scan — SSH, файрвол, пользователи, права, Docker, обновления, сеть"
+    menu_item 1 "Быстрая проверка — основные проверки за пару секунд"
+    menu_item 2 "Полная проверка — SSH, файрвол, пользователи, права, Docker, обновления, сеть"
     menu_item 3 "Исключения (ожидаемые порты, принятые риски)"
     menu_item 4 "Как считается оценка"
     menu_item 0 "Назад"

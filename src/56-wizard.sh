@@ -25,22 +25,39 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0 user_failed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
     fn=${entry##*|}
     header "Мастер: шаг $i из $total"
-    printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
+    ui_wrap "  " "$C_BOLD$title$C_RESET" "    "
+    echo
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
-      s|ы) continue ;;
+      s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
-    "$fn"
+    if (( user_failed )) && [[ $fn == mod_ssh_disable_root || $fn == mod_ssh_keys_only ]]; then
+      warn "Шаг пропущен: настройка администратора не завершилась успешно."
+      skipped=$((skipped + 1)); continue
+    fi
+    if "$fn"; then
+      completed=$((completed + 1))
+    else
+      failed=$((failed + 1))
+      [[ $fn != mod_user_create ]] || user_failed=1
+      warn "Шаг завершился ошибкой."
+      confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
+    fi
   done
   header "Мастер быстрой настройки"
-  ok "Все шаги пройдены."
+  ui_section "Результат"
+  ui_kv "Без ошибок" "$completed" 12
+  ui_kv "Ошибки" "$failed" 12
+  ui_kv "Пропущено" "$skipped" 12
+  if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause
+  (( failed == 0 ))
 }

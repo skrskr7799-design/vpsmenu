@@ -13,7 +13,7 @@ speedtest_install() {
     ok "Speedtest уже установлен: $(command -v "$b") ($("$b" --version 2>&1 | head -n 1))"
     return 0
   fi
-  info "speedtest-cli не найден — устанавливаю из репозитория Ubuntu."
+  info "speedtest-cli не найден — устанавливаю из репозитория APT."
   apt_install speedtest-cli || return 1
   if cmd_exists speedtest-cli; then
     ok "Установлен: $(speedtest-cli --version 2>&1 | head -n 1)"
@@ -65,17 +65,17 @@ mod_net_ping() {
   header "Задержка до серверов"
   if ! cmd_exists ping; then apt_install iputils-ping || { pause; return 1; }; fi
   local t out loss avg
-  printf '  %-14s %-14s %s\n' "Host" "Loss" "Avg"
+  ui_section "Задержка и потери"
   for t in 1.1.1.1 8.8.8.8 ya.ru github.com; do
     out="$(ping -c 4 -W 2 -q "$t" 2>&1)"
     loss="$(grep -oE '[0-9]+(\.[0-9]+)?% packet loss' <<<"$out" | head -n 1 | awk '{print $1}')"
     avg="$(awk -F'/' '/^rtt|^round-trip/ {print $5}' <<<"$out")"
     if [[ -z $loss ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}недоступен или не резолвится${C_RESET}"
+      ui_kv "$t" "$(badge bad 'недоступен или не резолвится')" 14
     elif [[ $loss == 100% ]]; then
-      printf '  %-14s %s\n' "$t" "${C_RED}100% потерь (ICMP может быть закрыт)${C_RESET}"
+      ui_kv "$t" "$(badge bad '100% потерь (ICMP может быть закрыт)')" 14
     else
-      printf '  %-14s %-14s %s\n' "$t" "$loss" "${avg:-?} мс"
+      ui_kv "$t" "Потери $loss · среднее ${avg:-?} мс" 14
     fi
   done
   pause
@@ -84,14 +84,16 @@ mod_net_ping() {
 mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
-  local entry label url code t res
+  local entry label url code t res apt_endpoint
+  apt_endpoint="$(os_apt_endpoint "$OS_ID")" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \
     "Docker Hub|https://registry-1.docker.io/v2/" \
     "get.docker.com|https://get.docker.com" \
     "GHCR|https://ghcr.io/v2/" \
-    "Ubuntu apt|http://archive.ubuntu.com"; do
+    "$apt_endpoint"; do
+    [[ -n $entry ]] || continue
     label=${entry%%|*}
     url=${entry##*|}
     res="$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$url" 2>/dev/null)"
@@ -99,8 +101,8 @@ mod_net_reach() {
     t=${res##* }
     t="${t%"${t#*.??}"}"
     case $code in
-      2??|3??|401|403) printf '  %s %-15s HTTP %s · %s с\n' "${C_GREEN}●${C_RESET}" "$label" "$code" "$t" ;;
-      *)               printf '  %s %-15s %s\n' "${C_RED}●${C_RESET}" "$label" "недоступен (код ${code:-000})" ;;
+      2??|3??|401|403) ui_kv "$label" "$(badge ok "HTTP $code · $t с")" 15 ;;
+      *)               ui_kv "$label" "$(badge bad "недоступен (код ${code:-000})")" 15 ;;
     esac
   done
   echo
@@ -120,8 +122,8 @@ mod_net_ip() {
     ip6="$(curl -6 -fsS --max-time 6 "$u" 2>/dev/null)" && [[ -n $ip6 ]] && break
     ip6=""
   done
-  printf '  %-6s %s\n' "IPv4" "${ip4:-не определён}"
-  printf '  %-6s %s\n' "IPv6" "${ip6:-нет или не определён}"
+  ui_kv "IPv4" "${ip4:-не определён}"
+  ui_kv "IPv6" "${ip6:-нет или не определён}"
   info "Локальные адреса: $(hostname -I 2>/dev/null)"
   pause
 }

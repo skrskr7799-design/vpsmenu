@@ -50,58 +50,64 @@ ipv6_ufw_ipv6() { # yes|no|? — поддержка IPv6 в UFW
 ipv6_status_lines() {
   local ufw a
   if ipv6_is_disabled; then
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge ok 'выключен (sysctl)')"
+    ui_kv "IPv6 ядро" "$(badge ok 'выключен (sysctl)')" 14
   else
-    printf '  %-14s %s\n' "IPv6 ядро" "$(badge warn 'включён в ядре')"
+    ui_kv "IPv6 ядро" "$(badge warn 'включён в ядре')" 14
   fi
   if ipv6_has_public; then
-    printf '  %-14s %s\n' "Публичный IP" "$(badge ok 'адрес обнаружен')"
+    ui_kv "Публичный IP" "$(badge ok 'адрес обнаружен')" 14
     while read -r a; do
-      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && printf '                 %s\n' "$a"
+      [[ $a =~ ^[23][0-9a-fA-F]{0,3}: ]] && ui_wrap "    " "$a" "    "
     done < <(ipv6_addrs)
   else
-    printf '  %-14s %s\n' "Публичный IP" "$(badge warn 'не обнаружен')"
+    ui_kv "Публичный IP" "$(badge warn 'не обнаружен')" 14
   fi
   if ipv6_has_default_route; then
-    printf '  %-14s %s\n' "Маршрут" "$(badge ok 'IPv6 default route есть')"
+    ui_kv "Маршрут" "$(badge ok 'IPv6 default route есть')" 14
   else
-    printf '  %-14s %s\n' "Маршрут" "$(badge warn 'IPv6 default route нет')"
+    ui_kv "Маршрут" "$(badge warn 'IPv6 default route нет')" 14
   fi
-  printf '  %-14s %s\n' "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}"
+  ui_kv "Интернет" "${C_DIM}не проверялся — нажми «Проверить связь»${C_RESET}" 14
   if [[ -f $IPV6_SYSCTL ]]; then
-    printf '  %-14s %s\n' "Файл" "$IPV6_SYSCTL"
+    ui_kv "Файл" "$IPV6_SYSCTL" 14
   else
-    printf '  %-14s %s\n' "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}"
+    ui_kv "Файл" "${C_DIM}нет (настройка не через vpsmenu)${C_RESET}" 14
   fi
   ufw="$(ipv6_ufw_ipv6)"
   case $ufw in
-    yes) printf '  %-14s %s\n' "UFW IPv6" "$(badge ok 'IPV6=yes')" ;;
-    no)  printf '  %-14s %s\n' "UFW IPv6" "$(badge warn 'IPV6=no')" ;;
-    *)   printf '  %-14s %s\n' "UFW IPv6" "${C_DIM}не определён${C_RESET}" ;;
+    yes) ui_kv "UFW IPv6" "$(badge ok 'IPV6=yes')" 14 ;;
+    no)  ui_kv "UFW IPv6" "$(badge warn 'IPV6=no')" 14 ;;
+    *)   ui_kv "UFW IPv6" "${C_DIM}не определён${C_RESET}" 14 ;;
   esac
 }
 
 ipv6_disable_apply() {
-  local virt old_all old_default
+  local virt old_all old_default bak=""
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — sysctl IPv6 в контейнере может не применяться."
   fi
-  if ipv6_is_disabled && [[ -f $IPV6_SYSCTL ]]; then
+  if ipv6_is_disabled && [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" == 1 && -f $IPV6_SYSCTL ]]; then
     ok "IPv6 уже выключен через $IPV6_SYSCTL."
     return 0
   fi
   old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
   old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
-  printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
-    "$APP_NAME" >"$IPV6_SYSCTL"
-  if ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled; then
-    rm -f "$IPV6_SYSCTL"
-    [[ $old_all =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" >/dev/null 2>&1 || true
-    [[ $old_default =~ ^[01]$ ]] && sysctl -w "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || true
-    err "Не удалось отключить IPv6. Настройка отменена, исходные значения восстановлены."
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
+  if [[ -f $IPV6_SYSCTL ]]; then
+    bak="$(mktemp)" || return 1
+    cp -a "$IPV6_SYSCTL" "$bak" || { rm -f "$bak"; return 1; }
+  fi
+  if ! printf '# Создано %s — отключение IPv6\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+    "$APP_NAME" >"$IPV6_SYSCTL" ||
+     ! sysctl -p "$IPV6_SYSCTL" >/dev/null 2>&1 || ! ipv6_is_disabled ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 1 ]]; then
+    if [[ -n $bak ]]; then cp -a "$bak" "$IPV6_SYSCTL" && rm -f "$bak" || warn "Не удалось восстановить файл IPv6: $bak"; else rm -f "$IPV6_SYSCTL" || warn "Не удалось удалить новый файл IPv6."; fi
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Не удалось восстановить исходные sysctl."
+    err "Не удалось отключить IPv6. Выполнена попытка отката."
     return 1
   fi
+  [[ -z $bak ]] || rm -f "$bak"
   ok "IPv6 выключен (net.ipv6.conf.all.disable_ipv6=1)."
   if ipv6_has_global; then
     warn "Глобальные IPv6-адреса ещё видны — полный эффект после перезагрузки."
@@ -111,7 +117,10 @@ ipv6_disable_apply() {
 }
 
 ipv6_enable_apply() {
-  local ufw_state
+  local ufw_state old_all old_default
+  old_all="$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)"
+  old_default="$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)"
+  if [[ ! $old_all =~ ^[01]$ || ! $old_default =~ ^[01]$ ]]; then err "Исходное состояние IPv6 неизвестно."; return 1; fi
   if cmd_exists ufw && ufw_is_active; then
     ufw_state="$(ipv6_ufw_ipv6)"
     if [[ $ufw_state != yes ]]; then
@@ -120,13 +129,15 @@ ipv6_enable_apply() {
       return 1
     fi
   fi
-  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1; then
+  if ! sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 ||
+     [[ "$(ipv6_sysctl_val net.ipv6.conf.all.disable_ipv6)" != 0 || "$(ipv6_sysctl_val net.ipv6.conf.default.disable_ipv6)" != 0 ]]; then
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
     warn "Не удалось выставить sysctl в 0 (возможно, права или контейнер). Файл постоянной настройки не изменён."
     return 1
   fi
   if [[ -f $IPV6_SYSCTL ]]; then
     if ! rm -f "$IPV6_SYSCTL"; then
-      sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+      sysctl -w "net.ipv6.conf.all.disable_ipv6=$old_all" "net.ipv6.conf.default.disable_ipv6=$old_default" >/dev/null 2>&1 || warn "Откат sysctl не подтверждён."
       err "Не удалось удалить $IPV6_SYSCTL. Исходное состояние восстановления предпринято."
       return 1
     fi

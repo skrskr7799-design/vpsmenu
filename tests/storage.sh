@@ -113,7 +113,7 @@ eq "linux-headers-5.15.0-91 linux-image-5.15.0-91-generic" "$(st_old_kernels | c
 mkdir -p "$TMP/snaps"; mk "$TMP/snaps/core20_2105.snap" 1024
 snap() { printf 'Name Version Rev Tracking Publisher Notes\ncore20 20231123 2105 latest/stable canonical** base,disabled\ncore20 20231218 2182 latest/stable canonical** base\nlxd 5.0 29351 5.0/stable canonical** disabled\n'; }
 eq "core20 lxd" "$(st_snap_old_list | cut -f2 | paste -sd' ')" "snap: отключённые ревизии"
-eq "1024" "$(st_snap_old_list | head -n 1 | cut -f1)" "размер snap ревизии из файла"
+eq "1024" "$(st_snap_old_list | awk -F'\t' 'NR == 1 {print $1}')" "размер snap ревизии из файла"
 
 # дампы: только старше порога
 mkdir -p "$TMP/crash1" "$TMP/crash2"; mk "$TMP/crash1/old.crash" 100; mk "$TMP/crash2/new.core" 100; old "$TMP/crash1/old.crash"
