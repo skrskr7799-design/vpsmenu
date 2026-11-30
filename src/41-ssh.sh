@@ -75,7 +75,7 @@ mod_ssh_disable_root() {
     ssh_rollback "$bak"; pause; return 1
   fi
 
-  # Начиная с Ubuntu 22.04 файлы из sshd_config.d читаются раньше основного и побеждают (first match wins)
+  # При Include в начале sshd_config drop-in может иметь приоритет (first match wins).
   if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
     warn "Значение перекрыто файлом из sshd_config.d — создаю свой drop-in с приоритетом."
     printf '# Создано %s\nPermitRootLogin no\n' "$APP_NAME" >"$SSH_DROPIN"
@@ -268,7 +268,7 @@ mod_ssh_keys_only() {
   header "SSH: вход только по ключам"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   install -d -m 0755 /run/sshd 2>/dev/null
   local cur
@@ -348,7 +348,7 @@ mod_ssh_port_add() {
   header "SSH: добавить новый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur new
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
@@ -425,7 +425,7 @@ mod_ssh_port_close_old() {
   header "SSH: закрыть старый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }

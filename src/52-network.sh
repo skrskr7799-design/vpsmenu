@@ -13,7 +13,7 @@ speedtest_install() {
     ok "Speedtest уже установлен: $(command -v "$b") ($("$b" --version 2>&1 | head -n 1))"
     return 0
   fi
-  info "speedtest-cli не найден — устанавливаю из репозитория Ubuntu."
+  info "speedtest-cli не найден — устанавливаю из репозитория APT."
   apt_install speedtest-cli || return 1
   if cmd_exists speedtest-cli; then
     ok "Установлен: $(speedtest-cli --version 2>&1 | head -n 1)"
@@ -84,14 +84,16 @@ mod_net_ping() {
 mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
-  local entry label url code t res
+  local entry label url code t res apt_endpoint
+  apt_endpoint="$(os_apt_endpoint)" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \
     "Docker Hub|https://registry-1.docker.io/v2/" \
     "get.docker.com|https://get.docker.com" \
     "GHCR|https://ghcr.io/v2/" \
-    "Ubuntu apt|http://archive.ubuntu.com"; do
+    "$apt_endpoint"; do
+    [[ -n $entry ]] || continue
     label=${entry%%|*}
     url=${entry##*|}
     res="$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$url" 2>/dev/null)"

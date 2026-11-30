@@ -180,14 +180,8 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get && out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
-    out="$(grep '^Inst' <<<"$out")"
-    if [[ -z $out ]]; then
-      DASH_UPD_ALL=0; DASH_UPD_SEC=0
-    else
-      DASH_UPD_ALL="$(wc -l <<<"$out")"
-      DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
-    fi
+  if cmd_exists apt-get && out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
+    read -r DASH_UPD_ALL DASH_UPD_SEC < <(apt_security_stats <<<"$out")
   fi
   if logtxt="$(timeout -k 1 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
     if [[ -n $logtxt ]]; then

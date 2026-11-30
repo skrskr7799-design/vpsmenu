@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Compatibility groundwork: Debian 12/13 and Ubuntu 26.04 detection, APT diagnostics, Fail2ban journal startup and cross-distribution test matrix.
+
 - Performance: batched SSH logs, shared log collection deadline, improved cold benchmark and diagnostic timeouts.
 
 - Performance: batch log parsing and grouping, reuse storage snapshots, avoid repeated pagination counts and add synthetic grouping benchmark.

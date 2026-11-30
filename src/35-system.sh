@@ -68,25 +68,61 @@ detect_ssh_ports() {
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
-os_pretty_init() { # название ОС для заголовка (без вопросов)
-  if [[ -r /etc/os-release ]]; then OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"; fi
-  return 0
+os_read() { # parse trusted OS release without executing shell code
+  local file=${1:-/etc/os-release} key value
+  OS_ID=""; OS_VERSION=""; OS_CODENAME=""; OS_PRETTY="Linux"
+  [[ -r $file ]] || return 1
+  while IFS='=' read -r key value; do
+    if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:-1}; fi
+    case $key in
+      ID) OS_ID=$value ;;
+      VERSION_ID) OS_VERSION=$value ;;
+      VERSION_CODENAME) OS_CODENAME=$value ;;
+      PRETTY_NAME) OS_PRETTY=$value ;;
+    esac
+  done <"$file"
 }
 
+os_target() { # 0 established, 1 compatibility candidate, 2 other
+  case "$1:$2" in
+    ubuntu:22.04|ubuntu:24.04) return 0 ;;
+    ubuntu:26.04|debian:12|debian:13) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+os_apt_endpoint() {
+  case ${1:-$OS_ID} in
+    debian) printf '%s\n' 'Debian apt|https://deb.debian.org/debian/' ;;
+    ubuntu) printf '%s\n' 'Ubuntu apt|https://archive.ubuntu.com/ubuntu/' ;;
+    *) return 1 ;;
+  esac
+}
+
+os_pretty_init() { os_read || true; }
+
 check_os() {
-  if [[ -r /etc/os-release ]]; then
-    local id meta
-    meta="$(. /etc/os-release; printf '%s\n%s' "${ID:-}" "${PRETTY_NAME:-Linux}")"
-    id=${meta%%$'\n'*}; OS_PRETTY=${meta#*$'\n'}
-    if [[ $id != ubuntu ]]; then
-      warn "Скрипт рассчитан на Ubuntu, обнаружено: $OS_PRETTY."
-      confirm "Продолжить на свой риск?" N || exit 1
-    fi
-  fi
+  local support=0
+  os_read || true
+  os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
+  if ! cmd_exists apt-get || ! cmd_exists dpkg-query; then
+    err "Для системных операций требуются APT и dpkg."
+    exit 1
+  fi
+  case $support in
+    1) hint "$OS_PRETTY — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    2) warn "Совместимость с $OS_PRETTY не подтверждена."
+       confirm "Продолжить на свой риск?" N || exit 1 ;;
+  esac
+}
+
+apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidates
+  awk '/^Inst / {all++; if ($0 ~ /-security([\/:,[:space:]]|$)/ || $0 ~ /Debian-Security:/) sec++}
+       END {print all+0,sec+0}'
 }
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }

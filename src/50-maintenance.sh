@@ -298,9 +298,11 @@ autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
     ok "Автообновления уже включены."
   else
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f"
-    ok "Автообновления включены (ставятся только обновления безопасности Ubuntu)."
+    ok "Автообновления включены. Набор обновлений определяется настройками Allowed-Origins/Origins-Pattern."
   fi
-  systemctl enable --now unattended-upgrades >/dev/null 2>&1
+  if ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
+    err "Не удалось включить таймеры APT."; return 1
+  fi
   if [[ $reboot == 1 ]]; then
     printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf"
     ok "Автоперезагрузка включена (04:00)."

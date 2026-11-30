@@ -41,6 +41,9 @@ RAW_BASE="${VPSMENU_RAW_BASE:-https://raw.githubusercontent.com}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
 OS_PRETTY="Linux"
+OS_ID=""
+OS_VERSION=""
+OS_CODENAME=""
 ASK_RESULT=""
 CHOICE=""
 APT_UPDATED=0

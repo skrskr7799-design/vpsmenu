@@ -30,3 +30,26 @@ jobs:
 
       - name: Read-only performance smoke benchmark
         run: bash tests/benchmark.sh ./vpsmenu.sh 1
+
+  distro-compatibility:
+    name: Compatibility (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "debian:13", "ubuntu:26.04"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated distribution tests
+        env:
+          DISTRO_IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e LC_ALL=C.UTF-8 \
+            -v "$PWD:/src:ro" "$DISTRO_IMAGE" bash -ec '
+              apt-get update -q
+              apt-get install -y --no-install-recommends bash coreutils diffutils findutils grep sed gawk util-linux tar gzip procps iproute2 python3 systemd ca-certificates
+              cp -a /src /tmp/vpsmenu
+              cd /tmp/vpsmenu
+              bash build.sh --check
+              bash tests/run.sh
+            '

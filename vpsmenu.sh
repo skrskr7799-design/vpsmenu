@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 #  vpsmenu — интерактивное меню первичной настройки и обслуживания VPS
-#  Целевая система: Ubuntu 22.04 / 24.04. Запуск от root или через sudo.
+#  Целевые системы: Ubuntu 22.04/24.04/26.04, Debian 12/13 (новые ОС — проверка совместимости).
 #
 #  Первый запуск:  sudo bash vpsmenu.sh   (предложит установить скрипт как команду)
 #  Дальше:         vpsmenu                (сам запросит sudo)
@@ -62,6 +62,9 @@ RAW_BASE="${VPSMENU_RAW_BASE:-https://raw.githubusercontent.com}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
 OS_PRETTY="Linux"
+OS_ID=""
+OS_VERSION=""
+OS_CODENAME=""
 ASK_RESULT=""
 CHOICE=""
 APT_UPDATED=0
@@ -73,7 +76,7 @@ UPDATE_AVAILABLE=""
 
 usage() {
   cat <<EOF
-${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
+${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
 
 Использование:
   ${APP_NAME}              запустить меню
@@ -97,7 +100,7 @@ if [[ -z ${VPSMENU_SOURCE_ONLY:-} && $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1 && [[ -f $SELF ]]; then
     exec sudo -- bash "$SELF" "$@"
   fi
-  echo "Нужны права root. Запусти через sudo: sudo bash vpsmenu.sh" >&2
+  echo "Нужны права root. Используй sudo bash vpsmenu.sh или войди под root (su -)." >&2
   exit 1
 fi
 
@@ -557,25 +560,61 @@ detect_ssh_ports() {
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
-os_pretty_init() { # название ОС для заголовка (без вопросов)
-  if [[ -r /etc/os-release ]]; then OS_PRETTY="$(. /etc/os-release; echo "${PRETTY_NAME:-Linux}")"; fi
-  return 0
+os_read() { # parse trusted OS release without executing shell code
+  local file=${1:-/etc/os-release} key value
+  OS_ID=""; OS_VERSION=""; OS_CODENAME=""; OS_PRETTY="Linux"
+  [[ -r $file ]] || return 1
+  while IFS='=' read -r key value; do
+    if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:-1}; fi
+    case $key in
+      ID) OS_ID=$value ;;
+      VERSION_ID) OS_VERSION=$value ;;
+      VERSION_CODENAME) OS_CODENAME=$value ;;
+      PRETTY_NAME) OS_PRETTY=$value ;;
+    esac
+  done <"$file"
 }
 
+os_target() { # 0 established, 1 compatibility candidate, 2 other
+  case "$1:$2" in
+    ubuntu:22.04|ubuntu:24.04) return 0 ;;
+    ubuntu:26.04|debian:12|debian:13) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+os_apt_endpoint() {
+  case ${1:-$OS_ID} in
+    debian) printf '%s\n' 'Debian apt|https://deb.debian.org/debian/' ;;
+    ubuntu) printf '%s\n' 'Ubuntu apt|https://archive.ubuntu.com/ubuntu/' ;;
+    *) return 1 ;;
+  esac
+}
+
+os_pretty_init() { os_read || true; }
+
 check_os() {
-  if [[ -r /etc/os-release ]]; then
-    local id meta
-    meta="$(. /etc/os-release; printf '%s\n%s' "${ID:-}" "${PRETTY_NAME:-Linux}")"
-    id=${meta%%$'\n'*}; OS_PRETTY=${meta#*$'\n'}
-    if [[ $id != ubuntu ]]; then
-      warn "Скрипт рассчитан на Ubuntu, обнаружено: $OS_PRETTY."
-      confirm "Продолжить на свой риск?" N || exit 1
-    fi
-  fi
+  local support=0
+  os_read || true
+  os_target "$OS_ID" "$OS_VERSION" || support=$?
   if [[ ! -d /run/systemd/system ]]; then
     err "Не найден systemd — скрипт без него не работает."
     exit 1
   fi
+  if ! cmd_exists apt-get || ! cmd_exists dpkg-query; then
+    err "Для системных операций требуются APT и dpkg."
+    exit 1
+  fi
+  case $support in
+    1) hint "$OS_PRETTY — новая целевая ОС; интеграционные проверки ещё не завершены." ;;
+    2) warn "Совместимость с $OS_PRETTY не подтверждена."
+       confirm "Продолжить на свой риск?" N || exit 1 ;;
+  esac
+}
+
+apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidates
+  awk '/^Inst / {all++; if ($0 ~ /-security([\/:,[:space:]]|$)/ || $0 ~ /Debian-Security:/) sec++}
+       END {print all+0,sec+0}'
 }
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }
@@ -1313,7 +1352,7 @@ mod_ssh_disable_root() {
     ssh_rollback "$bak"; pause; return 1
   fi
 
-  # Начиная с Ubuntu 22.04 файлы из sshd_config.d читаются раньше основного и побеждают (first match wins)
+  # При Include в начале sshd_config drop-in может иметь приоритет (first match wins).
   if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
     warn "Значение перекрыто файлом из sshd_config.d — создаю свой drop-in с приоритетом."
     printf '# Создано %s\nPermitRootLogin no\n' "$APP_NAME" >"$SSH_DROPIN"
@@ -1506,7 +1545,7 @@ mod_ssh_keys_only() {
   header "SSH: вход только по ключам"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   install -d -m 0755 /run/sshd 2>/dev/null
   local cur
@@ -1586,7 +1625,7 @@ mod_ssh_port_add() {
   header "SSH: добавить новый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur new
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
@@ -1663,7 +1702,7 @@ mod_ssh_port_close_old() {
   header "SSH: закрыть старый порт"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   if ! ssh_drop_in_ok; then
-    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d (Ubuntu 22.04+)."; pause; return 1
+    err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   local cur
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
@@ -2225,10 +2264,15 @@ f2b_install_apply() {
     systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
     ok "Автозапуск включён."
   fi
+  # A minimal Debian image may have no auth.log: configure the journal backend before starting.
   if ! service_active fail2ban; then
-    if systemctl start fail2ban; then ok "fail2ban запущен."; else err "Не удалось запустить fail2ban."; return 1; fi
-    sleep 2
+    if [[ -f $F2B_JAIL ]] && fail2ban-client -t >/dev/null 2>&1; then
+      if systemctl start fail2ban; then ok "fail2ban запущен."; else warn "Fail2ban не запущен — проверь конфигурацию jail."; fi
+    else
+      info "Запуск Fail2ban после настройки sshd jail (backend=systemd)."
+    fi
   fi
+  return 0
 }
 
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
@@ -3439,9 +3483,11 @@ autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
     ok "Автообновления уже включены."
   else
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >"$f"
-    ok "Автообновления включены (ставятся только обновления безопасности Ubuntu)."
+    ok "Автообновления включены. Набор обновлений определяется настройками Allowed-Origins/Origins-Pattern."
   fi
-  systemctl enable --now unattended-upgrades >/dev/null 2>&1
+  if ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; then
+    err "Не удалось включить таймеры APT."; return 1
+  fi
   if [[ $reboot == 1 ]]; then
     printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";\n' >"$rf"
     ok "Автоперезагрузка включена (04:00)."
@@ -3680,7 +3726,7 @@ speedtest_install() {
     ok "Speedtest уже установлен: $(command -v "$b") ($("$b" --version 2>&1 | head -n 1))"
     return 0
   fi
-  info "speedtest-cli не найден — устанавливаю из репозитория Ubuntu."
+  info "speedtest-cli не найден — устанавливаю из репозитория APT."
   apt_install speedtest-cli || return 1
   if cmd_exists speedtest-cli; then
     ok "Установлен: $(speedtest-cli --version 2>&1 | head -n 1)"
@@ -3751,14 +3797,16 @@ mod_net_ping() {
 mod_net_reach() {
   header "Доступность нужных ресурсов"
   ensure_curl || { pause; return 1; }
-  local entry label url code t res
+  local entry label url code t res apt_endpoint
+  apt_endpoint="$(os_apt_endpoint)" || apt_endpoint=""
   for entry in \
     "GitHub|https://github.com" \
     "GitHub raw|https://raw.githubusercontent.com" \
     "Docker Hub|https://registry-1.docker.io/v2/" \
     "get.docker.com|https://get.docker.com" \
     "GHCR|https://ghcr.io/v2/" \
-    "Ubuntu apt|http://archive.ubuntu.com"; do
+    "$apt_endpoint"; do
+    [[ -n $entry ]] || continue
     label=${entry%%|*}
     url=${entry##*|}
     res="$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$url" 2>/dev/null)"
@@ -4849,14 +4897,8 @@ dash_docker() {
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
   DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get && out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
-    out="$(grep '^Inst' <<<"$out")"
-    if [[ -z $out ]]; then
-      DASH_UPD_ALL=0; DASH_UPD_SEC=0
-    else
-      DASH_UPD_ALL="$(wc -l <<<"$out")"
-      DASH_UPD_SEC="$(grep -c -- '-security' <<<"$out")"
-    fi
+  if cmd_exists apt-get && out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
+    read -r DASH_UPD_ALL DASH_UPD_SEC < <(apt_security_stats <<<"$out")
   fi
   if logtxt="$(timeout -k 1 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
     if [[ -n $logtxt ]]; then
@@ -5497,9 +5539,11 @@ audit_grade() { # печатает «уровень|слово»
 # ── Источники данных (их можно подменить в тестах) ──────────────────────────
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
-  local out
-  out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
-  awk '/^Inst/ && /-security/ {n++} END {print n+0}' <<<"$out"
+  local out all security
+  out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  read -r all security < <(apt_security_stats <<<"$out")
+  [[ $all =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$security"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)

@@ -196,10 +196,15 @@ f2b_install_apply() {
     systemctl enable fail2ban >/dev/null 2>&1 || { err "Не удалось включить автозапуск Fail2ban."; return 1; }
     ok "Автозапуск включён."
   fi
+  # A minimal Debian image may have no auth.log: configure the journal backend before starting.
   if ! service_active fail2ban; then
-    if systemctl start fail2ban; then ok "fail2ban запущен."; else err "Не удалось запустить fail2ban."; return 1; fi
-    sleep 2
+    if [[ -f $F2B_JAIL ]] && fail2ban-client -t >/dev/null 2>&1; then
+      if systemctl start fail2ban; then ok "fail2ban запущен."; else warn "Fail2ban не запущен — проверь конфигурацию jail."; fi
+    else
+      info "Запуск Fail2ban после настройки sshd jail (backend=systemd)."
+    fi
   fi
+  return 0
 }
 
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip

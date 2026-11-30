@@ -2,7 +2,7 @@
 
 usage() {
   cat <<EOF
-${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu)
+${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
 
 Использование:
   ${APP_NAME}              запустить меню
@@ -26,7 +26,7 @@ if [[ -z ${VPSMENU_SOURCE_ONLY:-} && $EUID -ne 0 ]]; then
   if command -v sudo >/dev/null 2>&1 && [[ -f $SELF ]]; then
     exec sudo -- bash "$SELF" "$@"
   fi
-  echo "Нужны права root. Запусти через sudo: sudo bash vpsmenu.sh" >&2
+  echo "Нужны права root. Используй sudo bash vpsmenu.sh или войди под root (su -)." >&2
   exit 1
 fi
 

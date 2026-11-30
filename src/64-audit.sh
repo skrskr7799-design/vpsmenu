@@ -100,9 +100,11 @@ audit_grade() { # печатает «уровень|слово»
 # ── Источники данных (их можно подменить в тестах) ──────────────────────────
 audit_apt_security_count() { # число пакетов безопасности, ждущих обновления (пусто — apt недоступен)
   cmd_exists apt-get || return 0
-  local out
-  out="$(timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
-  awk '/^Inst/ && /-security/ {n++} END {print n+0}' <<<"$out"
+  local out all security
+  out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" || return 1
+  read -r all security < <(apt_security_stats <<<"$out")
+  [[ $all =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$security"
 }
 
 audit_listen_list() { # «протокол порт процесс» для публичных слушающих портов (без loopback и частных адресов)
