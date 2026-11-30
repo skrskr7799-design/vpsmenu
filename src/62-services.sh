@@ -93,13 +93,14 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   esac
   nm="$(ui_pad "$(ui_trunc "$name" 26)" 26)"
   sb="$(ui_pad "$(ui_trunc "$s" 9)" 9)"
-  if (( UI_COMPACT )); then
-    printf '  %s%d%s %s%s%s %s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" "$col" "$s" "$C_RESET"
+  if (( UI_COMPACT || ${#name}>26 || ${#s}>9 || ${#etxt}>6 )); then
+    ui_numbered "$n" "$col$ic$C_RESET $name"
+    ui_wrap "    " "$s · автозапуск: $etxt" "    "
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    printf '  %s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
-      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET"
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
 
@@ -117,11 +118,12 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     if (( pages < 1 )); then pages=1; fi
     if (( page >= pages )); then page=$(( pages - 1 )); fi
     header "$title"
-    printf '  %sФильтр:%s %s%s%s' "$C_DIM" "$C_RESET" "$C_BOLD" "$(svc_filter_title "$filter")" "$C_RESET"
-    if [[ -n $query ]]; then printf '  %sПоиск:%s «%s»' "$C_DIM" "$C_RESET" "$query"; fi
-    printf '  %s· служб: %d · стр. %d/%d%s\n\n' "$C_DIM" "$total" "$(( page + 1 ))" "$pages" "$C_RESET"
+    ui_kv "Фильтр" "$(svc_filter_title "$filter")" 10
+    if [[ -n $query ]]; then ui_kv "Поиск" "$query" 10; fi
+    ui_kv "Службы" "$total · стр. $((page+1))/$pages" 10
+    echo
     if (( total == 0 )); then
-      printf '  %sничего не найдено — смени фильтр (f) или поиск (/)%s\n' "$C_DIM" "$C_RESET"
+      hint "Ничего не найдено — смени фильтр (f) или поиск (/)"
     else
       for (( i = 0; i < per; i++ )); do
         idx=$(( page * per + i ))
@@ -131,7 +133,8 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     fi
     if (( UI_COMPACT )); then hintline="1–9 выбор · n/p стр. · f фильтр · / поиск · q выход"
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$hintline" "$C_RESET"
+    echo
+    hint "$hintline"
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in

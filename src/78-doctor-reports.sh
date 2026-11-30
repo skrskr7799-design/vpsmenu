@@ -167,7 +167,7 @@ doctor_history_menu() {
   doctor_history_list
   if (( ${#DOC_HISTORY_FILES[@]} == 0 )); then info "История пока пуста."; pause; return 0; fi
   for i in "${!DOC_HISTORY_FILES[@]}"; do
-    printf '  [%s] %s\n' "$((i+1))" "${DOC_HISTORY_FILES[i]##*/}"
+    ui_numbered "$((i+1))" "${DOC_HISTORY_FILES[i]##*/}"
   done
   ask_re "Номер снимка (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
   pick=$((10#$ASK_RESULT))

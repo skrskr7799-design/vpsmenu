@@ -29,7 +29,8 @@ doctor_actions_menu() {
   header "VPS Doctor — рекомендации"
   if (( ${#DOC_CAUSE_ID[@]} == 0 )); then info "Приоритетных направлений нет. Изучи отдельные проверки."; pause; return 0; fi
   for i in "${!DOC_CAUSE_ID[@]}"; do
-    printf '  [%s] %s\n      %s\n' "$((i+1))" "${DOC_CAUSE_TITLE[i]}" "${DOC_CAUSE_NEXT[i]}"
+    ui_numbered "$((i+1))" "${DOC_CAUSE_TITLE[i]}"
+    hint "${DOC_CAUSE_NEXT[i]}"
   done
   ask_re "Номер рекомендации (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
   pick=$((10#$ASK_RESULT))

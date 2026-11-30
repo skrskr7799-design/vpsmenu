@@ -134,9 +134,9 @@ dash_services() {
     while read -r u; do
       n=$(( n + 1 ))
       if (( n > 5 )); then break; fi
-      printf '      %s%s%s\n' "$C_RED" "$u" "$C_RESET"
+      ui_wrap "    " "$C_RED$u$C_RESET" "    "
     done <<<"$failed"
-    printf '      %sразобраться: клавиша s в главном меню (управление службами)%s\n' "$C_DIM" "$C_RESET"
+    hint "Разобраться: клавиша s в главном меню (управление службами)"
   fi
 }
 
@@ -159,7 +159,7 @@ dash_docker() {
         *)          icon="●"; col=$C_YELLOW ;;
       esac
       if (( shown < 8 )); then
-        printf '  %s%s%s %s %s%s%s\n' "$col" "$icon" "$C_RESET" "$(ui_pad "$(ui_trunc "$name" 18)" 18)" "$C_DIM" "$(ui_trunc "$status" $(( UI_W - 26 )))" "$C_RESET"
+        ui_kv "$name" "$col$icon$C_RESET $status" 18
         shown=$(( shown + 1 ))
       fi
     done <<<"$rows"
@@ -270,7 +270,8 @@ dash_render() { # dash_render [force] — выводит весь экран о�
   dash_services
   dash_docker
   dash_security "$force"
-  printf '\n  %s%s%s\n' "$C_DIM" "обновлено $(date '+%d.%m.%Y %H:%M:%S')" "$C_RESET"
+  echo
+  hint "Обновлено $(date '+%d.%m.%Y %H:%M:%S')"
 }
 
 mod_dashboard() {
@@ -279,8 +280,8 @@ mod_dashboard() {
   while true; do
     dash_render "$force"
     force=0
-    printf '\n  %s[r]%s обновить   %s[a]%s авто каждые 5 с: %s   %s[q]%s назад\n' \
-      "${C_BOLD}${C_CYAN}" "$C_RESET" "${C_BOLD}${C_CYAN}" "$C_RESET" "$( ((auto)) && echo "${C_GREEN}вкл${C_RESET}" || echo "выкл")" "${C_BOLD}${C_CYAN}" "$C_RESET"
+    echo
+    ui_wrap "  " "$C_CYAN[r]$C_RESET обновить · $C_CYAN[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · $C_CYAN[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key

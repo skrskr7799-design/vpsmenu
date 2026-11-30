@@ -1,15 +1,18 @@
 # ══════════════════════════ VPS Doctor: interface ══════════════════════════
 
 doctor_render_summary() {
-  printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
-  printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
+  ui_section "Результат"
+  ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
+  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
+  ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
+  ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo
   doctor_render_causes
   hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
 }
 doctor_render_details() {
   local i state label color
-  printf '  %sОтдельные проверки%s\n' "$C_BOLD" "$C_RESET"
+  ui_section "Отдельные проверки"
   for state in bad warn unknown ok info; do
     case $state in
       bad) label="ПРОБЛЕМА"; color=$C_RED ;;
@@ -20,9 +23,9 @@ doctor_render_details() {
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      printf '  %s[%s]%s %s\n' "$color" "$label" "$C_RESET" "${DOC_TITLES[i]}"
-      [[ -z ${DOC_EVIDENCE[i]} ]] || printf '    %s\n' "${DOC_EVIDENCE[i]}"
-      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then printf '    → %s\n' "${DOC_ADVICE[i]}"; fi
+      ui_wrap "  " "$color[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
+      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done
   done
   echo

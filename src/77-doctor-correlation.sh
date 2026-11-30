@@ -113,12 +113,12 @@ doctor_correlate() {
 }
 doctor_render_causes() {
   local p i conf title
-  printf '  %s%sКуда смотреть в первую очередь%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  ui_section "Приоритетные причины"
   if (( ${#DOC_CAUSE_ID[@]} == 0 )); then
     if (( DOC_COUNTS[unknown] )); then
-      printf '    Недостаточно данных для уверенного вывода.\n'
+      hint "Недостаточно данных для уверенного вывода."
     else
-      printf '    Правила корреляции не выявили приоритетных причин.\n'
+      hint "Правила корреляции не выявили приоритетных причин."
     fi
     hint "Это не гарантирует исправность сервера; смотри отдельные проверки."
     return 0
@@ -128,8 +128,10 @@ doctor_render_causes() {
     for i in "${!DOC_CAUSE_ID[@]}"; do
       [[ ${DOC_CAUSE_PRIORITY[i]} == "$p" ]] || continue
       case ${DOC_CAUSE_CONF[i]} in observed) conf="наблюдаемый факт" ;; supported) conf="поддержано данными" ;; possible) conf="гипотеза" ;; esac
-      printf '  %s[%s]%s %s (%s)\n' "$C_CYAN" "$title" "$C_RESET" "${DOC_CAUSE_TITLE[i]}" "$conf"
-      printf '    Факты: %s\n    Далее: %s\n    Ограничение: %s\n' "${DOC_CAUSE_EVIDENCE[i]}" "${DOC_CAUSE_NEXT[i]}" "${DOC_CAUSE_LIMIT[i]}"
+      ui_wrap "  " "$C_CYAN[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
+      ui_wrap "    " "Факты: ${DOC_CAUSE_EVIDENCE[i]}" "    "
+      ui_wrap "    " "Далее: ${DOC_CAUSE_NEXT[i]}" "    "
+      ui_wrap "    " "Ограничение: ${DOC_CAUSE_LIMIT[i]}" "    "
     done
   done
 }

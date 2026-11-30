@@ -216,7 +216,7 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 
 # ── Обзор: куда ушло место ──────────────────────────────────────────────────
 st_overview_render() {
-  local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
+  local kb path pct =10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
   local snapshot
   ui_section "Диски и файловые системы"
@@ -247,9 +247,9 @@ st_overview_render() {
   for line in "${ST_ROWS[@]}"; do
     kb=${line%%|*}; path=${line#*|}
     pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-    printf '  %s %s%4d%%%s %s  %s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+    ui_meter "$path" "$pct" "$(ui_human_kb "$kb")"
     line="$(st_hint_for "$path")"
-    if [[ -n $line && $shown -lt 4 ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 19)" "$C_DIM" "$line" "$C_RESET"; shown=$(( shown + 1 )); fi
+    if [[ -n $line && $shown -lt 4 ]]; then hint "↳ $line"; shown=$(( shown + 1 )); fi
   done
 
   ui_section "Что можно почистить"
@@ -265,7 +265,7 @@ st_overview_render() {
   done
   if st_docker_ok; then
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
-      printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
+      ui_kv "Docker" "$t: $total шт., активных $active · $size · освобождаемо $recl" 11
     done
     snapshot="$(st_docker_logs_list)"
     docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
@@ -311,19 +311,21 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
       scan=0
     fi
     header "Проводник: $dir"
-    printf '  %sВсего в каталоге:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$(ui_human_kb "$ST_TOTAL_KB")" "$C_RESET"
+    ui_kv "Всего" "$(ui_human_kb "$ST_TOTAL_KB")" 10
     if (( ST_PARTIAL )); then ui_line warn "Подсчёт остановлен по времени — результат неполный"; fi
     echo
     if (( ${#ST_ROWS[@]} == 0 )); then printf '  %sвнутри нет вложенных каталогов или файлов%s\n' "$C_DIM" "$C_RESET"; fi
     for i in "${!ST_ROWS[@]}"; do
       line=${ST_ROWS[$i]}; kb=${line%%|*}; path=${line#*|}
       pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-      printf '  %s%d%s %s %s%3d%%%s %s %s\n' "${C_BOLD}${C_CYAN}" "$(( i + 1 ))" "$C_RESET" "$(ui_bar "$pct" 10)" "$C_BOLD" "$pct" "$C_RESET" \
-        "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+      ui_numbered "$((i+1))" "$path"
+      ui_wrap "    " "$(ui_bar "$pct" 8) $pct% · $(ui_human_kb "$kb")" "    "
       hintt="$(st_hint_for "$path")"
-      if [[ -n $hintt ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 21)" "$C_DIM" "$hintt" "$C_RESET"; fi
+      if [[ -n $hintt ]]; then hint "↳ $hintt"; fi
     done
-    printf '\n  %s1–9 зайти · u вверх · q назад%s\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+    echo
+    hint "1–9 зайти · u вверх · q назад"
+    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])

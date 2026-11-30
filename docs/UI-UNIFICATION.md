@@ -11,3 +11,7 @@ Migrated SSH parameter view, UFW logging, nftables, Fail2ban, Docker, Remnanode 
 ## A8.3b / A8.4a
 
 Finished wizard/profile/updater presentation without changing actions, keys or confirmation text. User lists switch to wrapped fields when the fixed row cannot fit; selection indices unchanged. Log group rows use width-aware preview and stacked layout for narrow terminals; full event template/examples remain in context view, raw exports unchanged. Content numbering is separate from navigation key registration. Previous functional CI passed; ShellCheck test output variable initialized explicitly. Remaining Dashboard, Audit, Storage, Service Manager, Doctor polish and live terminal acceptance.
+
+## A8.4b
+
+Dashboard container rows and navigation hints, Service Manager list/filter, interactive Audit findings and score, Storage directory overview/explorer and Doctor summary/evidence/actions/history use shared layout. Audit CLI and saved-report call sites remain on legacy report mode; structured exports untouched. Added Doctor synthetic width tests. Some older Storage cleanup tables and remaining raw presentation paths still require A8.5 review. Previous lint passed; CI was in progress at start of pass. No system command or action dispatch changes intended.

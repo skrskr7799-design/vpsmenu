@@ -5051,9 +5051,9 @@ dash_services() {
     while read -r u; do
       n=$(( n + 1 ))
       if (( n > 5 )); then break; fi
-      printf '      %s%s%s\n' "$C_RED" "$u" "$C_RESET"
+      ui_wrap "    " "$C_RED$u$C_RESET" "    "
     done <<<"$failed"
-    printf '      %sразобраться: клавиша s в главном меню (управление службами)%s\n' "$C_DIM" "$C_RESET"
+    hint "Разобраться: клавиша s в главном меню (управление службами)"
   fi
 }
 
@@ -5076,7 +5076,7 @@ dash_docker() {
         *)          icon="●"; col=$C_YELLOW ;;
       esac
       if (( shown < 8 )); then
-        printf '  %s%s%s %s %s%s%s\n' "$col" "$icon" "$C_RESET" "$(ui_pad "$(ui_trunc "$name" 18)" 18)" "$C_DIM" "$(ui_trunc "$status" $(( UI_W - 26 )))" "$C_RESET"
+        ui_kv "$name" "$col$icon$C_RESET $status" 18
         shown=$(( shown + 1 ))
       fi
     done <<<"$rows"
@@ -5187,7 +5187,8 @@ dash_render() { # dash_render [force] — выводит весь экран о�
   dash_services
   dash_docker
   dash_security "$force"
-  printf '\n  %s%s%s\n' "$C_DIM" "обновлено $(date '+%d.%m.%Y %H:%M:%S')" "$C_RESET"
+  echo
+  hint "Обновлено $(date '+%d.%m.%Y %H:%M:%S')"
 }
 
 mod_dashboard() {
@@ -5196,8 +5197,8 @@ mod_dashboard() {
   while true; do
     dash_render "$force"
     force=0
-    printf '\n  %s[r]%s обновить   %s[a]%s авто каждые 5 с: %s   %s[q]%s назад\n' \
-      "${C_BOLD}${C_CYAN}" "$C_RESET" "${C_BOLD}${C_CYAN}" "$C_RESET" "$( ((auto)) && echo "${C_GREEN}вкл${C_RESET}" || echo "выкл")" "${C_BOLD}${C_CYAN}" "$C_RESET"
+    echo
+    ui_wrap "  " "$C_CYAN[r]$C_RESET обновить · $C_CYAN[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · $C_CYAN[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key
@@ -5315,13 +5316,14 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   esac
   nm="$(ui_pad "$(ui_trunc "$name" 26)" 26)"
   sb="$(ui_pad "$(ui_trunc "$s" 9)" 9)"
-  if (( UI_COMPACT )); then
-    printf '  %s%d%s %s%s%s %s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" "$col" "$s" "$C_RESET"
+  if (( UI_COMPACT || ${#name}>26 || ${#s}>9 || ${#etxt}>6 )); then
+    ui_numbered "$n" "$col$ic$C_RESET $name"
+    ui_wrap "    " "$s · автозапуск: $etxt" "    "
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    printf '  %s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s\n' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
-      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET"
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+      "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
 
@@ -5339,11 +5341,12 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     if (( pages < 1 )); then pages=1; fi
     if (( page >= pages )); then page=$(( pages - 1 )); fi
     header "$title"
-    printf '  %sФильтр:%s %s%s%s' "$C_DIM" "$C_RESET" "$C_BOLD" "$(svc_filter_title "$filter")" "$C_RESET"
-    if [[ -n $query ]]; then printf '  %sПоиск:%s «%s»' "$C_DIM" "$C_RESET" "$query"; fi
-    printf '  %s· служб: %d · стр. %d/%d%s\n\n' "$C_DIM" "$total" "$(( page + 1 ))" "$pages" "$C_RESET"
+    ui_kv "Фильтр" "$(svc_filter_title "$filter")" 10
+    if [[ -n $query ]]; then ui_kv "Поиск" "$query" 10; fi
+    ui_kv "Службы" "$total · стр. $((page+1))/$pages" 10
+    echo
     if (( total == 0 )); then
-      printf '  %sничего не найдено — смени фильтр (f) или поиск (/)%s\n' "$C_DIM" "$C_RESET"
+      hint "Ничего не найдено — смени фильтр (f) или поиск (/)"
     else
       for (( i = 0; i < per; i++ )); do
         idx=$(( page * per + i ))
@@ -5353,7 +5356,8 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     fi
     if (( UI_COMPACT )); then hintline="1–9 выбор · n/p стр. · f фильтр · / поиск · q выход"
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$hintline" "$C_RESET"
+    echo
+    hint "$hintline"
     printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
@@ -6209,7 +6213,7 @@ audit_last_line() { # печатает «уровень|текст» про по
 
 # ── Отчёт ───────────────────────────────────────────────────────────────────
 audit_report() { # печатает находки по категориям (без очистки экрана)
-  local i last="" mark col tw pen txt
+  local i last="" mark col tw pen txt adaptive=${1:-0}
   tw=$(( UI_W - 14 ))
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
@@ -6227,19 +6231,41 @@ audit_report() { # печатает находки по категориям (б
         else mark="[WARN]"; col=$C_YELLOW; pen="-${AUD_PEN[$i]}"; fi
         ;;
     esac
-    txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
-    printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    if (( adaptive )); then
+      txt="${AUD_TITLE[$i]}"
+      [[ -z $pen ]] || txt+=" · $pen"
+      ui_wrap "  $col$mark$C_RESET " "$txt" "    "
+    else
+      txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
+      printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    fi
     if [[ ${AUD_STATUS[$i]} == issue && ${AUD_ACC[$i]} == 0 && -n ${AUD_HINT[$i]} ]] || [[ ${AUD_STATUS[$i]} == info && -n ${AUD_HINT[$i]} ]]; then
-      printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      if (( adaptive )); then
+        ui_wrap "    → " "$C_DIM${AUD_HINT[$i]}$C_RESET" "      "
+      else
+        printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      fi
     fi
   done
 }
 
 audit_summary() {
-  local g lvl word col
+  local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
   ui_section "Итог"
+  if (( adaptive )); then
+    ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
+    bw=$((UI_W-4)); (( bw<=20 )) || bw=20
+    printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
+    ui_kv "Критичные" "${AUD_N[critical]}" 10
+    ui_kv "Высокие" "${AUD_N[high]}" 10
+    ui_kv "Средние" "${AUD_N[medium]}" 10
+    ui_kv "Низкие" "${AUD_N[low]}" 10
+    ui_kv "Принято" "${AUD_N[accepted]}" 10
+    ui_kv "Пройдено" "${AUD_N[ok]}" 10
+    return 0
+  fi
   printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
@@ -6249,7 +6275,7 @@ audit_show() { # экран с отчётом
   local title="Быстрая проверка"
   if [[ $AUD_MODE == full ]]; then title="Полная проверка"; fi
   header "$title"
-  { audit_report; audit_summary; } | show_paged
+  { audit_report 1; audit_summary 1; } | show_paged
 }
 
 audit_save_report() { # сохраняет отчёт в текстовый файл (только для root)
@@ -7140,7 +7166,7 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 
 # ── Обзор: куда ушло место ──────────────────────────────────────────────────
 st_overview_render() {
-  local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
+  local kb path pct =10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
   local snapshot
   ui_section "Диски и файловые системы"
@@ -7171,9 +7197,9 @@ st_overview_render() {
   for line in "${ST_ROWS[@]}"; do
     kb=${line%%|*}; path=${line#*|}
     pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-    printf '  %s %s%4d%%%s %s  %s\n' "$(ui_bar "$pct" "$bw")" "$C_BOLD" "$pct" "$C_RESET" "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+    ui_meter "$path" "$pct" "$(ui_human_kb "$kb")"
     line="$(st_hint_for "$path")"
-    if [[ -n $line && $shown -lt 4 ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 19)" "$C_DIM" "$line" "$C_RESET"; shown=$(( shown + 1 )); fi
+    if [[ -n $line && $shown -lt 4 ]]; then hint "↳ $line"; shown=$(( shown + 1 )); fi
   done
 
   ui_section "Что можно почистить"
@@ -7189,7 +7215,7 @@ st_overview_render() {
   done
   if st_docker_ok; then
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
-      printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
+      ui_kv "Docker" "$t: $total шт., активных $active · $size · освобождаемо $recl" 11
     done
     snapshot="$(st_docker_logs_list)"
     docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
@@ -7235,19 +7261,21 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
       scan=0
     fi
     header "Проводник: $dir"
-    printf '  %sВсего в каталоге:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$(ui_human_kb "$ST_TOTAL_KB")" "$C_RESET"
+    ui_kv "Всего" "$(ui_human_kb "$ST_TOTAL_KB")" 10
     if (( ST_PARTIAL )); then ui_line warn "Подсчёт остановлен по времени — результат неполный"; fi
     echo
     if (( ${#ST_ROWS[@]} == 0 )); then printf '  %sвнутри нет вложенных каталогов или файлов%s\n' "$C_DIM" "$C_RESET"; fi
     for i in "${!ST_ROWS[@]}"; do
       line=${ST_ROWS[$i]}; kb=${line%%|*}; path=${line#*|}
       pct=0; if (( ST_TOTAL_KB > 0 )); then pct=$(( 100 * kb / ST_TOTAL_KB )); fi
-      printf '  %s%d%s %s %s%3d%%%s %s %s\n' "${C_BOLD}${C_CYAN}" "$(( i + 1 ))" "$C_RESET" "$(ui_bar "$pct" 10)" "$C_BOLD" "$pct" "$C_RESET" \
-        "$(ui_pad "$(ui_human_kb "$kb")" 7)" "$(ui_trunc "$path" $(( UI_W - 28 )))"
+      ui_numbered "$((i+1))" "$path"
+      ui_wrap "    " "$(ui_bar "$pct" 8) $pct% · $(ui_human_kb "$kb")" "    "
       hintt="$(st_hint_for "$path")"
-      if [[ -n $hintt ]]; then printf '  %s%s↳ %s%s\n' "$(ui_pad "" 21)" "$C_DIM" "$hintt" "$C_RESET"; fi
+      if [[ -n $hintt ]]; then hint "↳ $hintt"; fi
     done
-    printf '\n  %s1–9 зайти · u вверх · q назад%s\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+    echo
+    hint "1–9 зайти · u вверх · q назад"
+    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])
@@ -8776,12 +8804,12 @@ doctor_correlate() {
 }
 doctor_render_causes() {
   local p i conf title
-  printf '  %s%sКуда смотреть в первую очередь%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  ui_section "Приоритетные причины"
   if (( ${#DOC_CAUSE_ID[@]} == 0 )); then
     if (( DOC_COUNTS[unknown] )); then
-      printf '    Недостаточно данных для уверенного вывода.\n'
+      hint "Недостаточно данных для уверенного вывода."
     else
-      printf '    Правила корреляции не выявили приоритетных причин.\n'
+      hint "Правила корреляции не выявили приоритетных причин."
     fi
     hint "Это не гарантирует исправность сервера; смотри отдельные проверки."
     return 0
@@ -8791,8 +8819,10 @@ doctor_render_causes() {
     for i in "${!DOC_CAUSE_ID[@]}"; do
       [[ ${DOC_CAUSE_PRIORITY[i]} == "$p" ]] || continue
       case ${DOC_CAUSE_CONF[i]} in observed) conf="наблюдаемый факт" ;; supported) conf="поддержано данными" ;; possible) conf="гипотеза" ;; esac
-      printf '  %s[%s]%s %s (%s)\n' "$C_CYAN" "$title" "$C_RESET" "${DOC_CAUSE_TITLE[i]}" "$conf"
-      printf '    Факты: %s\n    Далее: %s\n    Ограничение: %s\n' "${DOC_CAUSE_EVIDENCE[i]}" "${DOC_CAUSE_NEXT[i]}" "${DOC_CAUSE_LIMIT[i]}"
+      ui_wrap "  " "$C_CYAN[$title]$C_RESET ${DOC_CAUSE_TITLE[i]} ($conf)" "    "
+      ui_wrap "    " "Факты: ${DOC_CAUSE_EVIDENCE[i]}" "    "
+      ui_wrap "    " "Далее: ${DOC_CAUSE_NEXT[i]}" "    "
+      ui_wrap "    " "Ограничение: ${DOC_CAUSE_LIMIT[i]}" "    "
     done
   done
 }
@@ -8828,7 +8858,8 @@ doctor_actions_menu() {
   header "VPS Doctor — рекомендации"
   if (( ${#DOC_CAUSE_ID[@]} == 0 )); then info "Приоритетных направлений нет. Изучи отдельные проверки."; pause; return 0; fi
   for i in "${!DOC_CAUSE_ID[@]}"; do
-    printf '  [%s] %s\n      %s\n' "$((i+1))" "${DOC_CAUSE_TITLE[i]}" "${DOC_CAUSE_NEXT[i]}"
+    ui_numbered "$((i+1))" "${DOC_CAUSE_TITLE[i]}"
+    hint "${DOC_CAUSE_NEXT[i]}"
   done
   ask_re "Номер рекомендации (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
   pick=$((10#$ASK_RESULT))
@@ -9011,7 +9042,7 @@ doctor_history_menu() {
   doctor_history_list
   if (( ${#DOC_HISTORY_FILES[@]} == 0 )); then info "История пока пуста."; pause; return 0; fi
   for i in "${!DOC_HISTORY_FILES[@]}"; do
-    printf '  [%s] %s\n' "$((i+1))" "${DOC_HISTORY_FILES[i]##*/}"
+    ui_numbered "$((i+1))" "${DOC_HISTORY_FILES[i]##*/}"
   done
   ask_re "Номер снимка (0 — назад)" "0" '^[0-9]{1,2}$' "Укажи номер."
   pick=$((10#$ASK_RESULT))
@@ -9026,15 +9057,18 @@ doctor_history_menu() {
 # ══════════════════════════ VPS Doctor: interface ══════════════════════════
 
 doctor_render_summary() {
-  printf '  Проверено: %s · время: %s с\n' "${#DOC_IDS[@]}" "$DOC_ELAPSED"
-  printf '  OK %s · предупреждения %s · проблемы %s · неизвестно %s\n' "${DOC_COUNTS[ok]}" "${DOC_COUNTS[warn]}" "${DOC_COUNTS[bad]}" "${DOC_COUNTS[unknown]}"
+  ui_section "Результат"
+  ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
+  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
+  ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
+  ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo
   doctor_render_causes
   hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
 }
 doctor_render_details() {
   local i state label color
-  printf '  %sОтдельные проверки%s\n' "$C_BOLD" "$C_RESET"
+  ui_section "Отдельные проверки"
   for state in bad warn unknown ok info; do
     case $state in
       bad) label="ПРОБЛЕМА"; color=$C_RED ;;
@@ -9045,9 +9079,9 @@ doctor_render_details() {
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      printf '  %s[%s]%s %s\n' "$color" "$label" "$C_RESET" "${DOC_TITLES[i]}"
-      [[ -z ${DOC_EVIDENCE[i]} ]] || printf '    %s\n' "${DOC_EVIDENCE[i]}"
-      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then printf '    → %s\n' "${DOC_ADVICE[i]}"; fi
+      ui_wrap "  " "$color[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
+      if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done
   done
   echo

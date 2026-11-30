@@ -565,7 +565,7 @@ audit_last_line() { # печатает «уровень|текст» про по
 
 # ── Отчёт ───────────────────────────────────────────────────────────────────
 audit_report() { # печатает находки по категориям (без очистки экрана)
-  local i last="" mark col tw pen txt
+  local i last="" mark col tw pen txt adaptive=${1:-0}
   tw=$(( UI_W - 14 ))
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
@@ -583,19 +583,41 @@ audit_report() { # печатает находки по категориям (б
         else mark="[WARN]"; col=$C_YELLOW; pen="-${AUD_PEN[$i]}"; fi
         ;;
     esac
-    txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
-    printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    if (( adaptive )); then
+      txt="${AUD_TITLE[$i]}"
+      [[ -z $pen ]] || txt+=" · $pen"
+      ui_wrap "  $col$mark$C_RESET " "$txt" "    "
+    else
+      txt="$(ui_pad "$(ui_trunc "${AUD_TITLE[$i]}" "$tw")" "$tw")"
+      printf '  %s%s%s %s %s%s%s\n' "$col" "$mark" "$C_RESET" "$txt" "$col" "$pen" "$C_RESET"
+    fi
     if [[ ${AUD_STATUS[$i]} == issue && ${AUD_ACC[$i]} == 0 && -n ${AUD_HINT[$i]} ]] || [[ ${AUD_STATUS[$i]} == info && -n ${AUD_HINT[$i]} ]]; then
-      printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      if (( adaptive )); then
+        ui_wrap "    → " "$C_DIM${AUD_HINT[$i]}$C_RESET" "      "
+      else
+        printf '         %s→ %s%s\n' "$C_DIM" "$(ui_trunc "${AUD_HINT[$i]}" $(( UI_W - 12 )))" "$C_RESET"
+      fi
     fi
   done
 }
 
 audit_summary() {
-  local g lvl word col
+  local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
   ui_section "Итог"
+  if (( adaptive )); then
+    ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
+    bw=$((UI_W-4)); (( bw<=20 )) || bw=20
+    printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
+    ui_kv "Критичные" "${AUD_N[critical]}" 10
+    ui_kv "Высокие" "${AUD_N[high]}" 10
+    ui_kv "Средние" "${AUD_N[medium]}" 10
+    ui_kv "Низкие" "${AUD_N[low]}" 10
+    ui_kv "Принято" "${AUD_N[accepted]}" 10
+    ui_kv "Пройдено" "${AUD_N[ok]}" 10
+    return 0
+  fi
   printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
@@ -605,7 +627,7 @@ audit_show() { # экран с отчётом
   local title="Быстрая проверка"
   if [[ $AUD_MODE == full ]]; then title="Полная проверка"; fi
   header "$title"
-  { audit_report; audit_summary; } | show_paged
+  { audit_report 1; audit_summary 1; } | show_paged
 }
 
 audit_save_report() { # сохраняет отчёт в текстовый файл (только для root)
