@@ -1,61 +1,30 @@
-## 3.5.1 — Reliability, diagnostics and UI unification
+## 3.5.1 — 2026-11-30
 
-- Final verification: validate Doctor history ownership, permissions, links and allowed metrics; report incomplete Remnanode restore in Doctor and Watchdog; fail explicitly on APT index download errors in compatibility CI.
+### Новые возможности
+- **VPS Toolkit:** пять внешних инструментов — два теста региона IP (Davoyan и vernette), CensorCheck (геоблокировки), iPerf3 (скорость до России) и bench.sh. Загрузка по запросу, ограничение времени загрузки, обработка отмены и ошибок; предложение установить недостающие пакеты iPerf3, jq и ping только с подтверждением.
+- **VPS Doctor:** быстрые, расширенные и целевые проверки ресурсов, сети, SSH, systemd, Docker, Remnanode, Watchdog, файрвола и времени. Корреляция симптомов, приоритеты расследования, доказательства и ограничения выводов, переход к существующим меню восстановления с подтверждением.
+- Doctor поддерживает повторные сканы, сравнение результатов одного режима, до 30 локальных снимков, приватный экспорт TXT/JSON и CLI. Нет автоматического ремонта, фонового демона или проверки Xray реальным VPN-клиентом.
 
-- Final verification: explicit unknown UFW state for NetBird SSH checks; all configured ports checked; incomplete Remnanode restore blocks VPSMenu start/restart/update and watchdog until a successful restore.
+### Надёжность и безопасность
+- SSH: отказ от опасных изменений при неизвестных портах, сохранение режима service/socket и существующих правил, обязательные резервные копии перед изменением порта.
+- UFW, nftables и NetBird: проверка входных данных и конфигурации, явные ошибки операций, неизвестное состояние UFW блокирует небезопасные действия; аудит проверяет все настроенные SSH-порты.
+- Remnanode: обязательный бэкап перед восстановлением, проверка путей и типов архивных записей, предварительная распаковка и проверка Compose. При неполном восстановлении защитная метка блокирует запуск, перезапуск, обновление из VPSMenu и запуск через Watchdog до успешного восстановления; состояние видно в Doctor и Watchdog. Восстановление остаётся неатомарным.
+- Watchdog: общая блокировка с ручными операциями Remnanode, ограниченные по времени проверки, сохранение намеренной остановки и отказ от перезапуска при ошибке получения статуса Compose.
+- Fail2ban: откат конфигурации при неудачном перезапуске; IPv6: сохранение конфигурации и исходных sysctl; Swap: прекращение удаления при ошибке swapoff и явное сообщение о частичной настройке.
+- Безопасная очистка Docker сохраняет остановленные контейнеры; профили и мастер показывают частичные результаты и ошибки; Dashboard, Audit и CLI отличают недоступные данные от успешных проверок.
+- Атомарная запись состояния и конфигурации с блокировкой, приватные резервные копии; проверка владельца, прав, ссылок, размера и допустимых метрик истории Doctor.
 
-- Final verification: report partial swap creation when fstab backup/write or swappiness fails; validate numeric memory data before diagnosis.
+### Производительность и интерфейс
+- Сокращены повторные запросы SSH/UFW, сбор памяти и сессий, задержка обновления CPU в прогретом Dashboard; пакетная обработка журналов, общие лимиты запросов и повторное использование снимков Storage.
+- Единое оформление внутренних экранов на основе главного меню: заголовки, статусы, таблицы, индикаторы, подсказки и навигация. Адаптивные строки и переносы для ширины 24–78 колонок; проверка PTY с цветами и NO_COLOR, сохранение клавиш меню и исходного вывода внешних инструментов.
+- Добавлены воспроизводимые smoke-бенчмарки и регрессионные тесты; сравнительный прирост производительности на реальных VPS ещё не измерен.
 
-- Final verification: detect terminal width from the output TTY even when stdin is redirected; guard empty breadcrumb context. PTY tests detect rendering errors.
+### Совместимость и проверка
+- Ubuntu 22.04/24.04, Debian 12/13 и Ubuntu 26.04: расширено определение ОС и проверка зависимостей, поддержка минимальных образов, journal-only Fail2ban, диагностика APT и признаков необходимой перезагрузки.
+- CI и ShellCheck для кандидата `55c278a`: все шесть проверок успешны. APT в CI повторяет загрузку с тайм-аутами и не игнорирует ошибки индексов.
+- Версия подготовлена для практического тестирования. Реальные VM/SSH, файрвол, восстановление, перезагрузка и сквозная проверка Xray ещё не пройдены; расширенная совместимость ОС остаётся условной до этих испытаний. Согласованные ограничения аудита сохранены.
+- Bash, единый собранный файл `vpsmenu.sh` и существующий механизм самообновления сохранены. Отдельный GitHub Release и тег не предусмотрены.
 
-- A8.5–A8.6: remaining storage/network rows, navigation hints and PTY layout regression coverage; fix profile fixture and ANSI interpolation lint.
-
-- A8.4b: adaptive Dashboard, Service Manager, interactive Audit, Storage overview/explorer and Doctor result layouts.
-
-- A8.3b/A8.4a: profile/wizard/updater presentation, adaptive user lists and log group/context views, numeric content row helper and layout fixtures.
-
-- A8.3a: shared systemd status rows and legacy administration screen formatting; fix isolated IPv6 test UI dependency.
-
-- UI unification A8.1–A8.2: bounded text wrapping, compact key/value and meter layout, aligned status panel, IPv6 and network rows, width regression tests.
-
-- VPS Doctor A7.8: result summary/details, session-specific comparison, SSH listener evidence, snapshot write/validation hardening, explicit budget status, local benchmarks and acceptance checklist.
-
-- VPS Doctor A7.6–A7.7: guided recovery via existing menus, rescan and same-mode snapshot comparison, bounded local history, explicit private TXT/JSON export.
-
-- VPS Doctor A7.5: evidence-based correlation and ranked investigation hypotheses, explicit confidence/limitations, dependency and manual-stop handling, scenario fixtures.
-
-- VPS Doctor A7.3–A7.4: passive route/TCP checks, targeted external resolver/HTTPS probes, systemd, SSH, Docker, Remnanode, Watchdog, firewall and time diagnostics.
-
-- VPS Doctor A7.1–A7.2 initial core and read-only system diagnostics, CLI, quick/extended scans and deterministic fixtures.
-
-- VPS Toolkit: five on-demand upstream diagnostics, interactive output, optional iPerf3 client dependencies, download/exit handling and isolated regression tests.
-
-- Platform regression tests: SSH service/socket sequence, nftables cancellation, Compose dependency, Remnanode manual state; disposable VPS acceptance matrix.
-
-- Minimal-image compatibility: command preflight, sudo bootstrap, Fail2ban journal dependency, conservative Debian reboot diagnostics and wizard dependency checks.
-
-- Compatibility groundwork: Debian 12/13 and Ubuntu 26.04 detection, APT diagnostics, Fail2ban journal startup and cross-distribution test matrix.
-
-- Performance: batched SSH logs, shared log collection deadline, improved cold benchmark and diagnostic timeouts.
-
-- Performance: batch log parsing and grouping, reuse storage snapshots, avoid repeated pagination counts and add synthetic grouping benchmark.
-
-- Performance pass: per-render SSH/UFW snapshots, single-pass memory/session collection, warm CPU sampling, bounded diagnostic calls and reproducible benchmark.
-
-- Persistence and operation coordination: locked config/state replacement, staged Remnanode restore, shared watchdog lock and CLI error propagation.
-
-- Service reliability: nftables preflight, Fail2ban rollback, IPv6 state preservation, bounded watchdog actions, accurate service and audit errors.
-
-- Network reliability: reject unknown SSH ports before changes, preserve existing SSH activation mode, validate UFW inputs, require SSH backups and report NetBird rule failures.
-
-- Reliability pass: stop swap removal on failed deactivation, preserve stopped containers during safe Docker cleanup, require a pre-restore backup, report partial profiles and unavailable dashboard data.
-
-- Initial cosmetic work preserved menu keys and behavior; subsequent reliability, compatibility and diagnostic changes are listed above.
-- Improved layout resilience on narrow terminals by lowering the UI width floor from 40 to 24 columns.
-- Unified pause prompt wording for interactive and non-interactive use.
-- Preserve the locale-independent ASCII `delete` confirmation for account removal; test cancellation and confirmed deletion.
-- Run CI on Ubuntu 22.04 and 24.04 without rewriting branches; verify the committed generated script before testing.
-- Avoid a premature pipe close in the Storage Analyzer snap regression test.
 
 ## 3.5.0
 

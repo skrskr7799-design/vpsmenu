@@ -1,6 +1,6 @@
 # VPSMenu 3.5.1 — A9 final verification
 
-Status: IN PROGRESS. No merge or GitHub release authorized by this audit.
+Status: AUTOMATED GATES PASSED on code candidate 55c278a; owner approved integration into main for practical testing on 2026-11-30. Real VM acceptance remains NOT RUN. No tag or GitHub Release authorized.
 
 ## Baseline
 
@@ -44,3 +44,12 @@ At d445cac: Lint 46427143244 passed. CI 46427143142 passed Ubuntu 22.04/24.04 an
 Doctor now reports incomplete restore even when compose is absent, with fixed route to Remnanode and no automatic repair. Watchdog status displays the protective marker. Doctor history checks ownership, directory write permissions, regular private files, single hardlink count, allowed metric names and bounded numbers. Immediate state/history symlinks rejected; this is not a general race-safe filesystem sandbox. Existing private snapshots retain schema 1, older regular owner-owned lock upgraded to mode 600. Added isolated regression fixtures. No automatic remediation of invalid history; scans still work.
 
 Remaining gate: exact new SHA CI (all five environments), final owner approval, and real VM acceptance separately. Residual risks from owner scope and overlay restore remain documented. No release tag or GitHub Release created.
+
+## A9.5 — automated verification and owner approval (2026-11-30)
+
+- Exact code candidate: `55c278af52ff7bdab422f06d2f1c8dbc8487442d` (74 commits ahead of main, 0 behind, 67 changed files).
+- [Functional CI 46428556888](https://github.com/skrskr7799-design/vpsmenu/actions/runs/46428556888): all five jobs completed successfully (Ubuntu 22.04/24.04 runners, Debian 12/13 and Ubuntu 26.04 containers).
+- [Lint 46428556755](https://github.com/skrskr7799-design/vpsmenu/actions/runs/46428556755): completed successfully (generated artifact, syntax, ShellCheck and changelog/version checks).
+- Owner explicitly approved merging 3.5.1 into main and updating CHANGELOG; no release tag or GitHub Release. Backup branch `backup/3.5.0-before-cosmetic` matches pre-integration main `f1230ed68375fe68189e8a304f3513756430d726`.
+- This documentation-only follow-up consolidates the changelog and records verification; it does not change executable code. Its own CI must be checked before integration.
+- Real VM/SSH acceptance, full OS certification, residual restore risks and owner-accepted audit exceptions remain as documented. Do not treat this as production certification. No destructive tests on production nodes.
