@@ -7166,7 +7166,7 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 
 # ── Обзор: куда ушло место ──────────────────────────────────────────────────
 st_overview_render() {
-  local kb path pct =10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
+  local kb path pct shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
   local snapshot
   ui_section "Диски и файловые системы"
