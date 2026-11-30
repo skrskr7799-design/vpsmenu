@@ -13,3 +13,9 @@ Run `bash tests/benchmark.sh ./vpsmenu.sh 5` on the same host before and after a
 
 ## Next
 Compare against b91af464f58e2a829b57451073aa2468762e9089 using the same benchmark driver on a disposable VPS. Profile Log Analyzer grouping and storage scans, bound total work, then evaluate cold startup and remote update check separately. Preserve manual refresh and correctness. No changes to self-update trust policy.
+
+## A4.2 — batch parsing and storage snapshots
+
+On A4.1 CI (one iteration per host): Ubuntu 22.04 source 14 ms, main 62 ms, dashboard cold 2209 ms/warm 44 ms, audit quick 1828 ms/full 2796 ms; Ubuntu 24.04 26/146/3225/104/2173/4080 ms respectively. Not a controlled before/after comparison.
+
+Log Analyzer now batches journal and Docker parsing, normalizes all messages in one sed stream, converts timestamps with GNU date -f, falls back on malformed timestamps, and keeps pagination counts instead of rescanning. Storage overview reuses rotated-log, Docker-log, kernel and snap results within each render; no change to cleanup path guards. The benchmark now includes 2,000 synthetic records. SSH journal parsing, total scan deadlines, cold startup update-check latency and representative VM profiling remain open.

@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Performance: batch log parsing and grouping, reuse storage snapshots, avoid repeated pagination counts and add synthetic grouping benchmark.
+
 - Performance pass: per-render SSH/UFW snapshots, single-pass memory/session collection, warm CPU sampling, bounded diagnostic calls and reproducible benchmark.
 
 - Persistence and operation coordination: locked config/state replacement, staged Remnanode restore, shared watchdog lock and CLI error propagation.

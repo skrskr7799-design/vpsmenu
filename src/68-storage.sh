@@ -126,19 +126,22 @@ st_docker_names() { # «ID имя» всех контейнеров (для ра
 
 st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов контейнеров, крупные первыми
   local f dir id size name names
+  local -A by_id=()
   [[ -d $ST_DOCKER_DIR ]] || return 0
   names="$(st_docker_names)"
+  while read -r id name; do
+    [[ -n $id && -n $name ]] && by_id[$id]=$name
+  done <<<"$names"
   for f in "$ST_DOCKER_DIR"/*/*-json.log; do
-    [[ -f $f && ! -L $f && ! -L "$(dirname "$f")" ]] || continue
-    dir="$(basename "$(dirname "$f")")"
-    id=${dir:0:12}
-    size="$(stat -c %s "$f" 2>/dev/null)"
-    name="$(awk -v i="$id" '$1 == i {print $2; exit}' <<<"$names")"
-    printf '%s\t%s\t%s\n' "${size:-0}" "${name:-$id}" "$f"
+    dir=${f%/*}
+    [[ -f $f && ! -L $f && ! -L $dir ]] || continue
+    id=${dir##*/}; id=${id:0:12}
+    size="$(stat -c %s "$f" 2>/dev/null)" || continue
+    printf '%s\t%s\t%s\n' "$size" "${by_id[$id]:-$id}" "$f"
   done | sort -rn
 }
 
-st_autoremove_sim() { apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -215,6 +218,7 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 st_overview_render() {
   local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
+  local snapshot
   ui_section "Диски и файловые системы"
   while read -r fs fstype size used _ pct mnt; do
     pct=${pct%\%}
@@ -251,7 +255,8 @@ st_overview_render() {
   ui_section "Что можно почистить"
   jkb="$(st_journal_kb)"
   ui_kv "Журнал" "$(ui_human_kb "$jkb") ${C_DIM}systemd (journalctl)${C_RESET}" 11
-  rkb="$(st_logs_rotated_list | st_sum_bytes_kb)"; rcount="$(st_logs_rotated_list | wc -l)"
+  snapshot="$(st_logs_rotated_list)"
+  read -r rkb rcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s/1024,n}' <<<"$snapshot")
   ui_kv "Логи" "архивы старше ${ST_LOG_AGE_DAYS} дн.: $(ui_human_kb "${rkb:-0}") ${C_DIM}($rcount файлов)${C_RESET}" 11
   mapfile -t rows < <(st_logs_big_list 50 3)
   for line in "${rows[@]}"; do
@@ -262,9 +267,10 @@ st_overview_render() {
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
       printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
     done
-    docker_kb="$(st_docker_logs_list | st_sum_bytes_kb)"
+    snapshot="$(st_docker_logs_list)"
+    docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
     if (( ${docker_kb:-0} > 0 )); then
-      name="$(st_docker_logs_list | head -n 1 | cut -f2)"
+      name="$(awk -F '\t' 'NR==1 {print $2}' <<<"$snapshot")"
       ui_kv "Docker" "логи контейнеров: $(ui_human_kb "$docker_kb") ${C_DIM}(больше всего у «$name»)${C_RESET}" 11
     fi
   else
@@ -272,10 +278,12 @@ st_overview_render() {
   fi
   ak="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$ak")" 11
-  kern_kb="$(st_old_kernels | awk -F'\t' '{s += $1} END {printf "%d", s}')"; kcount="$(st_old_kernels | wc -l)"
+  snapshot="$(st_old_kernels)"
+  read -r kern_kb kcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
   ui_kv "Ядра" "устаревших пакетов: $kcount · $(ui_human_kb "${kern_kb:-0}") ${C_DIM}(снимет autoremove)${C_RESET}" 11
   if cmd_exists snap; then
-    snap_kb="$(st_snap_old_list | awk -F'\t' '{s += $1} END {printf "%d", s}')"; scount="$(st_snap_old_list | wc -l)"
+    snapshot="$(st_snap_old_list)"
+    read -r snap_kb scount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
     ui_kv "Snap" "старых ревизий: $scount · $(ui_human_kb "${snap_kb:-0}")" 11
   fi
   crash_kb="$(st_crash_list | st_sum_bytes_kb)"

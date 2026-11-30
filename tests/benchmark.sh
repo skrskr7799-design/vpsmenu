@@ -32,3 +32,9 @@ measure dashboard_cold dash_render 1
 measure dashboard_warm dash_render 0
 measure audit_quick audit_scan quick
 measure audit_full audit_scan full
+
+# Deterministic synthetic input: no dependency on host log volume.
+LA_RAW="$TMP/benchmark-raw"
+awk 'BEGIN {for(i=0;i<2000;i++) printf "Docker\tapp\t2026-11-12T10:%02d:%02dZ\tError from 192.0.2.%d port %d code=503\n",int(i/60),i%60,i%250+1,2000+i}' >"$LA_RAW"
+measure log_group_2000 la_build_groups
+[[ -z $LA_GROUP_FILE ]] || rm -f "$LA_GROUP_FILE"

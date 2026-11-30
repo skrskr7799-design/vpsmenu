@@ -5788,9 +5788,10 @@ audit_check_reboot() {
 }
 
 audit_check_services() {
-  local n
+  local n rows
   if ! cmd_exists systemctl; then audit_skip services_failed system "systemd недоступен"; return 0; fi
-  n="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
+  rows="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null)" || { audit_skip services_failed system "Состояние systemd недоступно"; return 0; }
+  n="$(awk 'NF {n++} END {print n+0}' <<<"$rows")"
   if (( n == 0 )); then
     audit_ok services_failed system "Упавших служб нет"
   else
@@ -6797,19 +6798,22 @@ st_docker_names() { # «ID имя» всех контейнеров (для ра
 
 st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов контейнеров, крупные первыми
   local f dir id size name names
+  local -A by_id=()
   [[ -d $ST_DOCKER_DIR ]] || return 0
   names="$(st_docker_names)"
+  while read -r id name; do
+    [[ -n $id && -n $name ]] && by_id[$id]=$name
+  done <<<"$names"
   for f in "$ST_DOCKER_DIR"/*/*-json.log; do
-    [[ -f $f && ! -L $f && ! -L "$(dirname "$f")" ]] || continue
-    dir="$(basename "$(dirname "$f")")"
-    id=${dir:0:12}
-    size="$(stat -c %s "$f" 2>/dev/null)"
-    name="$(awk -v i="$id" '$1 == i {print $2; exit}' <<<"$names")"
-    printf '%s\t%s\t%s\n' "${size:-0}" "${name:-$id}" "$f"
+    dir=${f%/*}
+    [[ -f $f && ! -L $f && ! -L $dir ]] || continue
+    id=${dir##*/}; id=${id:0:12}
+    size="$(stat -c %s "$f" 2>/dev/null)" || continue
+    printf '%s\t%s\t%s\n' "$size" "${by_id[$id]:-$id}" "$f"
   done | sort -rn
 }
 
-st_autoremove_sim() { apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -6886,6 +6890,7 @@ st_freed_report() { # st_freed_report ДО_КБ — сколько места о
 st_overview_render() {
   local kb path pct bw=10 shown=0 line jkb rkb rcount docker_kb ak kern_kb kcount snap_kb scount crash_kb name size used mnt t total active recl fs fstype
   local -a rows=()
+  local snapshot
   ui_section "Диски и файловые системы"
   while read -r fs fstype size used _ pct mnt; do
     pct=${pct%\%}
@@ -6922,7 +6927,8 @@ st_overview_render() {
   ui_section "Что можно почистить"
   jkb="$(st_journal_kb)"
   ui_kv "Журнал" "$(ui_human_kb "$jkb") ${C_DIM}systemd (journalctl)${C_RESET}" 11
-  rkb="$(st_logs_rotated_list | st_sum_bytes_kb)"; rcount="$(st_logs_rotated_list | wc -l)"
+  snapshot="$(st_logs_rotated_list)"
+  read -r rkb rcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s/1024,n}' <<<"$snapshot")
   ui_kv "Логи" "архивы старше ${ST_LOG_AGE_DAYS} дн.: $(ui_human_kb "${rkb:-0}") ${C_DIM}($rcount файлов)${C_RESET}" 11
   mapfile -t rows < <(st_logs_big_list 50 3)
   for line in "${rows[@]}"; do
@@ -6933,9 +6939,10 @@ st_overview_render() {
     timeout 15 docker system df --format '{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null | while IFS='|' read -r t total active size recl; do
       printf '  %s %s%s шт., активных %s · %s · освобождаемо %s\n' "$(ui_pad "${C_DIM}Docker${C_RESET}" 11)" "$(ui_pad "$t" 14)" "$total" "$active" "$size" "$recl"
     done
-    docker_kb="$(st_docker_logs_list | st_sum_bytes_kb)"
+    snapshot="$(st_docker_logs_list)"
+    docker_kb="$(st_sum_bytes_kb <<<"$snapshot")"
     if (( ${docker_kb:-0} > 0 )); then
-      name="$(st_docker_logs_list | head -n 1 | cut -f2)"
+      name="$(awk -F '\t' 'NR==1 {print $2}' <<<"$snapshot")"
       ui_kv "Docker" "логи контейнеров: $(ui_human_kb "$docker_kb") ${C_DIM}(больше всего у «$name»)${C_RESET}" 11
     fi
   else
@@ -6943,10 +6950,12 @@ st_overview_render() {
   fi
   ak="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$ak")" 11
-  kern_kb="$(st_old_kernels | awk -F'\t' '{s += $1} END {printf "%d", s}')"; kcount="$(st_old_kernels | wc -l)"
+  snapshot="$(st_old_kernels)"
+  read -r kern_kb kcount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
   ui_kv "Ядра" "устаревших пакетов: $kcount · $(ui_human_kb "${kern_kb:-0}") ${C_DIM}(снимет autoremove)${C_RESET}" 11
   if cmd_exists snap; then
-    snap_kb="$(st_snap_old_list | awk -F'\t' '{s += $1} END {printf "%d", s}')"; scount="$(st_snap_old_list | wc -l)"
+    snapshot="$(st_snap_old_list)"
+    read -r snap_kb scount < <(awk -F '\t' 'NF {s+=$1;n++} END {printf "%d %d\n",s,n}' <<<"$snapshot")
     ui_kv "Snap" "старых ревизий: $scount · $(ui_human_kb "${snap_kb:-0}")" 11
   fi
   crash_kb="$(st_crash_list | st_sum_bytes_kb)"
@@ -7382,17 +7391,37 @@ la_since() {
   esac
 }
 
-la_normalize() {
+la_normalize_stream() {
   sed -E -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<IPV4>/g' \
     -e 's/([[:xdigit:]]{1,4}:){2,7}[[:xdigit:]]{0,4}/<IPV6>/g' \
     -e 's/(sshd|sudo|dockerd|containerd|systemd)\[[0-9]+\]/\1[PID]/g' \
     -e 's/(pid|PID)[=: ]+[0-9]+/\1=<PID>/g' \
     -e 's/(port|PORT)[=: ]+[0-9]+/\1=<PORT>/g' \
     -e 's/(user|username)[=: ]+[^ ,;]+/\1=<USER>/g' \
-    -e 's/for (invalid user|user) [^ ]+/for \1 <USER>/Ig' <<<"$1"
+    -e 's/for (invalid user|user) [^ ]+/for \1 <USER>/Ig'
+}
+
+la_normalize() { la_normalize_stream <<<"$1"; }
+
+la_parse_lines() { # batch parsing: journal strips hostname, Docker strips timestamp only
+  local src=$1 unit=$2 kind=$3 file=$4
+  LA_PARSE_SRC="$src" LA_PARSE_UNIT="$unit" awk -v kind="$kind" -v priority="$LA_PRIORITY" '
+    BEGIN {OFS="\t"; src=ENVIRON["LA_PARSE_SRC"]; unit=ENVIRON["LA_PARSE_UNIT"]}
+    NF {
+      ts=$1; body=$0
+      sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      if (kind=="journal") sub(/^[^[:space:]]+[[:space:]]+/,"",body)
+      gsub(/[[:cntrl:]|]/," ",body)
+      low=tolower(body)
+      if (src=="system" && low ~ /sshd\[[0-9]+\]|sshd:/) next
+      if (kind=="docker" && low !~ /error|fatal|panic|failed|exception|critical/ &&
+          (priority==3 || low !~ /warn(ing)?/)) next
+      if (body!="") print src,unit,ts,body
+    }
+  ' "$file" >>"$LA_RAW"
 }
 la_collect_journal() {
-  local src="$1" unit="$2" priority="$3" line ts body tmp rc
+  local src="$1" unit="$2" priority="$3" tmp rc
   shift 3
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS$src: unavailable"$'\n'; return 1; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS$src: temp-file error"$'\n'; return 1; }
@@ -7404,13 +7433,7 @@ la_collect_journal() {
     elif [[ ! -s $tmp ]]; then LA_STATUS="$LA_STATUS$src: empty"$'\n'
     else
       LA_STATUS="$LA_STATUS$src: ok"$'\n'
-      while IFS= read -r line; do
-        [[ -n $line ]] || continue
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(awk '{$1="";$2="";sub(/^  */,"");print}' <<<"$line" | tr '\t|' '  ')"
-        if [[ $src == system ]] && grep -qiE 'sshd\[[0-9]+\]|sshd:' <<<"$body"; then continue; fi
-        printf '%s\t%s\t%s\t%s\n' "$src" "$unit" "$ts" "$body" >>"$LA_RAW"
-      done <"$tmp"
+      la_parse_lines "$src" "$unit" journal "$tmp" || LA_STATUS+="$src: parse failed"$'\n'
     fi
   elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS$src: permission denied"$'\n'
   elif (( rc == 124 || rc == 137 )); then LA_STATUS="$LA_STATUS$src: timeout"$'\n'
@@ -7474,7 +7497,7 @@ la_collect_systemd() {
   rm -f "$tmp"
 }
 la_collect_docker() {
-  local tmp names name line ts body rc count=0 failed=0
+  local tmp names name rc count=0 failed=0
   if ! cmd_exists docker; then LA_STATUS="$LA_STATUS""Docker: unavailable (docker missing)"$'\n'; return; fi
   timeout "$LA_TIMEOUT" docker info >/dev/null 2>&1
   rc=$?
@@ -7496,16 +7519,7 @@ la_collect_docker() {
     timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 300 --timestamps "$name" >"$tmp" 2>&1
     rc=$?
     if (( rc == 0 )); then
-      while IFS= read -r line; do
-        if [[ $LA_PRIORITY == 3 ]]; then
-          grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$line" || continue
-        else
-          grep -qiE 'error|fatal|panic|failed|exception|critical|warn(ing)?' <<<"$line" || continue
-        fi
-        ts="$(awk '{print $1}' <<<"$line")"
-        body="$(cut -d' ' -f2- <<<"$line" | tr '\t|' '  ')"
-        printf 'Docker\t%s\t%s\t%s\n' "$name" "$ts" "$body" >>"$LA_RAW"
-      done <"$tmp"
+      la_parse_lines Docker "$name" docker "$tmp" || failed=$((failed + 1))
     else
       failed=$((failed + 1))
       if grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS="$LA_STATUS""Docker/$name: permission denied"$'\n'
@@ -7518,21 +7532,33 @@ la_collect_docker() {
   rm -f "$tmp"
 }
 la_build_groups() {
-  local source unit timestamp message normalized epoch severity tmp group_tmp
-  tmp="$(mktemp)" || return 1
-  : >"$tmp"
-  while IFS=$'\t' read -r source unit timestamp message; do
-    [[ -n $source && -n $timestamp && -n $message ]] || continue
-    normalized="$(la_normalize "$message")"
-    epoch="$(date -d "$timestamp" +%s 2>/dev/null)" || continue
-    severity=error
-    if [[ $LA_PRIORITY == 4 ]]; then severity=warning; fi
-    grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$message" && severity=error
-    message="$(printf '%s' "$message" | tr '\t\r\n' '   ')"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$source" "$unit" "$timestamp" "$epoch" "$severity" "$message" "$normalized" >>"$tmp"
-  done <"$LA_RAW"
-  group_tmp="$(mktemp)" || { rm -f "$tmp"; return 1; }
-  awk -F '\t' -v OFS='\t' '
+  local tmp group_tmp work timestamp
+  work="$(mktemp -d)" || return 1
+  tmp="$work/rows"
+  group_tmp="$(mktemp)" || { rm -rf "$work"; return 1; }
+  # Preserve empty TSV fields; normalize the messages in one sed invocation.
+  if ! awk -F '\t' -v OFS='\t' 'NF>=4 && $1!="" && $3!="" && $4!="" {
+      gsub(/[[:cntrl:]]/," ",$4); if ($2=="") $2="-"; print $1,$2,$3,$4
+    }' "$LA_RAW" >"$work/raw" ||
+    ! cut -f4 "$work/raw" | la_normalize_stream >"$work/normalized" ||
+    ! cut -f3 "$work/raw" >"$work/timestamps"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  # GNU date accepts a batch of ISO timestamps. Fall back only for malformed input,
+  # retaining a placeholder so every epoch stays aligned with its source record.
+  if ! date -f "$work/timestamps" +%s >"$work/epochs" 2>/dev/null; then
+    while IFS= read -r timestamp; do
+      date -d "$timestamp" +%s 2>/dev/null || printf 'invalid\n'
+    done <"$work/timestamps" >"$work/epochs"
+  fi
+  if ! paste "$work/raw" "$work/epochs" "$work/normalized" | awk -F '\t' -v OFS='\t' -v priority="$LA_PRIORITY" '
+    $5 ~ /^-?[0-9]+$/ {
+      severity=(priority==4 && tolower($4) !~ /error|fatal|panic|failed|exception|critical/) ? "warning" : "error"
+      print $1,$2,$3,$5,severity,$4,$6
+    }' >"$tmp"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  if ! awk -F '\t' -v OFS='\t' '
     NF >= 7 {
       key=$1 SUBSEP $2 SUBSEP $7
       count[key]++
@@ -7547,8 +7573,10 @@ la_build_groups() {
         severity=(has_error[key] ? "error" : "warning")
         print count[key],source[key],unit[key],first[key],last[key],severity,normalized[key],example[key,1],example[key,2],example[key,3],first_epoch[key]
       }
-    }' "$tmp" | sort -t "$(printf '\t')" -k1,1nr -k11,11n >"$group_tmp"
-  rm -f "$tmp"
+    }' "$tmp" | sort -t "$(printf '\t')" -k1,1nr -k11,11n >"$group_tmp"; then
+    rm -rf "$work"; rm -f "$group_tmp"; return 1
+  fi
+  rm -rf "$work"
   [[ -n $LA_GROUP_FILE ]] && rm -f "$LA_GROUP_FILE"
   LA_GROUP_FILE="$group_tmp"
 }
@@ -7569,21 +7597,14 @@ la_scan() {
     timeout "$LA_TIMEOUT" docker inspect "$REMNA_CONTAINER" >/dev/null 2>&1
     local inspect_rc=$?
     if (( inspect_rc == 0 )); then
-      local tmp line ts body rc
+      local tmp rc
       tmp="$(mktemp)" || { LA_STATUS+="Remnanode: temp-file error"$'\n'; la_build_groups; return $?; }
       timeout "$LA_TIMEOUT" docker logs --since "$LA_PERIOD" --tail 500 --timestamps "$REMNA_CONTAINER" >"$tmp" 2>&1
       rc=$?
       if (( rc == 0 )); then
-        while IFS= read -r line; do
-          if [[ $LA_PRIORITY == 3 ]]; then
-            grep -qiE 'error|fatal|panic|failed|exception|critical' <<<"$line" || continue
-          else
-            grep -qiE 'error|fatal|panic|failed|exception|critical|warn(ing)?' <<<"$line" || continue
-          fi
-          ts="$(awk '{print $1}' <<<"$line")"
-          body="$(cut -d' ' -f2- <<<"$line" | tr '\t|' '  ')"
-          printf 'Remnanode\t%s\t%s\t%s\n' "$REMNA_CONTAINER" "$ts" "$body" >>"$LA_RAW"
-        done <"$tmp"
+        if ! la_parse_lines Remnanode "$REMNA_CONTAINER" docker "$tmp"; then
+          LA_STATUS+="Remnanode: parse failed"$'\n'
+        fi
         LA_STATUS+="Remnanode: ok"$'\n'
       elif (( rc == 124 || rc == 137 )); then LA_STATUS+="Remnanode: timeout"$'\n'
       elif grep -qiE 'permission denied|access denied' "$tmp"; then LA_STATUS+="Remnanode: permission denied"$'\n'
@@ -7623,7 +7644,7 @@ la_export() {
   printf '%s\n' "$path"
 }
 menu_logs() {
-  local page pages index line count source unit first last severity normalized e1 e2 e3 epoch report start end idx from until
+  local page pages index line count source unit first last severity normalized e1 e2 e3 epoch report start end idx from until group_count
   while true; do
     header "Анализ журналов"
     printf '  Период: %s · уровень: %s\n\n' "$LA_PERIOD" "$([[ $LA_PRIORITY == 3 ]] && echo ошибки || echo ошибки + предупреждения)"
@@ -7641,32 +7662,32 @@ menu_logs() {
         printf '  Событий: %s · групп: %s · SSH: %s успешных / %s неудачных\n\n' "$(wc -l <"$LA_RAW")" "$(wc -l <"$LA_GROUP_FILE")" "$LA_SSH_OK" "$LA_SSH_FAIL"
         printf '%s' "$LA_STATUS"
         page=1
+        group_count="$(wc -l <"$LA_GROUP_FILE")"
         while true; do
-          pages=$(( ( $(wc -l <"$LA_GROUP_FILE") + 14 ) / 15 ))
+          pages=$(( ( group_count + 14 ) / 15 ))
           (( pages > 0 )) || pages=1
           start=$(( (page - 1) * 15 + 1 )); end=$(( start + 14 ))
-          (( end > $(wc -l <"$LA_GROUP_FILE") )) && end=$(wc -l <"$LA_GROUP_FILE")
+          (( end > group_count )) && end=$group_count
           printf '\n  Группы %d–%d · страница %d/%d\n\n' "$start" "$end" "$page" "$pages"
-          idx=0
+          idx=$((start - 1))
           while IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch; do
             idx=$((idx + 1))
-            (( idx >= start && idx <= end )) || continue
             printf '  %2d. [%s] %-7s %-10s %-22s %s\n' "$idx" "$count" "$severity" "$source" "$unit" "$(ui_trunc "$normalized" $(( UI_W - 52 )))"
-          done <"$LA_GROUP_FILE"
-          (( $(wc -l <"$LA_GROUP_FILE") == 0 )) && info "Событий не найдено."
+          done < <(sed -n "${start},${end}p" "$LA_GROUP_FILE")
+          (( group_count == 0 )) && info "Событий не найдено."
           echo
           (( page > 1 )) && menu_item p "Предыдущая страница"
           (( page < pages )) && menu_item n "Следующая страница"
-          (( $(wc -l <"$LA_GROUP_FILE") > 0 )) && menu_item o "Открыть группу по номеру"
+          (( group_count > 0 )) && menu_item o "Открыть группу по номеру"
           menu_item 0 "Назад к анализу журналов"
           echo; read_choice
           case $CHOICE in
             p|P) (( page > 1 )) && page=$((page - 1)) ;;
             n|N) (( page < pages )) && page=$((page + 1)) ;;
             o|O)
-              ask "Номер группы (1-$(wc -l <"$LA_GROUP_FILE"))" "1"
+              ask "Номер группы (1-$group_count)" "1"
               index=$ASK_RESULT
-              if [[ $index =~ ^[0-9]+$ ]] && (( index >= 1 && index <= $(wc -l <"$LA_GROUP_FILE") )); then
+              if [[ $index =~ ^[0-9]+$ ]] && (( index >= 1 && index <= group_count )); then
                 line="$(sed -n "$index"'p' "$LA_GROUP_FILE")"
                 IFS=$'\t' read -r count source unit first last severity normalized e1 e2 e3 epoch <<<"$line"
                 header "Контекст события"
@@ -7680,7 +7701,7 @@ menu_logs() {
                   timeout "$LA_TIMEOUT" journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ $unit == kernel ]]; then
                   timeout "$LA_TIMEOUT" journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
-                elif [[ -n $unit ]]; then
+                elif [[ -n $unit && $unit != "-" ]]; then
                   timeout "$LA_TIMEOUT" journalctl -u "$unit" --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 else
                   timeout "$LA_TIMEOUT" journalctl --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged

@@ -392,9 +392,10 @@ audit_check_reboot() {
 }
 
 audit_check_services() {
-  local n
+  local n rows
   if ! cmd_exists systemctl; then audit_skip services_failed system "systemd недоступен"; return 0; fi
-  n="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | wc -l)"
+  rows="$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null)" || { audit_skip services_failed system "Состояние systemd недоступно"; return 0; }
+  n="$(awk 'NF {n++} END {print n+0}' <<<"$rows")"
   if (( n == 0 )); then
     audit_ok services_failed system "Упавших служб нет"
   else
