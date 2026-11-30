@@ -50,27 +50,60 @@ nb_summary() { # печатает «уровень|текст» (для Dashboar
 }
 
 # ── SSH только через NetBird ────────────────────────────────────────────────
-nb_ssh_rule_present() { # nb_ssh_rule_present ПОРТ ИНТЕРФЕЙС
+nb_ssh_rule_present() { # 0 matching rule; 1 absent; 2 unknown
   local s
-  s="$(ufw_c status 2>/dev/null)" || return 1
-  grep -qE "^$1/tcp on $2[[:space:]]+(ALLOW|LIMIT)" <<<"$s"
+  s="$(ufw_c status 2>/dev/null)" || return 2
+  grep -q '^Status: active$' <<<"$s" || return 2
+  awk -v port="$1/tcp" -v iface="$2" '
+    $1==port && $2=="on" && $3==iface && ($4=="ALLOW" || $4=="LIMIT") {found=1}
+    END {exit !found}' <<<"$s"
 }
 
-nb_ssh_public() { # nb_ssh_public ПОРТ — доступен ли SSH-порт всем (UFW выключен или есть правило «для всех»)
+nb_ssh_public() { # 0 public rule or no active UFW; 1 no matching rule with deny incoming; 2 unknown
   local s
-  if ! ufw_is_active; then return 0; fi
-  if audit_ufw_allows "$1" tcp; then return 0; fi
-  s="$(ufw_c status 2>/dev/null)"
-  grep -qE '^OpenSSH[[:space:]]+(ALLOW|LIMIT)[[:space:]]+Anywhere' <<<"$s"
+  cmd_exists ufw || return 0
+  s="$(ufw_c status verbose 2>/dev/null)" || return 2
+  if grep -q '^Status: inactive$' <<<"$s"; then return 0; fi
+  grep -q '^Status: active$' <<<"$s" || return 2
+  if audit_ufw_allows "$1" tcp "$s" || grep -qE '^OpenSSH( \(v6\))?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere' <<<"$s"; then return 0; fi
+  grep -q 'Default: deny (incoming)' <<<"$s" || return 2
+  # Broad, application-profile and other unparsed public allowances are ambiguous.
+  if awk '
+    /[[:space:]](ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere( \(v6\))?[[:space:]]*$/ {
+      if ($0 ~ /[[:space:]]on[[:space:]]/) {if ($1=="Anywhere" || $1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1; next}
+      if ($1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1
+    } END {exit !unclear}' <<<"$s"; then return 2; fi
+  return 1
+}
+nb_ssh_public_label() {
+  local rc=0
+  nb_ssh_public "$1" || rc=$?
+  case $rc in
+    0) badge warn "UFW не исключает публичный доступ" ;;
+    1) badge off "Публичное правило не найдено" ;;
+    *) badge warn "Состояние UFW неизвестно" ;;
+  esac
+}
+nb_ssh_rule_label() {
+  local rc=0
+  nb_ssh_rule_present "$1" "$2" || rc=$?
+  case $rc in
+    0) printf 'правило NetBird: есть' ;;
+    1) printf 'правило NetBird: нет' ;;
+    *) printf 'правило NetBird: неизвестно' ;;
+  esac
 }
 
 nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
-  local iface=$1 ip=$2 p first
+  local iface=$1 ip=$2 p first rc
   shift 2
   first=$1
   for p in "$@"; do
-    if nb_ssh_rule_present "$p" "$iface"; then
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    if (( rc == 0 )); then
       ok "Правило для $p/tcp на интерфейсе $iface уже есть."
+    elif (( rc != 1 )); then
+      err "Правила UFW недоступны — изменение отменено."; return 1
     elif ufw allow in on "$iface" to any port "$p" proto tcp >/dev/null; then
       ok "UFW: SSH $p/tcp разрешён на интерфейсе $iface"
     else
@@ -84,7 +117,7 @@ nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
 }
 
 nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
-  local iface=$1 p missing=0 s act
+  local iface=$1 p missing=0 s act rc
   shift
   (( $# > 0 )) || return 1
   s="$(ufw_c status verbose 2>/dev/null)" || { err "Статус UFW недоступен."; return 1; }
@@ -92,12 +125,14 @@ nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
     err "Нужен активный UFW с политикой deny incoming."; return 1
   fi
   for p in "$@"; do
-    if ! nb_ssh_rule_present "$p" "$iface"; then err "Нет правила NetBird для $p/tcp — сначала шаг 1."; missing=1; fi
+    if ! nb_ssh_rule_present "$p" "$iface"; then err "Правило NetBird для $p/tcp отсутствует или не подтверждено — сначала шаг 1."; missing=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc == 2 )); then err "Публичные правила $p/tcp не удалось оценить — проверь UFW вручную."; missing=1; fi
   done
   if (( missing )); then return 1; fi
   echo
-  warn "После этого SSH будет доступен ТОЛЬКО через NetBird. Если NetBird отключится,"
-  hint "зайти можно будет лишь через консоль хостера. Текущие сессии не оборвутся."
+  warn "Будут удалены распознанные публичные правила SSH. Потеря доступа возможна."
+  hint "Сохрани текущую сессию и доступ к консоли хостера. Сложные правила UFW проверяй отдельно."
   hint "Если у хостера есть внешний файрвол — старый публичный доступ закрой и там."
   if ! confirm_word "Вход через NetBird проверен?" "да"; then info "Отменено. Изменений не вносилось."; return 1; fi
   for p in "$@"; do
@@ -118,7 +153,8 @@ nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
   if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then err "Политика UFW не подтверждена."; return 1; fi
   missing=0
   for p in "$@"; do
-    if nb_ssh_public "$p" || ! nb_ssh_rule_present "$p" "$iface"; then
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 1 )) || ! nb_ssh_rule_present "$p" "$iface"; then
       warn "Ограничение SSH $p/tcp не подтверждено — проверь UFW."; missing=1
     fi
   done
@@ -159,7 +195,7 @@ mod_nb_ssh() {
     header "SSH только через NetBird"
     ui_kv "NetBird" "$iface · $ip" 11
     for p in "${ports[@]}"; do
-      ui_kv "SSH $p" "$(nb_ssh_public "$p" && echo "${C_YELLOW}доступен всем${C_RESET}" || echo "${C_GREEN}закрыт для интернета${C_RESET}")$(nb_ssh_rule_present "$p" "$iface" && echo " · ${C_GREEN}через NetBird: да${C_RESET}" || echo " · через NetBird: нет")" 11
+      ui_kv "SSH $p" "$(nb_ssh_public_label "$p") · $(nb_ssh_rule_label "$p" "$iface")" 11
     done
     echo
     hint "Безопасная схема: шаг 1 добавляет правило, ты проверяешь вход, шаг 2 закрывает публичный SSH."
@@ -356,7 +392,7 @@ mod_nb_logs() {
 }
 
 mod_nb_uninstall() {
-  local iface p restricted=0
+  local iface p restricted=0 rc
   local -a sshp=()
   header "NetBird: удаление"
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
@@ -364,14 +400,13 @@ mod_nb_uninstall() {
   local detected
   detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
   read -r -a sshp <<<"$detected"
-  if [[ -n $iface ]]; then
-    for p in "${sshp[@]}"; do
-      if nb_ssh_rule_present "$p" "$iface" && ! nb_ssh_public "$p"; then restricted=1; fi
-    done
-  fi
+  for p in "${sshp[@]}"; do
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 0 )); then restricted=1; fi
+  done
   if (( restricted )); then
-    err "SSH сейчас закрыт для интернета и доступен только через NetBird."
-    hint "Удаление NetBird отрежет тебя от сервера. Сначала: NetBird → «SSH только через NetBird» → «Откатить»."
+    err "Публичный доступ SSH не подтверждён — удаление NetBird отменено."
+    hint "Сначала проверь независимый вход и правила UFW; при необходимости используй «Откатить»."
     pause; return 1
   fi
   warn "NetBird будет остановлен и удалён вместе со службой."

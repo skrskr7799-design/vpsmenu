@@ -246,21 +246,30 @@ audit_check_firewall() {
 }
 
 audit_check_netbird() {
-  local iface p public=0 via=0
+  local iface p public=0 via=0 unknown=0 rc detected
   local -a sshp=()
   nb_installed || return 0
   nb_collect
   nb_is_connected || return 0
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
+  if ! detected="$(detect_ssh_ports)" || [[ -z $detected || -z $iface ]]; then
+    audit_skip netbird_ssh firewall "SSH/NetBird: порты или интерфейс не определены"; return 0
+  fi
+  read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
-    if nb_ssh_public "$p"; then public=1; fi
-    if [[ -n $iface ]] && nb_ssh_rule_present "$p" "$iface"; then via=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    case $rc in 0) public=1 ;; 2) unknown=1 ;; esac
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    case $rc in 0) via=$((via+1)) ;; 2) unknown=1 ;; esac
   done
-  if (( ! public && via )); then
-    audit_ok netbird_ssh firewall "SSH доступен только через NetBird"
-  elif (( public )); then
-    audit_info netbird_ssh firewall "SSH открыт всему интернету, хотя NetBird подключён" "Закрой публичный SSH: NetBird → «SSH только через NetBird»"
+  if (( public )); then
+    audit_info netbird_ssh firewall "UFW не исключает публичный SSH при подключённом NetBird" "Проверь доступ и правила отдельно: NetBird → «SSH только через NetBird»"
+  elif (( unknown )); then
+    audit_skip netbird_ssh firewall "SSH/NetBird: состояние правил не подтверждено"
+  elif (( via == ${#sshp[@]} && via > 0 )); then
+    audit_ok netbird_ssh firewall "Правила NetBird найдены для всех SSH-портов; публичные правила не найдены"
+  else
+    audit_info netbird_ssh firewall "Правила NetBird найдены не для всех SSH-портов" "Проверь UFW и вход через отдельную сессию."
   fi
 }
 

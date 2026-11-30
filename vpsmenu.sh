@@ -2726,6 +2726,9 @@ remna_locked() ( # same lock as watchdog, released automatically
 )
 
 remna_start_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — сначала восстанови проверенную копию."; return 1
+  fi
   rcompose up -d || return 1
   rm -f -- "$REMNA_STOP_FLAG"
 }
@@ -2738,9 +2741,17 @@ remna_stop_apply() {
   fi
 }
 
-remna_restart_apply() { rcompose down && remna_start_apply; }
+remna_restart_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — перезапуск отменён."; return 1
+  fi
+  rcompose down && remna_start_apply
+}
 
 remna_update_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — обновление отменено."; return 1
+  fi
   rcompose pull || { err "pull не удался — нода не остановлена."; return 1; }
   remna_restart_apply
 }
@@ -2873,6 +2884,7 @@ mod_remna_status() {
   remna_require_compose || { pause; return 1; }
   ui_section "Конфигурация"
   ui_kv "Compose" "$REMNA_COMPOSE" 12
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then ui_line bad "Восстановление не завершено; запуск и Watchdog заблокированы."; fi
   ui_section "Контейнеры"
   rcompose ps -a
   pause
@@ -3010,24 +3022,33 @@ remna_stage_archive() { # local trusted backup; regular files/directories only
 }
 
 remna_restore_apply() ( # stage and validate before touching live files
-  local archive=$1 target=$2 stage
+  local archive=$1 target=$2 stage marker=${3:-$REMNA_STOP_FLAG.restore-pending} recovery="нет (новая установка)"
   stage="$(mktemp -d)" || return 1
   trap 'rm -rf -- "$stage"' EXIT
   if ! remna_stage_archive "$archive" "$stage"; then err "Архив не прошёл проверку."; return 1; fi
   if ! (cd "$stage/opt/remnanode" && docker compose config -q); then err "Конфигурация из архива не прошла проверку Compose."; return 1; fi
-  remna_restore_backup "$target" || return 1
-  mkdir -p "$target" || return 1
-  if ! cp -a "$stage/opt/remnanode/." "$target/"; then
-    err "Копирование не завершено; возможны частичные изменения. Используй резервную копию."; return 1
+  if [[ -d $target ]]; then
+    remna_restore_backup "$target" || return 1
+    recovery=$BACKUP_RESULT
+  fi
+  # Persist before live writes, including interruption. Keep independent of manual stop.
+  if ! (umask 077; printf '%s\n' "$recovery" >"$marker"); then
+    err "Не удалось установить защиту восстановления — копирование отменено."; return 1
+  fi
+  if ! mkdir -p "$target" || ! cp -a "$stage/opt/remnanode/." "$target/"; then
+    err "Копирование не завершено; возможны частичные изменения. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
   fi
   if ! (cd "$target" && docker compose config -q); then
-    err "Конфигурация после копирования не прошла проверку; не перезапускай ноду."; return 1
+    err "Конфигурация после копирования не прошла проверку. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
   fi
+  rm -f -- "$marker" || { err "Не удалось снять защиту восстановления."; return 1; }
 )
 
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
-  backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
+  backup_pick "*remnanode-*.tar.gz" || { pause; return 0; }
   local f=$BACKUP_PICKED
   if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
@@ -3054,6 +3075,7 @@ remna_running_status() { # 0 running, 1 stopped, 2 query failed
 remna_is_running() { remna_running_status; }
 
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
   if ! cmd_exists docker || ! service_active docker; then
     if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi
@@ -3111,6 +3133,11 @@ watchdog_run() ( # lock is held only while this check executes
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    wd_state_set status restore_pending
+    log WARN "Watchdog: восстановление не завершено, автозапуск заблокирован."
+    return 0
+  fi
   if [[ -f $REMNA_STOP_FLAG ]]; then
     wd_state_set status stopped
     wd_state_del down_since
@@ -5925,21 +5952,30 @@ audit_check_firewall() {
 }
 
 audit_check_netbird() {
-  local iface p public=0 via=0
+  local iface p public=0 via=0 unknown=0 rc detected
   local -a sshp=()
   nb_installed || return 0
   nb_collect
   nb_is_connected || return 0
   iface="$(nb_iface)"
-  read -r -a sshp <<<"$(detect_ssh_ports)"
+  if ! detected="$(detect_ssh_ports)" || [[ -z $detected || -z $iface ]]; then
+    audit_skip netbird_ssh firewall "SSH/NetBird: порты или интерфейс не определены"; return 0
+  fi
+  read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
-    if nb_ssh_public "$p"; then public=1; fi
-    if [[ -n $iface ]] && nb_ssh_rule_present "$p" "$iface"; then via=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    case $rc in 0) public=1 ;; 2) unknown=1 ;; esac
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    case $rc in 0) via=$((via+1)) ;; 2) unknown=1 ;; esac
   done
-  if (( ! public && via )); then
-    audit_ok netbird_ssh firewall "SSH доступен только через NetBird"
-  elif (( public )); then
-    audit_info netbird_ssh firewall "SSH открыт всему интернету, хотя NetBird подключён" "Закрой публичный SSH: NetBird → «SSH только через NetBird»"
+  if (( public )); then
+    audit_info netbird_ssh firewall "UFW не исключает публичный SSH при подключённом NetBird" "Проверь доступ и правила отдельно: NetBird → «SSH только через NetBird»"
+  elif (( unknown )); then
+    audit_skip netbird_ssh firewall "SSH/NetBird: состояние правил не подтверждено"
+  elif (( via == ${#sshp[@]} && via > 0 )); then
+    audit_ok netbird_ssh firewall "Правила NetBird найдены для всех SSH-портов; публичные правила не найдены"
+  else
+    audit_info netbird_ssh firewall "Правила NetBird найдены не для всех SSH-портов" "Проверь UFW и вход через отдельную сессию."
   fi
 }
 
@@ -6604,27 +6640,60 @@ nb_summary() { # печатает «уровень|текст» (для Dashboar
 }
 
 # ── SSH только через NetBird ────────────────────────────────────────────────
-nb_ssh_rule_present() { # nb_ssh_rule_present ПОРТ ИНТЕРФЕЙС
+nb_ssh_rule_present() { # 0 matching rule; 1 absent; 2 unknown
   local s
-  s="$(ufw_c status 2>/dev/null)" || return 1
-  grep -qE "^$1/tcp on $2[[:space:]]+(ALLOW|LIMIT)" <<<"$s"
+  s="$(ufw_c status 2>/dev/null)" || return 2
+  grep -q '^Status: active$' <<<"$s" || return 2
+  awk -v port="$1/tcp" -v iface="$2" '
+    $1==port && $2=="on" && $3==iface && ($4=="ALLOW" || $4=="LIMIT") {found=1}
+    END {exit !found}' <<<"$s"
 }
 
-nb_ssh_public() { # nb_ssh_public ПОРТ — доступен ли SSH-порт всем (UFW выключен или есть правило «для всех»)
+nb_ssh_public() { # 0 public rule or no active UFW; 1 no matching rule with deny incoming; 2 unknown
   local s
-  if ! ufw_is_active; then return 0; fi
-  if audit_ufw_allows "$1" tcp; then return 0; fi
-  s="$(ufw_c status 2>/dev/null)"
-  grep -qE '^OpenSSH[[:space:]]+(ALLOW|LIMIT)[[:space:]]+Anywhere' <<<"$s"
+  cmd_exists ufw || return 0
+  s="$(ufw_c status verbose 2>/dev/null)" || return 2
+  if grep -q '^Status: inactive$' <<<"$s"; then return 0; fi
+  grep -q '^Status: active$' <<<"$s" || return 2
+  if audit_ufw_allows "$1" tcp "$s" || grep -qE '^OpenSSH( \(v6\))?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere' <<<"$s"; then return 0; fi
+  grep -q 'Default: deny (incoming)' <<<"$s" || return 2
+  # Broad, application-profile and other unparsed public allowances are ambiguous.
+  if awk '
+    /[[:space:]](ALLOW|LIMIT)( IN)?[[:space:]]+Anywhere( \(v6\))?[[:space:]]*$/ {
+      if ($0 ~ /[[:space:]]on[[:space:]]/) {if ($1=="Anywhere" || $1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1; next}
+      if ($1!~/^[0-9]+(:[0-9]+)?(\/(tcp|udp))?$/) unclear=1
+    } END {exit !unclear}' <<<"$s"; then return 2; fi
+  return 1
+}
+nb_ssh_public_label() {
+  local rc=0
+  nb_ssh_public "$1" || rc=$?
+  case $rc in
+    0) badge warn "UFW не исключает публичный доступ" ;;
+    1) badge off "Публичное правило не найдено" ;;
+    *) badge warn "Состояние UFW неизвестно" ;;
+  esac
+}
+nb_ssh_rule_label() {
+  local rc=0
+  nb_ssh_rule_present "$1" "$2" || rc=$?
+  case $rc in
+    0) printf 'правило NetBird: есть' ;;
+    1) printf 'правило NetBird: нет' ;;
+    *) printf 'правило NetBird: неизвестно' ;;
+  esac
 }
 
 nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
-  local iface=$1 ip=$2 p first
+  local iface=$1 ip=$2 p first rc
   shift 2
   first=$1
   for p in "$@"; do
-    if nb_ssh_rule_present "$p" "$iface"; then
+    rc=0; nb_ssh_rule_present "$p" "$iface" || rc=$?
+    if (( rc == 0 )); then
       ok "Правило для $p/tcp на интерфейсе $iface уже есть."
+    elif (( rc != 1 )); then
+      err "Правила UFW недоступны — изменение отменено."; return 1
     elif ufw allow in on "$iface" to any port "$p" proto tcp >/dev/null; then
       ok "UFW: SSH $p/tcp разрешён на интерфейсе $iface"
     else
@@ -6638,7 +6707,7 @@ nb_ssh_step1() { # nb_ssh_step1 ИНТЕРФЕЙС IP ПОРТ…
 }
 
 nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
-  local iface=$1 p missing=0 s act
+  local iface=$1 p missing=0 s act rc
   shift
   (( $# > 0 )) || return 1
   s="$(ufw_c status verbose 2>/dev/null)" || { err "Статус UFW недоступен."; return 1; }
@@ -6646,12 +6715,14 @@ nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
     err "Нужен активный UFW с политикой deny incoming."; return 1
   fi
   for p in "$@"; do
-    if ! nb_ssh_rule_present "$p" "$iface"; then err "Нет правила NetBird для $p/tcp — сначала шаг 1."; missing=1; fi
+    if ! nb_ssh_rule_present "$p" "$iface"; then err "Правило NetBird для $p/tcp отсутствует или не подтверждено — сначала шаг 1."; missing=1; fi
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc == 2 )); then err "Публичные правила $p/tcp не удалось оценить — проверь UFW вручную."; missing=1; fi
   done
   if (( missing )); then return 1; fi
   echo
-  warn "После этого SSH будет доступен ТОЛЬКО через NetBird. Если NetBird отключится,"
-  hint "зайти можно будет лишь через консоль хостера. Текущие сессии не оборвутся."
+  warn "Будут удалены распознанные публичные правила SSH. Потеря доступа возможна."
+  hint "Сохрани текущую сессию и доступ к консоли хостера. Сложные правила UFW проверяй отдельно."
   hint "Если у хостера есть внешний файрвол — старый публичный доступ закрой и там."
   if ! confirm_word "Вход через NetBird проверен?" "да"; then info "Отменено. Изменений не вносилось."; return 1; fi
   for p in "$@"; do
@@ -6672,7 +6743,8 @@ nb_ssh_step2() { # nb_ssh_step2 ИНТЕРФЕЙС ПОРТ…
   if ! grep -q '^Status: active' <<<"$s" || ! grep -q 'Default: deny (incoming)' <<<"$s"; then err "Политика UFW не подтверждена."; return 1; fi
   missing=0
   for p in "$@"; do
-    if nb_ssh_public "$p" || ! nb_ssh_rule_present "$p" "$iface"; then
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 1 )) || ! nb_ssh_rule_present "$p" "$iface"; then
       warn "Ограничение SSH $p/tcp не подтверждено — проверь UFW."; missing=1
     fi
   done
@@ -6713,7 +6785,7 @@ mod_nb_ssh() {
     header "SSH только через NetBird"
     ui_kv "NetBird" "$iface · $ip" 11
     for p in "${ports[@]}"; do
-      ui_kv "SSH $p" "$(nb_ssh_public "$p" && echo "${C_YELLOW}доступен всем${C_RESET}" || echo "${C_GREEN}закрыт для интернета${C_RESET}")$(nb_ssh_rule_present "$p" "$iface" && echo " · ${C_GREEN}через NetBird: да${C_RESET}" || echo " · через NetBird: нет")" 11
+      ui_kv "SSH $p" "$(nb_ssh_public_label "$p") · $(nb_ssh_rule_label "$p" "$iface")" 11
     done
     echo
     hint "Безопасная схема: шаг 1 добавляет правило, ты проверяешь вход, шаг 2 закрывает публичный SSH."
@@ -6910,7 +6982,7 @@ mod_nb_logs() {
 }
 
 mod_nb_uninstall() {
-  local iface p restricted=0
+  local iface p restricted=0 rc
   local -a sshp=()
   header "NetBird: удаление"
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
@@ -6918,14 +6990,13 @@ mod_nb_uninstall() {
   local detected
   detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
   read -r -a sshp <<<"$detected"
-  if [[ -n $iface ]]; then
-    for p in "${sshp[@]}"; do
-      if nb_ssh_rule_present "$p" "$iface" && ! nb_ssh_public "$p"; then restricted=1; fi
-    done
-  fi
+  for p in "${sshp[@]}"; do
+    rc=0; nb_ssh_public "$p" || rc=$?
+    if (( rc != 0 )); then restricted=1; fi
+  done
   if (( restricted )); then
-    err "SSH сейчас закрыт для интернета и доступен только через NetBird."
-    hint "Удаление NetBird отрежет тебя от сервера. Сначала: NetBird → «SSH только через NetBird» → «Откатить»."
+    err "Публичный доступ SSH не подтверждён — удаление NetBird отменено."
+    hint "Сначала проверь независимый вход и правила UFW; при необходимости используй «Откатить»."
     pause; return 1
   fi
   warn "NetBird будет остановлен и удалён вместе со службой."

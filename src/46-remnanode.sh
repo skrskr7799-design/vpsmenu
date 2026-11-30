@@ -29,6 +29,9 @@ remna_locked() ( # same lock as watchdog, released automatically
 )
 
 remna_start_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — сначала восстанови проверенную копию."; return 1
+  fi
   rcompose up -d || return 1
   rm -f -- "$REMNA_STOP_FLAG"
 }
@@ -41,9 +44,17 @@ remna_stop_apply() {
   fi
 }
 
-remna_restart_apply() { rcompose down && remna_start_apply; }
+remna_restart_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — перезапуск отменён."; return 1
+  fi
+  rcompose down && remna_start_apply
+}
 
 remna_update_apply() {
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    warn "Восстановление не завершено — обновление отменено."; return 1
+  fi
   rcompose pull || { err "pull не удался — нода не остановлена."; return 1; }
   remna_restart_apply
 }
@@ -176,6 +187,7 @@ mod_remna_status() {
   remna_require_compose || { pause; return 1; }
   ui_section "Конфигурация"
   ui_kv "Compose" "$REMNA_COMPOSE" 12
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then ui_line bad "Восстановление не завершено; запуск и Watchdog заблокированы."; fi
   ui_section "Контейнеры"
   rcompose ps -a
   pause
@@ -313,24 +325,33 @@ remna_stage_archive() { # local trusted backup; regular files/directories only
 }
 
 remna_restore_apply() ( # stage and validate before touching live files
-  local archive=$1 target=$2 stage
+  local archive=$1 target=$2 stage marker=${3:-$REMNA_STOP_FLAG.restore-pending} recovery="нет (новая установка)"
   stage="$(mktemp -d)" || return 1
   trap 'rm -rf -- "$stage"' EXIT
   if ! remna_stage_archive "$archive" "$stage"; then err "Архив не прошёл проверку."; return 1; fi
   if ! (cd "$stage/opt/remnanode" && docker compose config -q); then err "Конфигурация из архива не прошла проверку Compose."; return 1; fi
-  remna_restore_backup "$target" || return 1
-  mkdir -p "$target" || return 1
-  if ! cp -a "$stage/opt/remnanode/." "$target/"; then
-    err "Копирование не завершено; возможны частичные изменения. Используй резервную копию."; return 1
+  if [[ -d $target ]]; then
+    remna_restore_backup "$target" || return 1
+    recovery=$BACKUP_RESULT
+  fi
+  # Persist before live writes, including interruption. Keep independent of manual stop.
+  if ! (umask 077; printf '%s\n' "$recovery" >"$marker"); then
+    err "Не удалось установить защиту восстановления — копирование отменено."; return 1
+  fi
+  if ! mkdir -p "$target" || ! cp -a "$stage/opt/remnanode/." "$target/"; then
+    err "Копирование не завершено; возможны частичные изменения. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
   fi
   if ! (cd "$target" && docker compose config -q); then
-    err "Конфигурация после копирования не прошла проверку; не перезапускай ноду."; return 1
+    err "Конфигурация после копирования не прошла проверку. Копия: $recovery"
+    warn "Запуск, перезапуск и Watchdog заблокированы до успешного восстановления."; return 1
   fi
+  rm -f -- "$marker" || { err "Не удалось снять защиту восстановления."; return 1; }
 )
 
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
-  backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
+  backup_pick "*remnanode-*.tar.gz" || { pause; return 0; }
   local f=$BACKUP_PICKED
   if ! remna_archive_paths_ok "$f"; then
     err "Архив повреждён или содержит посторонние пути — восстановление отменено."
@@ -357,6 +378,7 @@ remna_running_status() { # 0 running, 1 stopped, 2 query failed
 remna_is_running() { remna_running_status; }
 
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
   if ! cmd_exists docker || ! service_active docker; then
     if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi

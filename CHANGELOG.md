@@ -1,5 +1,7 @@
 ## 3.5.1 — Reliability, diagnostics and UI unification
 
+- Final verification: explicit unknown UFW state for NetBird SSH checks; all configured ports checked; incomplete Remnanode restore blocks VPSMenu start/restart/update and watchdog until a successful restore.
+
 - Final verification: report partial swap creation when fstab backup/write or swappiness fails; validate numeric memory data before diagnosis.
 
 - Final verification: detect terminal width from the output TTY even when stdin is redirected; guard empty breadcrumb context. PTY tests detect rendering errors.

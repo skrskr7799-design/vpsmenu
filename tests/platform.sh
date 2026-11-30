@@ -69,4 +69,33 @@ docker_install_apply >/dev/null || fail "working Docker/Compose refused"
     remna_start_apply && [[ ! -e $REMNA_STOP_FLAG ]]
   '
 ) || fail "manual stop flag lifecycle"
+# Restore marker survives partial live copy, and clears after successful recovery.
+(
+  target="$TMP/live"; marker="$TMP/restore-pending"
+  mkdir -p "$target"
+  remna_stage_archive() { mkdir -p "$2/opt/remnanode"; echo compose >"$2/opt/remnanode/docker-compose.yml"; }
+  remna_restore_backup() { BACKUP_RESULT="$TMP/pre-restore.tar.gz"; }
+  docker() { return 0; }
+  cp() { return 1; }
+  if remna_restore_apply dummy "$target" "$marker"; then fail "partial restore accepted"; fi
+  [[ -f $marker && $(cat "$marker") == "$TMP/pre-restore.tar.gz" ]] || fail "restore marker missing"
+  unset -f cp
+  remna_restore_apply dummy "$target" "$marker" || fail "recovery restore"
+  [[ ! -e $marker && -s $target/docker-compose.yml ]] || fail "restore marker not cleared"
+) || fail "restore fixtures"
+(
+  export TEST_TMP="$TMP"
+  declare -f remna_start_apply remna_restart_apply remna_update_apply | bash -c '
+    set -uo pipefail
+    source /dev/stdin
+    REMNA_STOP_FLAG="$TEST_TMP/blocked"
+    touch "$REMNA_STOP_FLAG.restore-pending"
+    warn() { :; }
+    rcompose() { echo called >>"$TEST_TMP/blocked.calls"; }
+    for f in remna_start_apply remna_restart_apply remna_update_apply; do
+      if "$f"; then exit 1; fi
+    done
+    [[ ! -e $TEST_TMP/blocked.calls ]]
+  '
+) || fail "restore start guard"
 echo "Platform integration sequence tests: OK"

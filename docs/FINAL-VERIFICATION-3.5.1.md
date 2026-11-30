@@ -30,3 +30,9 @@ This document records evidence, not a guarantee of absence of defects. New featu
 - SEC-03 remains under review: NetBird public-rule status is binary and can confuse query failure with absence; direct rule matching is not comprehensive firewall analysis. Must distinguish unknown and review all callers before merge.
 - SEC-05 staged restore requires backup and validates configuration, but live copy can partially fail and is not atomic; real VM acceptance and explicit residual-risk review remain open.
 - Owner-deferred SEC-01/04/07(Storage path race)/08 unchanged. New CI pending.
+
+## A9.3
+
+At 3e0f441: lint passed, Ubuntu 22.04/24.04 and Debian 12/13 CI passed; Ubuntu 26.04 failed before tests (APT archive/security HTTP connections timed out). Ubuntu 22.04 benchmark single sample: source 30 ms, main status 179 ms, dashboard cold 6117 ms/warm 134 ms, audit quick 2668 ms/full 4934 ms, grouping 2000 logs 53 ms, Doctor quick 1100 ms/resources 1085 ms. No comparative speedup claimed. PTY 10 cases passed.
+
+NetBird status now tri-state, unknown blocks uninstall and restriction operation; audit checks every configured SSH port, avoids claiming real access from UFW rules. Complex rules and host/provider firewall still require external testing. Remnanode restore writes independent persistent marker before live copy; partial failure blocks VPSMenu start/restart/update and watchdog, existing containers not deliberately stopped. Successful restore clears marker only after Compose validation; pre-restore backups now selectable. Restore is still an overlay, not an atomic transaction or exact rollback, and Docker itself is not prevented from starting containers. Real VM test remains mandatory. New CI pending.

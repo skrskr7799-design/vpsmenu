@@ -34,6 +34,11 @@ watchdog_run() ( # lock is held only while this check executes
   now="$(date +%s)"
   wd_state_set last_check "$now"
 
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    wd_state_set status restore_pending
+    log WARN "Watchdog: восстановление не завершено, автозапуск заблокирован."
+    return 0
+  fi
   if [[ -f $REMNA_STOP_FLAG ]]; then
     wd_state_set status stopped
     wd_state_del down_since

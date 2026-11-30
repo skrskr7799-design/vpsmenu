@@ -29,3 +29,5 @@ Not run. For each target OS verify quick/full/targeted modes, timeout and missin
 ## UI acceptance (A8)
 
 Not run on real SSH clients. Inspect main and each submenu at 24/32/48/64/78 columns, color and NO_COLOR; test long usernames/paths/IPv6, tables, audit/doctor warnings, resize, one/two-digit shortcuts, Esc/q, confirmations, pause and Ctrl+C. Verify CLI and export formats remain usable and external tools retain their original output. Automated PTY rendering fixtures complement but do not replace this checklist.
+
+A9 additional: inject copy/validation failure during restore; verify `.restore-pending` marker beside manual stop flag, no VPSMenu start/restart/update or watchdog start, existing running container unaffected by explicit stop commands (file changes can still affect it); recover with verified backup and confirm marker removed. Confirm all configured SSH ports and UFW query failures block unsafe NetBird operations. Test alternate/complex rules and actual external reachability separately.

@@ -90,6 +90,27 @@ if printf 'да\n' | nb_ssh_step2 wt0 22 >/dev/null 2>&1; then bad_ "NetBird: fa
 yes nb_ssh_public 22
 unset -f ufw
 
+# Tri-state UFW failures must not count as absence or allow deletion.
+(
+  ufw_c() { return 1; }
+  rc=0; nb_ssh_public 22 || rc=$?
+  [[ $rc == 2 ]] || exit 1
+  rc=0; nb_ssh_rule_present 22 wt0 || rc=$?
+  [[ $rc == 2 ]] || exit 1
+  audit_reset; audit_check_netbird
+  [[ ${AUD_STATUS[0]} == skip ]] || exit 1
+  : >"$STUB_NB_LOG"
+  if printf 'да\n' | mod_nb_uninstall >/dev/null 2>&1; then exit 1; fi
+  [[ ! -s $STUB_NB_LOG ]]
+) && ok_ || bad_ "unknown UFW guard"
+(
+  detect_ssh_ports() { echo "22 2222"; }
+  printf '22/tcp on wt0              ALLOW       Anywhere\n' >"$STUB_UFW_RULES"
+  audit_reset; audit_check_netbird
+  [[ ${AUD_STATUS[0]} == info ]]
+) && ok_ || bad_ "not all SSH ports have NetBird rule"
+printf '22/tcp              ALLOW       Anywhere\n' >"$STUB_UFW_RULES"
+
 # аудит: подсказка про NetBird и подтверждение закрытого SSH
 audit_reset
 audit_check_netbird
