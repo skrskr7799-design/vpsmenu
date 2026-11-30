@@ -202,11 +202,17 @@ user_add_ssh_key guest
 pass "добавление SSH-ключа из менеджера"
 
 DELETE_TOKEN=""
+DELETE_ALLOWED=0
+DELETE_CALLS=0
 confirm() { return 1; }
-confirm_word() { DELETE_TOKEN=$2; [[ $2 == delete ]]; }
-deluser() { return 0; }
+confirm_word() { DELETE_TOKEN=$2; [[ $DELETE_ALLOWED == 1 && $2 == delete ]]; }
+deluser() { DELETE_CALLS=$((DELETE_CALLS + 1)); [[ $1 == guest ]]; }
+if user_delete_account guest; then fail "удаление без подтверждения запрещено"; fi
+[[ $DELETE_CALLS == 0 ]] || fail "deluser не должен вызываться без подтверждения"
+DELETE_ALLOWED=1
 if user_delete_account guest; then
   [[ $DELETE_TOKEN == delete ]] || fail "удаление должно требовать ASCII-токен delete"
+  [[ $DELETE_CALLS == 1 ]] || fail "deluser должен вызываться ровно один раз"
 else
   fail "тест удаления обычного пользователя должен пройти"
 fi

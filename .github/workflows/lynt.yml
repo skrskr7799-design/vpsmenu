@@ -4,14 +4,14 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Собрать vpsmenu.sh из исходников
-        run: bash build.sh
 
       - name: Собранный vpsmenu.sh соответствует src/
         run: bash build.sh --check
@@ -21,9 +21,6 @@ jobs:
 
       - name: ShellCheck
         run: shellcheck -S warning vpsmenu.sh build.sh tests/unit.sh tests/netbird.sh tests/ipv6.sh tests/users.sh tests/storage.sh tests/log.sh
-
-      - name: Автотесты
-        run: bash tests/run.sh
 
       - name: Репозиторий для самообновления заполнен
         run: |

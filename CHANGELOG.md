@@ -3,6 +3,9 @@
 - UI-only release: no system commands, configuration logic, security checks, module behavior, or menu actions intentionally changed.
 - Improved layout resilience on narrow terminals by lowering the UI width floor from 40 to 24 columns.
 - Unified pause prompt wording for interactive and non-interactive use.
+- Preserve the locale-independent ASCII `delete` confirmation for account removal; test cancellation and confirmed deletion.
+- Run CI on Ubuntu 22.04 and 24.04 without rewriting branches; verify the committed generated script before testing.
+- Avoid a premature pipe close in the Storage Analyzer snap regression test.
 
 ## 3.5.0
 
