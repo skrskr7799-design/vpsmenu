@@ -1,5 +1,7 @@
 ## 3.5.1 — Cosmetic UI Update
 
+- Persistence and operation coordination: locked config/state replacement, staged Remnanode restore, shared watchdog lock and CLI error propagation.
+
 - Service reliability: nftables preflight, Fail2ban rollback, IPv6 state preservation, bounded watchdog actions, accurate service and audit errors.
 
 - Network reliability: reject unknown SSH ports before changes, preserve existing SSH activation mode, validate UFW inputs, require SSH backups and report NetBird rule failures.

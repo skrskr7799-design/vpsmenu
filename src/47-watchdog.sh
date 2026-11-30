@@ -24,10 +24,10 @@ wd_max_attempts() {
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
 
-watchdog_run() { # вызывается таймером systemd: vpsmenu --watchdog
+watchdog_run() ( # lock is held only while this check executes
   [[ -s $REMNA_COMPOSE ]] || return 0
-  install -d -m 0755 "$STATE_DIR" 2>/dev/null
-  exec 9>"$STATE_DIR/watchdog.lock"
+  install -d -m 0755 "$STATE_DIR" 2>/dev/null || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
   local now prev att max probe
@@ -90,8 +90,9 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."
+    return 1
   fi
-}
+)
 
 wd_write_units() {
   if [[ ! -x $INSTALL_PATH ]]; then
@@ -99,7 +100,7 @@ wd_write_units() {
     hint "Сначала: Сам скрипт → «Установить эту копию в систему»."
     return 1
   fi
-  cat >"$WD_SERVICE" <<EOF
+  cat >"$WD_SERVICE" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: проверка Remnanode
 After=docker.service
@@ -108,7 +109,7 @@ After=docker.service
 Type=oneshot
 ExecStart=${INSTALL_PATH} --watchdog
 EOF
-  cat >"$WD_TIMER" <<EOF
+  cat >"$WD_TIMER" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: периодическая проверка Remnanode
 
@@ -125,8 +126,8 @@ EOF
 
 watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
   wd_write_units || return 1
-  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1"; fi
-  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0; fi
+  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1" || return 1; fi
+  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0 || return 1; fi
   if systemctl enable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1; then
     ok "Watchdog включён: проверка каждые $(wd_interval) мин."
     if wd_autorestart_on; then info "Автоперезапуск: включён."; else info "Автоперезапуск: выключен (нода только помечается в меню как упавшая)."; fi

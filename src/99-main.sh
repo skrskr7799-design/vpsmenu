@@ -64,10 +64,12 @@ main_menu() {
 main() {
   case "${1:-}" in
     --install)  self_install; exit $? ;;
-    --update)   check_os; mod_update; exit 0 ;;
+    --update)   check_os; mod_update; exit $? ;;
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    "") ;;
+    *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac
   check_os
   log INFO "Запуск ${APP_NAME} ${APP_VERSION} (${SUDO_USER:-root})"

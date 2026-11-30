@@ -587,14 +587,7 @@ conf_get() { # conf_get КЛЮЧ — значение из /etc/vpsmenu.conf
   awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$CONF_FILE"
 }
 
-conf_set() { # conf_set КЛЮЧ ЗНАЧЕНИЕ
-  touch "$CONF_FILE" && chmod 644 "$CONF_FILE" || return 1
-  if grep -q "^$1=" "$CONF_FILE"; then
-    sed -i "s|^$1=.*|$1=$2|" "$CONF_FILE"
-  else
-    printf '%s=%s\n' "$1" "$2" >>"$CONF_FILE"
-  fi
-}
+conf_set() { kv_write "$CONF_FILE" "$1" "$2" set 644; }
 
 backup_prepare() { install -d -m 0700 "$BACKUP_DIR"; }
 
@@ -604,6 +597,7 @@ backup_files() { # backup_files ШАБЛОН → файлы из каталог�
 
 backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   local prefix=$1 p out
+  BACKUP_RESULT=""
   shift
   local -a rel=()
   for p in "$@"; do
@@ -616,10 +610,9 @@ backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   backup_prepare || return 1
   out="$BACKUP_DIR/${prefix}-$(date +%Y%m%d-%H%M%S).tar.gz"
   [[ -e $out ]] && out="${out%.tar.gz}-$RANDOM.tar.gz"   # две копии в одну секунду не должны затирать друг друга
-  if tar -czf "$out" -C / "${rel[@]}"; then
-    chmod 600 "$out"
+  if (umask 077; tar -czf "$out" -C / "${rel[@]}") && chmod 600 "$out"; then
     BACKUP_RESULT=$out
-    backup_files "${prefix}-*.tar.gz" | tail -n +11 | xargs -r rm -f
+    while IFS= read -r p; do rm -f -- "$p" || warn "Не удалось удалить старую копию: $p"; done < <(backup_files "${prefix}-*.tar.gz" | tail -n +11)
     return 0
   fi
   rm -f "$out"
@@ -659,20 +652,30 @@ kv_get() { # kv_get ФАЙЛ КЛЮЧ
   awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$1"
 }
 
-kv_set() { # kv_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ (значение без символов | & \)
-  install -d -m 0755 "$(dirname "$1")" 2>/dev/null
-  touch "$1" || return 1
-  if grep -q "^$2=" "$1"; then
-    sed -i "s|^$2=.*|$2=$3|" "$1"
-  else
-    printf '%s=%s\n' "$2" "$3" >>"$1"
-  fi
-}
+kv_write() ( # lock and replace a complete file; no sed interpolation
+  local file=$1 key=$2 value=$3 action=$4 mode=$5 dir tmp=""
+  [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
+  dir="$(dirname -- "$file")" || return 1
+  [[ -d $dir ]] || install -d -m 0755 "$dir" || return 1
+  exec 8>"$file.lock" || return 1
+  flock -x -w 5 8 || return 1
+  if [[ $action == del && ! -e $file ]]; then return 0; fi
+  tmp="$(mktemp "$dir/.vpsmenu-kv.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  local input=/dev/null
+  [[ ! -e $file ]] || input=$file
+  if ! VPSMENU_KV_KEY="$key" VPSMENU_KV_VALUE="$value" VPSMENU_KV_ACTION="$action" awk '
+    BEGIN {k=ENVIRON["VPSMENU_KV_KEY"]; v=ENVIRON["VPSMENU_KV_VALUE"]; a=ENVIRON["VPSMENU_KV_ACTION"]}
+    index($0,k "=")==1 {if (!seen++ && a=="set") print k "=" v; next}
+    {print}
+    END {if (!seen && a=="set") print k "=" v}
+  ' "$input" >"$tmp"; then return 1; fi
+  if [[ -e $file ]]; then chmod --reference="$file" "$tmp" || return 1; else chmod "$mode" "$tmp" || return 1; fi
+  mv -fT -- "$tmp" "$file"
+)
 
-kv_del() { # kv_del ФАЙЛ КЛЮЧ
-  [[ -f $1 ]] && sed -i "/^$2=/d" "$1"
-  return 0
-}
+kv_set() { kv_write "$1" "$2" "$3" set 600; }
+kv_del() { kv_write "$1" "$2" "" del 600; }
 
 reboot_prompt() {
   [[ -f /var/run/reboot-required ]] || return 0
@@ -2473,9 +2476,33 @@ remna_require_compose() {
   fi
 }
 
-rcompose() {
-  if [[ ${1:-} == up ]]; then rm -f "$REMNA_STOP_FLAG"; fi
-  (cd "$REMNA_DIR" && docker compose "$@")
+rcompose() { (cd "$REMNA_DIR" && docker compose "$@"); }
+
+remna_locked() ( # same lock as watchdog, released automatically
+  install -d -m 0755 "$STATE_DIR" || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
+  flock -x -w 10 9 || { err "Другая операция Remnanode уже выполняется."; return 1; }
+  "$@"
+)
+
+remna_start_apply() {
+  rcompose up -d || return 1
+  rm -f -- "$REMNA_STOP_FLAG"
+}
+
+remna_stop_apply() {
+  touch "$REMNA_STOP_FLAG" || return 1
+  if ! rcompose down; then
+    warn "Остановка не подтверждена; автоперезапуск оставлен отключённым до ручного запуска."
+    return 1
+  fi
+}
+
+remna_restart_apply() { rcompose down && remna_start_apply; }
+
+remna_update_apply() {
+  rcompose pull || { err "pull не удался — нода не остановлена."; return 1; }
+  remna_restart_apply
 }
 
 remna_edit_compose() {
@@ -2532,12 +2559,12 @@ mod_remna_setup() {
 
   if confirm "Запустить контейнер сейчас?" Y; then
     step "Запуск"
-    if rcompose up -d; then
+    if remna_locked remna_start_apply; then
       ok "Контейнер запущен."
       rcompose ps
       echo; remna_offer_logs
     else
-      err "Не удалось запустить. Проверь конфиг и логи."
+      err "Не удалось запустить. Проверь конфиг и логи."; pause; return 1
     fi
   fi
   pause
@@ -2546,7 +2573,7 @@ mod_remna_setup() {
 mod_remna_start() {
   header "Remnanode: запуск"
   remna_require_compose || { pause; return 1; }
-  if rcompose up -d; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; fi
+  if remna_locked remna_start_apply; then ok "Запущено."; rcompose ps; echo; remna_offer_logs; else err "Не удалось запустить."; pause; return 1; fi
   pause
 }
 
@@ -2555,13 +2582,11 @@ mod_remna_stop() {
   remna_require_compose || { pause; return 1; }
   warn "Контейнер будет остановлен и удалён (docker compose down). Конфиг и тома сохранятся."
   confirm "Остановить Remnanode?" N || { info "Отменено."; pause; return 0; }
-  if rcompose down; then
+  if remna_locked remna_stop_apply; then
     ok "Остановлено."
-    install -d -m 0755 "$STATE_DIR" 2>/dev/null
-    touch "$REMNA_STOP_FLAG"
     hint "Watchdog не будет перезапускать ноду, пока ты сам её не запустишь."
   else
-    err "Не удалось остановить."
+    err "Не удалось остановить."; pause; return 1
   fi
   pause
 }
@@ -2570,10 +2595,10 @@ mod_remna_restart() {
   header "Remnanode: перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  if rcompose down && rcompose up -d; then
+  if remna_locked remna_restart_apply; then
     ok "Перезапущено."; rcompose ps; echo; remna_offer_logs
   else
-    err "Перезапуск не удался."
+    err "Перезапуск не удался."; pause; return 1
   fi
   pause
 }
@@ -2582,13 +2607,8 @@ mod_remna_update() {
   header "Remnanode: обновление и перезапуск"
   remna_require_compose || { pause; return 1; }
   remna_validate || { pause; return 1; }
-  step "Загружаю свежие образы"
-  if ! rcompose pull; then
-    err "pull не удался — ноду НЕ останавливаю, она продолжает работать."
-    pause; return 1
-  fi
-  step "Пересоздаю контейнер"
-  if rcompose down && rcompose up -d; then
+  step "Загружаю образы и пересоздаю контейнер"
+  if remna_locked remna_update_apply; then
     ok "Обновлено и запущено."
     rcompose ps
     if confirm "Удалить старые неиспользуемые образы (docker image prune)?" Y; then
@@ -2596,7 +2616,7 @@ mod_remna_update() {
     fi
     echo; remna_offer_logs
   else
-    err "Не удалось поднять контейнер после обновления."
+    err "Обновление или запуск завершились ошибкой."; pause; return 1
   fi
   pause
 }
@@ -2620,7 +2640,7 @@ mod_remna_edit() {
   remna_require_docker || { pause; return 1; }
   [[ -d $REMNA_DIR ]] || mkdir -p "$REMNA_DIR"
   remna_edit_compose || { pause; return 1; }
-  remna_validate
+  remna_validate || { pause; return 1; }
   hint "Чтобы изменения применились — «Перезапустить»."
   pause
 }
@@ -2683,7 +2703,7 @@ remna_exec() { # remna_exec команда… — интерактивно вн�
   if (( rc == 126 || rc == 127 )); then
     err "Команда «$1» не найдена в контейнере (возможно, другая версия образа)."
   fi
-  return 0
+  return "$rc"
 }
 
 mod_remna_xlogs() {
@@ -2737,6 +2757,31 @@ remna_restore_backup() {
   ok "Текущее состояние сохранено: $BACKUP_RESULT"
 }
 
+remna_stage_archive() { # local trusted backup; regular files/directories only
+  local archive=$1 stage=$2 types
+  remna_archive_paths_ok "$archive" || return 1
+  types="$(LC_ALL=C tar -tvzf "$archive" 2>/dev/null)" || return 1
+  awk 'substr($0,1,1)!="-" && substr($0,1,1)!="d" {bad=1} END {exit bad ? 1 : 0}' <<<"$types" || return 1
+  tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions || return 1
+  [[ -s $stage/opt/remnanode/docker-compose.yml ]]
+}
+
+remna_restore_apply() ( # stage and validate before touching live files
+  local archive=$1 target=$2 stage
+  stage="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  if ! remna_stage_archive "$archive" "$stage"; then err "Архив не прошёл проверку."; return 1; fi
+  if ! (cd "$stage/opt/remnanode" && docker compose config -q); then err "Конфигурация из архива не прошла проверку Compose."; return 1; fi
+  remna_restore_backup "$target" || return 1
+  mkdir -p "$target" || return 1
+  if ! cp -a "$stage/opt/remnanode/." "$target/"; then
+    err "Копирование не завершено; возможны частичные изменения. Используй резервную копию."; return 1
+  fi
+  if ! (cd "$target" && docker compose config -q); then
+    err "Конфигурация после копирования не прошла проверку; не перезапускай ноду."; return 1
+  fi
+)
+
 mod_remna_restore() {
   header "Remnanode: восстановление из бэкапа"
   backup_pick "remnanode-*.tar.gz" || { pause; return 0; }
@@ -2747,17 +2792,10 @@ mod_remna_restore() {
   fi
   warn "Файлы в $REMNA_DIR будут перезаписаны содержимым архива."
   confirm "Восстановить из $(basename "$f")?" N || { info "Отменено."; pause; return 0; }
-  remna_restore_backup "$REMNA_DIR" || { pause; return 1; }
-  if tar -xzf "$f" -C /; then
-    ok "Файлы восстановлены."
-    if cmd_exists docker && [[ -s $REMNA_COMPOSE ]] && remna_validate; then
-      if confirm "Перезапустить Remnanode с восстановленным конфигом?" Y; then
-        rcompose down && rcompose up -d && ok "Перезапущено." && rcompose ps
-      fi
-    fi
-  else
-    err "Не удалось распаковать архив. Возможны частичные изменения; используй сохранённый бэкап."
-    pause; return 1
+  if ! remna_locked remna_restore_apply "$f" "$REMNA_DIR"; then pause; return 1; fi
+  ok "Файлы восстановлены. Существующие файлы вне архива сохранены."
+  if confirm "Перезапустить Remnanode с восстановленным конфигом?" N; then
+    if remna_locked remna_restart_apply; then ok "Перезапущено."; rcompose ps; else err "Перезапуск не удался."; pause; return 1; fi
   fi
   pause
 }
@@ -2820,10 +2858,10 @@ wd_max_attempts() {
 
 wd_enabled() { systemctl is-enabled --quiet "${APP_NAME}-watchdog.timer" 2>/dev/null; }
 
-watchdog_run() { # вызывается таймером systemd: vpsmenu --watchdog
+watchdog_run() ( # lock is held only while this check executes
   [[ -s $REMNA_COMPOSE ]] || return 0
-  install -d -m 0755 "$STATE_DIR" 2>/dev/null
-  exec 9>"$STATE_DIR/watchdog.lock"
+  install -d -m 0755 "$STATE_DIR" 2>/dev/null || return 1
+  exec 9>"$STATE_DIR/watchdog.lock" || return 1
   flock -n 9 || return 0
 
   local now prev att max probe
@@ -2886,8 +2924,9 @@ watchdog_run() { # вызывается таймером systemd: vpsmenu --watc
     log OK "Remnanode перезапущен watchdog."
   else
     log ERROR "Авто-перезапуск Remnanode не помог (попытка $att из $max)."
+    return 1
   fi
-}
+)
 
 wd_write_units() {
   if [[ ! -x $INSTALL_PATH ]]; then
@@ -2895,7 +2934,7 @@ wd_write_units() {
     hint "Сначала: Сам скрипт → «Установить эту копию в систему»."
     return 1
   fi
-  cat >"$WD_SERVICE" <<EOF
+  cat >"$WD_SERVICE" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: проверка Remnanode
 After=docker.service
@@ -2904,7 +2943,7 @@ After=docker.service
 Type=oneshot
 ExecStart=${INSTALL_PATH} --watchdog
 EOF
-  cat >"$WD_TIMER" <<EOF
+  cat >"$WD_TIMER" <<EOF || return 1
 [Unit]
 Description=${APP_NAME}: периодическая проверка Remnanode
 
@@ -2921,8 +2960,8 @@ EOF
 
 watchdog_enable() { # watchdog_enable [АВТОПЕРЕЗАПУСК 0|1 | keep]
   wd_write_units || return 1
-  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1"; fi
-  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0; fi
+  if [[ ${1:-keep} != keep ]]; then conf_set WATCHDOG_AUTORESTART "$1" || return 1; fi
+  if [[ -z "$(conf_get WATCHDOG_AUTORESTART)" ]]; then conf_set WATCHDOG_AUTORESTART 0 || return 1; fi
   if systemctl enable --now "${APP_NAME}-watchdog.timer" >/dev/null 2>&1; then
     ok "Watchdog включён: проверка каждые $(wd_interval) мин."
     if wd_autorestart_on; then info "Автоперезапуск: включён."; else info "Автоперезапуск: выключен (нода только помечается в меню как упавшая)."; fi
@@ -4338,7 +4377,7 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
@@ -4347,15 +4386,23 @@ mod_wizard() {
     printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
-      s|ы) continue ;;
+      s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
-    "$fn"
+    if "$fn"; then
+      completed=$((completed + 1))
+    else
+      failed=$((failed + 1))
+      warn "Шаг завершился ошибкой."
+      confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
+    fi
   done
   header "Мастер быстрой настройки"
-  ok "Все шаги пройдены."
+  info "Шагов без ошибки: $completed · ошибок: $failed · пропущено: $skipped"
+  if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause
+  (( failed == 0 ))
 }
 
 # ══════════════════════════ Самообновление и установка скрипта ══════════════════════════
@@ -7764,10 +7811,12 @@ main_menu() {
 main() {
   case "${1:-}" in
     --install)  self_install; exit $? ;;
-    --update)   check_os; mod_update; exit 0 ;;
+    --update)   check_os; mod_update; exit $? ;;
     --watchdog) watchdog_run; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
+    "") ;;
+    *) err "Неизвестный аргумент: $1"; usage; exit 2 ;;
   esac
   check_os
   log INFO "Запуск ${APP_NAME} ${APP_VERSION} (${SUDO_USER:-root})"

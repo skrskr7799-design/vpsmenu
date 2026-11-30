@@ -74,4 +74,17 @@ audit_check_docker_deep
 conf_set WATCHDOG_INTERVAL invalid
 conf_set WATCHDOG_MAX_ATTEMPTS 999
 [[ $(wd_interval) == 1 && $(wd_max_attempts) == 3 ]] || fail "watchdog invalid config"
+# Config values are literal, not sed replacement strings.
+conf_set TEST_LITERAL 'a&b|c\d=1' || fail "literal config write"
+[[ $(conf_get TEST_LITERAL) == 'a&b|c\d=1' ]] || fail "literal config value changed"
+if conf_set TEST_LITERAL $'bad\nvalue'; then fail "multiline config accepted"; fi
+kv_set "$TMP/kv" test first || fail "kv set"
+kv_set "$TMP/kv" test second || fail "kv replace"
+[[ $(kv_get "$TMP/kv" test) == second ]] || fail "kv value"
+kv_del "$TMP/kv" test || fail "kv delete"
+[[ -z $(kv_get "$TMP/kv" test) ]] || fail "kv delete value"
+# Shared lock excludes a simultaneous manual operation, without touching real services.
+( flock -x 9 || exit 1
+  if flock -n "$TMP/manual.lock" true; then exit 1; fi
+) 9>"$TMP/manual.lock" || fail "flock exclusivity"
 echo "Reliability tests: OK"

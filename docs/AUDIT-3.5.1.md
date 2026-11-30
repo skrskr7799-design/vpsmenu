@@ -64,3 +64,7 @@ Fix pass-1 CI regressions; fail closed on unknown SSH ports, validate UFW input,
 ## A3 pass 3 — service and diagnostics reliability
 
 Validate nftables configuration, propagate reload failures; restore Fail2ban configuration after failed restart; preserve IPv6 config and original sysctl; bound watchdog operations and skip restart on failed compose status; return failure on non-active service; distinguish failed audit sources from healthy results and clarify Docker API finding. Remaining: full archive staging, atomic config persistence, watchdog/manual-operation locking, comprehensive firewall and VM testing, performance and Debian.
+
+## A3 pass 4 — persistence and operation coordination
+
+Atomic locked config/state writes, literal values, private backup creation and whitespace-safe retention; shared Remnanode/watchdog lock for start/stop/restart/update/restore; staged restore with regular-file/directory restriction and Compose checks before and after copying; CLI status propagation and wizard failure reporting. Existing files outside archive are preserved. Restore is not a fully atomic directory transaction: failed copies can leave partial changes and require backup recovery. Live bind mounts, full VM tests and complete module command inventory remain open. Owner-deferred updater trust changes are not made.

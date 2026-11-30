@@ -25,7 +25,7 @@ mod_wizard() {
     "Remnanode|mod_remna_setup"
     "WARP Native|mod_warp"
   )
-  local total=${#steps[@]} i=0 entry title fn ans
+  local total=${#steps[@]} i=0 entry title fn ans failed=0 skipped=0 completed=0
   for entry in "${steps[@]}"; do
     i=$((i + 1))
     title=${entry%%|*}
@@ -34,13 +34,21 @@ mod_wizard() {
     printf '  %s%s%s\n\n' "$C_BOLD" "$title" "$C_RESET"
     read -r -p "  [Enter] выполнить · [s] пропустить · [q] выйти из мастера: " ans || { echo; exit 0; }
     case "${ans,,}" in
-      s|ы) continue ;;
+      s|ы) skipped=$((skipped + 1)); continue ;;
       q|й) info "Мастер завершён досрочно."; pause; return 0 ;;
     esac
-    "$fn"
+    if "$fn"; then
+      completed=$((completed + 1))
+    else
+      failed=$((failed + 1))
+      warn "Шаг завершился ошибкой."
+      confirm "Продолжить мастер?" N || { info "Мастер остановлен."; pause; return 1; }
+    fi
   done
   header "Мастер быстрой настройки"
-  ok "Все шаги пройдены."
+  info "Шагов без ошибки: $completed · ошибок: $failed · пропущено: $skipped"
+  if (( failed )); then warn "Мастер завершён с ошибками."; else info "Проверь итоговое состояние сервера."; fi
   hint "Итоговое состояние: главное меню → «Обзор системы»."
   pause
+  (( failed == 0 ))
 }

@@ -127,7 +127,8 @@ eq "" "$(cat "$STUB_LOG")" "restart критичной службы отменя
 printf 'y\n' | svc_run restart docker.service >/dev/null 2>&1
 eq "restart docker.service" "$(tail -n 1 "$STUB_LOG")" "restart критичной службы по y"
 no svc_run start broken.service
-yes svc_run start foo.service
+no svc_run start foo.service
+yes svc_run start nginx.service
 
 # Security Audit: подменяем источники данных, проверяем правила оценки, разбор данных и исправления
 eval "$(declare -f audit_listen_list | sed '1s/audit_listen_list/audit_listen_list_real/')"

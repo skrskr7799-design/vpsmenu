@@ -5,14 +5,7 @@ conf_get() { # conf_get КЛЮЧ — значение из /etc/vpsmenu.conf
   awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$CONF_FILE"
 }
 
-conf_set() { # conf_set КЛЮЧ ЗНАЧЕНИЕ
-  touch "$CONF_FILE" && chmod 644 "$CONF_FILE" || return 1
-  if grep -q "^$1=" "$CONF_FILE"; then
-    sed -i "s|^$1=.*|$1=$2|" "$CONF_FILE"
-  else
-    printf '%s=%s\n' "$1" "$2" >>"$CONF_FILE"
-  fi
-}
+conf_set() { kv_write "$CONF_FILE" "$1" "$2" set 644; }
 
 backup_prepare() { install -d -m 0700 "$BACKUP_DIR"; }
 
@@ -22,6 +15,7 @@ backup_files() { # backup_files ШАБЛОН → файлы из каталог�
 
 backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   local prefix=$1 p out
+  BACKUP_RESULT=""
   shift
   local -a rel=()
   for p in "$@"; do
@@ -34,10 +28,9 @@ backup_create() { # backup_create ПРЕФИКС путь… → $BACKUP_RESULT
   backup_prepare || return 1
   out="$BACKUP_DIR/${prefix}-$(date +%Y%m%d-%H%M%S).tar.gz"
   [[ -e $out ]] && out="${out%.tar.gz}-$RANDOM.tar.gz"   # две копии в одну секунду не должны затирать друг друга
-  if tar -czf "$out" -C / "${rel[@]}"; then
-    chmod 600 "$out"
+  if (umask 077; tar -czf "$out" -C / "${rel[@]}") && chmod 600 "$out"; then
     BACKUP_RESULT=$out
-    backup_files "${prefix}-*.tar.gz" | tail -n +11 | xargs -r rm -f
+    while IFS= read -r p; do rm -f -- "$p" || warn "Не удалось удалить старую копию: $p"; done < <(backup_files "${prefix}-*.tar.gz" | tail -n +11)
     return 0
   fi
   rm -f "$out"
@@ -77,20 +70,30 @@ kv_get() { # kv_get ФАЙЛ КЛЮЧ
   awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$1"
 }
 
-kv_set() { # kv_set ФАЙЛ КЛЮЧ ЗНАЧЕНИЕ (значение без символов | & \)
-  install -d -m 0755 "$(dirname "$1")" 2>/dev/null
-  touch "$1" || return 1
-  if grep -q "^$2=" "$1"; then
-    sed -i "s|^$2=.*|$2=$3|" "$1"
-  else
-    printf '%s=%s\n' "$2" "$3" >>"$1"
-  fi
-}
+kv_write() ( # lock and replace a complete file; no sed interpolation
+  local file=$1 key=$2 value=$3 action=$4 mode=$5 dir tmp=""
+  [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
+  dir="$(dirname -- "$file")" || return 1
+  [[ -d $dir ]] || install -d -m 0755 "$dir" || return 1
+  exec 8>"$file.lock" || return 1
+  flock -x -w 5 8 || return 1
+  if [[ $action == del && ! -e $file ]]; then return 0; fi
+  tmp="$(mktemp "$dir/.vpsmenu-kv.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  local input=/dev/null
+  [[ ! -e $file ]] || input=$file
+  if ! VPSMENU_KV_KEY="$key" VPSMENU_KV_VALUE="$value" VPSMENU_KV_ACTION="$action" awk '
+    BEGIN {k=ENVIRON["VPSMENU_KV_KEY"]; v=ENVIRON["VPSMENU_KV_VALUE"]; a=ENVIRON["VPSMENU_KV_ACTION"]}
+    index($0,k "=")==1 {if (!seen++ && a=="set") print k "=" v; next}
+    {print}
+    END {if (!seen && a=="set") print k "=" v}
+  ' "$input" >"$tmp"; then return 1; fi
+  if [[ -e $file ]]; then chmod --reference="$file" "$tmp" || return 1; else chmod "$mode" "$tmp" || return 1; fi
+  mv -fT -- "$tmp" "$file"
+)
 
-kv_del() { # kv_del ФАЙЛ КЛЮЧ
-  [[ -f $1 ]] && sed -i "/^$2=/d" "$1"
-  return 0
-}
+kv_set() { kv_write "$1" "$2" "$3" set 600; }
+kv_del() { kv_write "$1" "$2" "" del 600; }
 
 reboot_prompt() {
   [[ -f /var/run/reboot-required ]] || return 0
