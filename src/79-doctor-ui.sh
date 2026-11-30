@@ -21,10 +21,10 @@ doctor_render() {
     done
   done
   echo
-  hint "Диагностика ресурсов: снимок, не постоянный мониторинг. Сеть и службы будут добавлены следующими этапами."
+  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
 }
 doctor_cli() {
-  case $1 in quick|full) ;; *) err "Режим Doctor: quick или full"; return 64 ;; esac
+  case $1 in quick|full|resources|network|services) ;; *) err "Режим Doctor: quick, full, resources, network, services"; return 64 ;; esac
   doctor_scan "$1" || return $?
   doctor_render
   doctor_exit_status
@@ -39,15 +39,22 @@ mod_doctor_scan() {
 menu_doctor() {
   while true; do
     header "VPS Doctor"
-    hint "Диагностика и поиск причин неисправностей · системный этап"
+    hint "Диагностика и поиск причин неисправностей"
     echo
-    menu_item 1 "Быстрая проверка ресурсов"
-    menu_item 2 "Расширенная проверка ресурсов и ядра"
+    menu_item 1 "Быстрая проверка (локальная)"
+    menu_item 2 "Полная диагностика (включая внешние запросы)"
+    echo
+    menu_item 3 "Сервер тормозит — ресурсы и ядро"
+    menu_item 4 "Проблемы с сетью и интернетом"
+    menu_item 5 "Службы, Docker, Remnanode и SSH"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
       1) mod_doctor_scan quick ;;
       2) mod_doctor_scan full ;;
+      3) mod_doctor_scan resources ;;
+      4) mod_doctor_scan network ;;
+      5) mod_doctor_scan services ;;
       0) return 0 ;;
       *) warn "Нет такого пункта."; sleep 1 ;;
     esac

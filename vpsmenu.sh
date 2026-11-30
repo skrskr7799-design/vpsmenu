@@ -85,7 +85,7 @@ ${APP_NAME} ${APP_VERSION} — меню настройки VPS (Ubuntu / Debian)
   ${APP_NAME} --watchdog   разовая проверка Remnanode (вызывается таймером systemd)
   ${APP_NAME} --dashboard  показать Dashboard один раз и выйти (работает и без терминала)
   ${APP_NAME} --audit [quick|full]  проверка безопасности; код выхода 0 — порядок, 1 — есть высокие, 2 — критичные
-  ${APP_NAME} --doctor [quick|full]  диагностика ресурсов; 0 — без находок, 1 — предупреждения, 2 — проблемы, 3 — неполные данные
+  ${APP_NAME} --doctor [quick|full|resources|network|services]  диагностика; 0 — без находок, 1 — предупреждения, 2 — проблемы, 3 — неполные данные
   ${APP_NAME} --version    показать версию
   ${APP_NAME} --help       эта справка
 EOF
@@ -8007,6 +8007,7 @@ doctor_query() {
   (( remaining >= limit )) || limit=$remaining
   LC_ALL=C timeout -k 1 "$limit" "$@"
 }
+doctor_fact() { printf '%s' "${DOC_FACT[$1]:-}"; }
 doctor_uint() { [[ $1 =~ ^(0|[1-9][0-9]{0,12})$ ]]; }
 doctor_exit_status() {
   if (( DOC_COUNTS[bad] )); then return 2; fi
@@ -8015,13 +8016,18 @@ doctor_exit_status() {
   return 0
 }
 doctor_scan() {
-  case $1 in quick|full|resources) ;; *) return 64 ;; esac
+  case $1 in quick|full|resources|network|services) ;; *) return 64 ;; esac
   doctor_reset
   DOC_MODE=$1
-  local start=$SECONDS budget=10
-  [[ $DOC_MODE != full ]] || budget=35
+  local start=$SECONDS budget
+  case $DOC_MODE in quick) budget=15 ;; full) budget=60 ;; *) budget=30 ;; esac
   DOC_DEADLINE=$((start+budget))
-  doctor_system_collect
+  case $DOC_MODE in
+    quick|full) doctor_system_collect; doctor_network_collect; doctor_services_collect ;;
+    resources) doctor_system_collect ;;
+    network) doctor_network_collect ;;
+    services) doctor_services_collect ;;
+  esac
   DOC_ELAPSED=$((SECONDS-start))
   return 0
 }
@@ -8155,6 +8161,308 @@ doctor_system_collect() {
   fi
 }
 
+# ══════════════════════════ VPS Doctor: network ══════════════════════════
+# Quick scan: local route lookup and passive counters, no external probes.
+doctor_route() {
+  local family=$1 dest=$2 output state rc=0
+  output="$(doctor_query ip "-$family" route get "$dest" 2>&1)" || rc=$?
+  if (( rc == 0 )) && [[ $output == *" dev "* && $output != unreachable* && $output != prohibit* && $output != blackhole* ]]; then
+    DOC_FACT["route$family"]=present
+    doctor_add "route$family" network ok "IPv$family: маршрут найден" "Локальный поиск маршрута; доступность интернета не проверена." ""
+  elif (( rc != 0 && rc != 124 && rc != 137 )) && [[ $output == *"Network is unreachable"* || $output == *"No route to host"* ]]; then
+    DOC_FACT["route$family"]=absent
+    state=warn; [[ $family != 6 ]] || state=info
+    doctor_add "route$family" network "$state" "IPv$family: нет маршрута к контрольному адресу" "" "Проверь маршрутизацию, если этот протокол нужен."
+  else
+    doctor_add "route$family" network unknown "IPv$family: маршрут не подтверждён" "" "Проверь iproute2 и policy routing."
+  fi
+}
+doctor_tcp_values() {
+  awk '$1=="Tcp:" && !header {for(i=2;i<=NF;i++) k[$i]=i; header=1; next}
+    $1=="Tcp:" && header {
+      if(!("OutSegs" in k) || !("RetransSegs" in k) || !("CurrEstab" in k)) exit 1
+      a=$(k["OutSegs"]); b=$(k["RetransSegs"]); c=$(k["CurrEstab"])
+      if(a!~/^[0-9]+$/ || b!~/^[0-9]+$/ || c!~/^[0-9]+$/) exit 1
+      print a,b,c; found=1; exit
+    } END{if(!found)exit 1}' "$1"
+}
+doctor_tcp_delta() {
+  awk -v before="$1" -v after="$2" 'BEGIN {
+    if(split(before,a)!=3 || split(after,b)!=3) exit 1
+    for(i=1;i<=3;i++) if(a[i]!~/^[0-9]+$/ || b[i]!~/^[0-9]+$/) exit 1
+    sent=b[1]-a[1]; ret=b[2]-a[2]; if(sent<0 || ret<0)exit 1
+    printf "%.0f %.0f %s\n",sent,ret,b[3]
+  }'
+}
+doctor_tcp() {
+  local first second delta sent ret established state=info
+  if ! first="$(doctor_tcp_values /proc/net/snmp)"; then
+    doctor_add tcp network unknown "TCP: счётчики недоступны" "" ""
+    return
+  fi
+  read -r sent ret established <<<"$first"
+  if [[ $DOC_MODE == quick ]]; then
+    doctor_add tcp network info "TCP: текущие соединения" "Established $established; накопленные retransmissions $ret (не текущие потери)." ""
+    return
+  fi
+  sleep 1
+  if ! second="$(doctor_tcp_values /proc/net/snmp)" || ! delta="$(doctor_tcp_delta "$first" "$second")"; then
+    doctor_add tcp network unknown "TCP: изменение счётчиков не определено" "" "Повтори измерение."
+    return
+  fi
+  read -r sent ret established <<<"$delta"
+  DOC_FACT[tcp_sent]=$sent; DOC_FACT[tcp_retrans]=$ret
+  if awk -v s="$sent" -v r="$ret" 'BEGIN {exit !(s>=100 && r>=5 && r/s>=0.05)}'; then state=warn; fi
+  doctor_add tcp network "$state" "TCP: активность за 1 с" "OutSegs +$sent; RetransSegs +$ret; established $established." "Повторные передачи не равны потерям пакетов; повтори замер под нагрузкой."
+}
+doctor_external() {
+  local family rc state
+  if ! cmd_exists getent; then
+    doctor_add dns network unknown "Resolver: getent недоступен" "" ""
+  else
+    rc=0; doctor_query getent ahostsv4 example.com >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      DOC_FACT[dns]=ok
+      doctor_add dns network ok "Разрешение имени example.com" "Системный resolver вернул IPv4-адрес (возможен кеш)." ""
+    elif (( rc == 124 || rc == 137 )); then
+      doctor_add dns network unknown "Resolver: истёк лимит запроса" "" ""
+    else
+      DOC_FACT[dns]=failed
+      doctor_add dns network warn "Не удалось разрешить example.com" "Один контрольный запрос." "Проверь resolver, маршруты и другие домены."
+    fi
+  fi
+  for family in 4 6; do
+    if [[ $(doctor_fact "route$family") == absent ]]; then
+      doctor_add "https$family" network info "HTTPS IPv$family: пропущено" "Нет маршрута к контрольному адресу." ""
+      continue
+    fi
+    if ! cmd_exists curl; then
+      doctor_add "https$family" network unknown "HTTPS IPv$family: curl недоступен" "" "Не устанавливается автоматически."
+      continue
+    fi
+    rc=0
+    doctor_query curl "-$family" --noproxy '*' --connect-timeout 3 --max-time 4 -fsS -I https://example.com/ >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      DOC_FACT["https$family"]=ok
+      doctor_add "https$family" network ok "HTTPS IPv$family: контрольный ресурс доступен" "example.com, прямое соединение, проверка TLS включена." ""
+    elif (( rc == 124 || rc == 137 )); then
+      doctor_add "https$family" network unknown "HTTPS IPv$family: истёк лимит запроса" "" ""
+    else
+      DOC_FACT["https$family"]=failed; DOC_FACT["https${family}_rc"]=$rc
+      state=warn; [[ $family != 6 ]] || state=info
+      doctor_add "https$family" network "$state" "HTTPS IPv$family: запрос не прошёл" "curl code $rc; причина пока не установлена." "Проверь DNS, TLS, время и маршруты. Один ресурс не определяет состояние всего интернета."
+    fi
+  done
+}
+doctor_network_collect() {
+  doctor_route 4 1.1.1.1
+  doctor_route 6 2606:4700:4700::1111
+  doctor_tcp
+  if [[ $DOC_MODE == full || $DOC_MODE == network ]]; then doctor_external; fi
+}
+
+# ══════════════════════════ VPS Doctor: services and containers ══════════════════════════
+doctor_systemd() {
+  local rows n state=ok
+  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)"; then
+    doctor_add systemd services unknown "Состояние systemd недоступно" "" "Проверь systemd и права доступа."
+    return
+  fi
+  n="$(awk 'NF{n++} END{print n+0}' <<<"$rows")"
+  DOC_FACT[failed_services]=$n
+  (( n == 0 )) || state=warn
+  doctor_add systemd services "$state" "Службы systemd" "Failed services: $n" "Открой Service Manager и Log Analyzer."
+}
+doctor_unit_state() {
+  local data
+  data="$(doctor_query systemctl show "$1" -p LoadState -p ActiveState --no-pager 2>/dev/null)" || return 1
+  awk -F= '$1=="LoadState"{l=$2} $1=="ActiveState"{a=$2}
+    END{if(l=="not-found"){print "missing";exit} if(l==""||a=="")exit 1;print a}' <<<"$data"
+}
+doctor_ssh() {
+  local unit value active=0 known=0 missing=0 config ports
+  for unit in ssh.service sshd.service ssh.socket sshd.socket; do
+    if value="$(doctor_unit_state "$unit")"; then
+      known=$((known+1))
+      case $value in active) active=1; break ;; missing) missing=$((missing+1));; esac
+    fi
+  done
+  if (( active )); then
+    DOC_FACT[ssh_active]=yes
+    doctor_add ssh services ok "SSH: активна служба или socket" "Удалённый вход не проверялся." ""
+  elif (( known == 4 && missing == 4 )); then
+    doctor_add ssh services info "SSH: стандартные юниты не обнаружены" "" "Может использоваться другой SSH-сервер."
+  elif (( known == 4 )); then
+    DOC_FACT[ssh_active]=no
+    doctor_add ssh services warn "SSH: активные стандартные юниты не найдены" "" "Проверь текущую сессию и консоль хостера."
+  else
+    doctor_add ssh services unknown "SSH: состояние юнитов не подтверждено" "" ""
+  fi
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if cmd_exists sshd && config="$(doctor_query sshd -T 2>/dev/null)" && ports="$(detect_ssh_ports "$config")"; then
+      doctor_add ssh_config services info "SSH: эффективная конфигурация прочитана" "Порты sshd -T: $ports; фактическая доступность не подтверждена." ""
+    else
+      doctor_add ssh_config services unknown "SSH: конфигурация недоступна" "" "Проверь sshd -t вручную; Doctor не создаёт /run/sshd."
+    fi
+  fi
+}
+doctor_docker_counts() {
+  awk -F'|' 'NF {
+    if(NF!=3 || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
+    total++; if($2=="running")run++; if($2=="restarting")restart++; if($2=="dead")dead++;
+    if($3~/[(]unhealthy[)]/)unhealthy++;
+  } END{if(bad)exit 1;print total+0,run+0,restart+0,dead+0,unhealthy+0}'
+}
+doctor_docker() {
+  local rows summary total running restarting dead unhealthy state=ok
+  if ! cmd_exists docker; then
+    DOC_FACT[docker]=absent
+    doctor_add docker services info "Docker: команда не найдена" "" ""
+    return
+  fi
+  if ! rows="$(doctor_query docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)" || ! summary="$(doctor_docker_counts <<<"$rows")"; then
+    DOC_FACT[docker]=unknown
+    doctor_add docker services unknown "Docker: состояние контейнеров недоступно" "" "Проверь службу Docker, контекст и доступность daemon."
+    return
+  fi
+  DOC_FACT[docker]=ok
+  read -r total running restarting dead unhealthy <<<"$summary"
+  DOC_FACT[docker_restarting]=$restarting; DOC_FACT[docker_unhealthy]=$unhealthy
+  DOC_FACT[remna_container_state]="$(awk -F'|' -v n="$REMNA_CONTAINER" '$1==n{print $2;exit}' <<<"$rows")"
+  if (( dead || unhealthy )); then state=bad; elif (( restarting )); then state=warn; fi
+  doctor_add docker services "$state" "Docker: контейнеры" "Всего $total; running $running; restarting $restarting; dead $dead; unhealthy $unhealthy." "Остановленные контейнеры могут быть намеренными."
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if doctor_query docker compose version >/dev/null 2>&1; then
+      doctor_add compose services ok "Compose v2 доступен" "" ""
+    else
+      doctor_add compose services unknown "Compose v2 не подтверждён" "" "Проверь наличие совместимого плагина."
+    fi
+    doctor_docker_inspect
+  fi
+}
+doctor_docker_inspect() {
+  local ids summary count oom restarted id
+  local -a containers=()
+  if ! ids="$(doctor_query docker ps -aq --no-trunc 2>/dev/null)"; then
+    doctor_add docker_inspect services unknown "Docker inspect: список недоступен" "" ""
+    return
+  fi
+  if [[ -z $ids ]]; then
+    doctor_add docker_inspect services info "Docker inspect: контейнеров нет" "" ""
+    return
+  fi
+  mapfile -t containers <<<"$ids"
+  if (( ${#containers[@]} > 40 )); then
+    doctor_add docker_inspect services unknown "Docker inspect: превышен лимит 40 контейнеров" "" "Проверь конкретные контейнеры отдельно."
+    return
+  fi
+  for id in "${containers[@]}"; do
+    if [[ ! $id =~ ^[0-9a-f]{12,64}$ ]]; then
+      doctor_add docker_inspect services unknown "Docker inspect: некорректный ID" "" ""
+      return
+    fi
+  done
+  if ! summary="$(doctor_query docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "${containers[@]}" 2>/dev/null | awk 'NF==2 && $1~/^(true|false)$/ && $2~/^[0-9]+$/ {n++;if($1=="true")oom++;if($2>0)r++;next} {bad=1} END{if(bad)exit 1;print n+0,oom+0,r+0}')"; then
+    doctor_add docker_inspect services unknown "Docker inspect: запрос не выполнен" "" ""
+    return
+  fi
+  read -r count oom restarted <<<"$summary"
+  if (( count != ${#containers[@]} )); then
+    doctor_add docker_inspect services unknown "Docker inspect: неполная выборка" "" ""
+    return
+  fi
+  DOC_FACT[docker_oom]=$oom
+  local state=info; (( oom == 0 )) || state=warn
+  doctor_add docker_inspect services "$state" "Docker: OOM и история рестартов" "OOMKilled $oom; контейнеров с RestartCount > 0: $restarted." "Сохранённые состояния и накопленные счётчики, не доказательство текущего цикла."
+}
+doctor_remna() {
+  local docker state stopped=0
+  if [[ ! -s $REMNA_COMPOSE ]]; then
+    doctor_add remna services info "Remnanode: Compose не настроен в стандартном каталоге" "" ""
+    return
+  fi
+  [[ ! -f $REMNA_STOP_FLAG ]] || stopped=1
+  docker="$(doctor_fact docker)"; state="$(doctor_fact remna_container_state)"
+  if [[ $docker != ok ]]; then
+    doctor_add remna services unknown "Remnanode: зависит от доступности Docker" "Docker: ${docker:-unknown}." "Сначала установи причину недоступности Docker."
+  elif [[ $state == running ]]; then
+    DOC_FACT[remna]=running
+    if (( stopped )); then
+      doctor_add remna services warn "Remnanode работает при маркере ручной остановки" "" "Проверь согласованность состояния Watchdog."
+    else
+      doctor_add remna services ok "Remnanode: стандартный контейнер запущен" "Не проверяет работоспособность Xray." ""
+    fi
+  elif (( stopped )); then
+    DOC_FACT[remna]=manual_stop
+    doctor_add remna services info "Remnanode: отмечена ручная остановка" "" "Doctor ничего не запускает."
+  elif [[ -z $state ]]; then
+    doctor_add remna services unknown "Remnanode: стандартное имя контейнера не найдено" "" "Имя контейнера может отличаться; проверь проект Compose."
+  else
+    DOC_FACT[remna]=not_running
+    doctor_add remna services warn "Remnanode: контейнер не в состоянии running" "Docker state: $state." "Проверь Compose и журналы; остановка могла быть намеренной."
+  fi
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then
+    if [[ $docker == ok ]]; then
+      if doctor_query docker compose --project-directory "$REMNA_DIR" -f "$REMNA_COMPOSE" config -q >/dev/null 2>&1; then
+        doctor_add remna_config services ok "Remnanode: Compose config -q пройден" "" ""
+      else
+        doctor_add remna_config services unknown "Remnanode: Compose config -q не подтверждён" "" "Проверь YAML, переменные окружения и Compose."
+      fi
+    fi
+    doctor_watchdog
+  fi
+}
+doctor_watchdog() {
+  local value last now age interval state
+  if ! value="$(doctor_unit_state "${APP_NAME}-watchdog.timer")"; then
+    doctor_add watchdog services unknown "Watchdog: статус таймера недоступен" "" ""
+    return
+  fi
+  if [[ $value != active ]]; then
+    doctor_add watchdog services info "Watchdog: таймер не активен" "Состояние $value; контроль необязателен." ""
+    return
+  fi
+  last="$(wd_state_get last_check)"; now="$(date +%s)"; interval="$(wd_interval)"
+  if ! doctor_uint "$last" || ! doctor_uint "$now" || (( last > now )); then
+    doctor_add watchdog services unknown "Watchdog: время последней проверки недоступно" "" ""
+    return
+  fi
+  age=$((now-last)); state=ok
+  (( age <= interval*120+120 )) || state=warn
+  doctor_add watchdog services "$state" "Watchdog: актуальность проверки" "Последняя проверка $age с назад; интервал $interval мин." "Проверь журнал таймера при устаревших данных."
+}
+doctor_firewall_time() {
+  local out state
+  if cmd_exists ufw; then
+    if out="$(doctor_query ufw status 2>/dev/null)"; then
+      case $out in "Status: active"*) doctor_add ufw services info "UFW: активен" "Не доказательство внешней доступности или блокировки." "" ;;
+        "Status: inactive"*) doctor_add ufw services info "UFW: неактивен" "Возможны другие фильтры." "" ;;
+        *) doctor_add ufw services unknown "UFW: неизвестный статус" "" "" ;; esac
+    else doctor_add ufw services unknown "UFW: запрос не выполнен" "" ""; fi
+  fi
+  if cmd_exists nft; then
+    if doctor_query nft list tables >/dev/null 2>&1; then
+      doctor_add nft services info "nftables: таблицы доступны для чтения" "Не проверяет разрешения отдельных соединений." ""
+    else doctor_add nft services unknown "nftables: запрос недоступен" "" ""; fi
+  fi
+  if ! out="$(doctor_query timedatectl show -p NTPSynchronized --value 2>/dev/null)"; then
+    doctor_add ntp system unknown "NTP: статус синхронизации недоступен" "" ""
+  elif [[ $out == yes || $out == no ]]; then
+    state=ok; [[ $out == yes ]] || state=warn
+    DOC_FACT[ntp]=$out
+    doctor_add ntp system "$state" "Синхронизация времени" "NTPSynchronized=$out" "При ошибках TLS проверь время и службу NTP."
+  else
+    doctor_add ntp system unknown "NTP: неизвестный ответ" "" ""
+  fi
+}
+doctor_services_collect() {
+  doctor_systemd
+  doctor_docker
+  doctor_remna
+  doctor_ssh
+  if [[ $DOC_MODE == full || $DOC_MODE == services ]]; then doctor_firewall_time; fi
+}
+
 # ══════════════════════════ VPS Doctor: interface ══════════════════════════
 
 doctor_render() {
@@ -8178,10 +8486,10 @@ doctor_render() {
     done
   done
   echo
-  hint "Диагностика ресурсов: снимок, не постоянный мониторинг. Сеть и службы будут добавлены следующими этапами."
+  hint "Снимок состояния, не постоянный мониторинг. Выводы ограничены проверенными источниками."
 }
 doctor_cli() {
-  case $1 in quick|full) ;; *) err "Режим Doctor: quick или full"; return 64 ;; esac
+  case $1 in quick|full|resources|network|services) ;; *) err "Режим Doctor: quick, full, resources, network, services"; return 64 ;; esac
   doctor_scan "$1" || return $?
   doctor_render
   doctor_exit_status
@@ -8196,15 +8504,22 @@ mod_doctor_scan() {
 menu_doctor() {
   while true; do
     header "VPS Doctor"
-    hint "Диагностика и поиск причин неисправностей · системный этап"
+    hint "Диагностика и поиск причин неисправностей"
     echo
-    menu_item 1 "Быстрая проверка ресурсов"
-    menu_item 2 "Расширенная проверка ресурсов и ядра"
+    menu_item 1 "Быстрая проверка (локальная)"
+    menu_item 2 "Полная диагностика (включая внешние запросы)"
+    echo
+    menu_item 3 "Сервер тормозит — ресурсы и ядро"
+    menu_item 4 "Проблемы с сетью и интернетом"
+    menu_item 5 "Службы, Docker, Remnanode и SSH"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
       1) mod_doctor_scan quick ;;
       2) mod_doctor_scan full ;;
+      3) mod_doctor_scan resources ;;
+      4) mod_doctor_scan network ;;
+      5) mod_doctor_scan services ;;
       0) return 0 ;;
       *) warn "Нет такого пункта."; sleep 1 ;;
     esac

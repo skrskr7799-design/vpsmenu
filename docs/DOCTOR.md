@@ -7,3 +7,7 @@ Query budget: 10 seconds quick / 35 seconds full for external commands using doc
 Next passes: network, service/Docker/Remnanode checks, correlation rules with evidence and competing causes, confirmed actions using existing modules, private sanitized history/export, UI and real VPS acceptance. No background daemon or additional runtime dependencies.
 
 Tests use synthetic counters and mocked scans. Real host accuracy and timings remain to be measured.
+
+## A7.3–A7.4
+
+Quick collects system resources, local route/TCP counters and service/container snapshots, no external probes. Full and targeted network scans use example.com resolver and direct HTTPS requests, IPv4/IPv6 separately. Single endpoint failure is not general Internet failure. IPv6 absence is informational. TCP deltas are not packet loss rates. Full/services adds SSH effective configuration (no runtime directory creation), Docker inspect (only OOM/restart count, max 40 containers), Compose config -q, Watchdog timer freshness when Remnanode is configured, firewall status and NTP. Running container is not Xray functional health; no config contents, secrets or container names emitted. Remnanode uses standard container name; nonstandard names are unknown. Shared query budget now 15s quick, 60s full, 30s targeted, not strict wall-clock guarantee. A7.1–2 functional CI passed; unused fact lint addressed by fact consumers. Next correlation and action routing. External probes and real service accuracy remain VM acceptance work.

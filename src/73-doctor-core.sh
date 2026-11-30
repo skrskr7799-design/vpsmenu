@@ -26,6 +26,7 @@ doctor_query() {
   (( remaining >= limit )) || limit=$remaining
   LC_ALL=C timeout -k 1 "$limit" "$@"
 }
+doctor_fact() { printf '%s' "${DOC_FACT[$1]:-}"; }
 doctor_uint() { [[ $1 =~ ^(0|[1-9][0-9]{0,12})$ ]]; }
 doctor_exit_status() {
   if (( DOC_COUNTS[bad] )); then return 2; fi
@@ -34,13 +35,18 @@ doctor_exit_status() {
   return 0
 }
 doctor_scan() {
-  case $1 in quick|full|resources) ;; *) return 64 ;; esac
+  case $1 in quick|full|resources|network|services) ;; *) return 64 ;; esac
   doctor_reset
   DOC_MODE=$1
-  local start=$SECONDS budget=10
-  [[ $DOC_MODE != full ]] || budget=35
+  local start=$SECONDS budget
+  case $DOC_MODE in quick) budget=15 ;; full) budget=60 ;; *) budget=30 ;; esac
   DOC_DEADLINE=$((start+budget))
-  doctor_system_collect
+  case $DOC_MODE in
+    quick|full) doctor_system_collect; doctor_network_collect; doctor_services_collect ;;
+    resources) doctor_system_collect ;;
+    network) doctor_network_collect ;;
+    services) doctor_services_collect ;;
+  esac
   DOC_ELAPSED=$((SECONDS-start))
   return 0
 }

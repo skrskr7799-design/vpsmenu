@@ -42,7 +42,51 @@ if doctor_disk_summary <<<"header"; then fail "missing root"; fi
 DOC_DEADLINE=$SECONDS
 if doctor_query touch "$TMP/ran"; then fail "expired budget"; fi
 [[ ! -e $TMP/ran ]] || fail "executed after deadline"
+# Parser regressions, optional IPv6 and unavailable sources.
+cat >"$TMP/snmp" <<'EOF'
+Tcp: CurrEstab RetransSegs OutSegs
+Tcp: 3 20 1000
+EOF
+[[ $(doctor_tcp_values "$TMP/snmp") == '1000 20 3' ]] || fail "TCP fields"
+[[ $(doctor_tcp_delta '1000 20 3' '1200 32 2') == '200 12 2' ]] || fail "TCP delta"
+if doctor_tcp_delta '1000 20 3' '10 1 2'; then fail "TCP counter reset"; fi
+[[ $(doctor_docker_counts <<'EOF'
+web|running|Up 5 minutes (unhealthy)
+remnanode|restarting|Restarting (1) 2 seconds ago
+db|exited|Exited (0) 1 hour ago
+EOF
+) == '3 1 1 0 1' ]] || fail "Docker status parser"
+if doctor_docker_counts <<<"bad output"; then fail "malformed Docker rows"; fi
+(
+  doctor_reset
+  doctor_query() { echo "RTNETLINK answers: Network is unreachable"; return 2; }
+  doctor_route 6 2606:4700:4700::1111
+  [[ $(doctor_fact route6) == absent && ${DOC_COUNTS[info]} == 1 ]] || fail "optional IPv6"
+  doctor_query() { return 124; }
+  doctor_route 4 1.1.1.1
+  [[ ${DOC_COUNTS[unknown]} == 1 ]] || fail "route timeout"
+  doctor_systemd
+  [[ ${DOC_COUNTS[unknown]} == 2 ]] || fail "systemd timeout"
+  cmd_exists() { return 0; }
+  doctor_docker
+  [[ $(doctor_fact docker) == unknown && ${DOC_COUNTS[unknown]} == 3 ]] || fail "Docker timeout"
+) || fail "unavailable sources"
+(
+  doctor_reset; DOC_MODE=quick
+  doctor_query() { printf 'web|exited|Exited (0)\n'; }
+  cmd_exists() { return 0; }
+  doctor_docker
+  [[ $(doctor_fact docker) == ok && ${DOC_COUNTS[ok]} == 1 ]] || fail "intentional stopped container"
+) || fail "Docker fixture"
+(
+  doctor_reset; DOC_MODE=quick
+  doctor_unit_state() { if [[ $1 == ssh.socket ]]; then echo active; else echo missing; fi; }
+  doctor_ssh
+  [[ $(doctor_fact ssh_active) == yes && ${DOC_COUNTS[ok]} == 1 ]] || fail "SSH socket"
+) || fail "SSH fixture"
 doctor_system_collect() { doctor_add simulated resources ok Test; }
+doctor_network_collect() { :; }
+doctor_services_collect() { :; }
 doctor_scan quick || fail "scan"
 [[ ${DOC_COUNTS[ok]} == 1 && $DOC_MODE == quick ]] || fail "scan result"
 doctor_render >/dev/null || fail "render"
