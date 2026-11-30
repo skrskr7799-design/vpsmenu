@@ -46,8 +46,8 @@ jobs:
         run: |
           docker run --rm -e DEBIAN_FRONTEND=noninteractive -e LC_ALL=C.UTF-8 \
             -v "$PWD:/src:ro" "$DISTRO_IMAGE" bash -ec '
-              apt-get update -q
-              apt-get install -y --no-install-recommends bash coreutils diffutils findutils grep sed gawk util-linux tar gzip procps iproute2 python3 systemd ca-certificates
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o APT::Update::Error-Mode=any update -q
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends bash coreutils diffutils findutils grep sed gawk util-linux tar gzip procps iproute2 python3 systemd ca-certificates
               cp -a /src /tmp/vpsmenu
               cd /tmp/vpsmenu
               bash build.sh --check

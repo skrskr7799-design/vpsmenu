@@ -207,4 +207,27 @@ SwapTotal: 0 kB
 SwapFree: 0 kB
 EOF
 if doctor_memory_values "$TMP/malformed-memory"; then fail "malformed memory accepted"; fi
+# History validation and protection of private state.
+printf 'schema\t1\nmode\tquick\ntime\t2026-11-30T00:00:00Z\nfact\tarbitrary_key\t123\n' >"$TMP/invalid-fact"
+chmod 600 "$TMP/invalid-fact"
+if doctor_snapshot_valid "$TMP/invalid-fact"; then fail "unknown metric accepted"; fi
+printf 'schema\t1\nmode\tquick\ntime\t2026-11-30T00:00:00Z\nfact\tcpu_busy\t12345678901234\n' >"$TMP/invalid-fact"
+if doctor_snapshot_valid "$TMP/invalid-fact"; then fail "oversize metric accepted"; fi
+chmod 644 "$DOC_SAVED_PATH"
+if doctor_snapshot_valid "$DOC_SAVED_PATH"; then fail "public snapshot accepted"; fi
+chmod 600 "$DOC_SAVED_PATH"
+ln "$DOC_SAVED_PATH" "$TMP/hardlink" || fail "link fixture"
+if doctor_snapshot_valid "$DOC_SAVED_PATH"; then fail "hardlink accepted"; fi
+rm -f "$TMP/hardlink"
+chmod 777 "$STATE_DIR"
+if doctor_history_prepare; then fail "writable state directory accepted"; fi
+chmod 700 "$STATE_DIR"
+[[ $(stat -c %a "$(doctor_history_dir)/.lock") == 600 ]] || fail "lock permissions"
+doctor_reset
+touch "$REMNA_STOP_FLAG.restore-pending" || fail "restore marker fixture"
+doctor_remna
+doctor_correlate
+cause_has remna_restore_pending || fail "restore pending cause"
+[[ $(doctor_action_route remna_restore_pending) == remna && ${DOC_COUNTS[bad]} -ge 1 ]] || fail "restore pending finding"
+rm -f "$REMNA_STOP_FLAG.restore-pending"
 echo "VPS Doctor core tests: OK"

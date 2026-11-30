@@ -169,6 +169,7 @@ mod_wd_status() {
   ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
   ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
   if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then warn "Восстановление не завершено — Watchdog не запускает ноду."; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
   ui_section "Последние события"

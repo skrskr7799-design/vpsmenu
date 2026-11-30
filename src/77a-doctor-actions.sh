@@ -7,7 +7,7 @@ doctor_action_route() {
     storage_errors) echo logs ;;
     ipv4_route|dns_failure|dns_probe|connection_probe|tls_time|tls_probe|tcp_retrans) echo network ;;
     docker_dependency) echo services ;;
-    remna_state|remna_marker) echo remna ;;
+    remna_state|remna_marker|remna_restore_pending) echo remna ;;
     *) return 1 ;;
   esac
 }

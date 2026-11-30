@@ -1,5 +1,7 @@
 ## 3.5.1 — Reliability, diagnostics and UI unification
 
+- Final verification: validate Doctor history ownership, permissions, links and allowed metrics; report incomplete Remnanode restore in Doctor and Watchdog; fail explicitly on APT index download errors in compatibility CI.
+
 - Final verification: explicit unknown UFW state for NetBird SSH checks; all configured ports checked; incomplete Remnanode restore blocks VPSMenu start/restart/update and watchdog until a successful restore.
 
 - Final verification: report partial swap creation when fstab backup/write or swappiness fails; validate numeric memory data before diagnosis.

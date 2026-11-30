@@ -91,7 +91,9 @@ doctor_correlate_services() {
   local docker unit remna flag
   docker="$(doctor_fact docker)"; unit="$(doctor_fact docker_unit)"
   remna="$(doctor_fact remna)"; flag="$(doctor_fact remna_stop_flag)"
-  if [[ $(doctor_fact remna_configured) == yes && $flag == 0 && $docker != ok && -n $docker ]]; then
+  if [[ $(doctor_fact remna_restore_pending) == yes ]]; then
+    doctor_cause_add remna_restore_pending urgent observed "Незавершённое восстановление Remnanode" "Сохранён защитный маркер восстановления." "Открой Remnanode и проверь резервную копию; заверши восстановление." "Маркер не доказывает остановку уже работающего контейнера; не обходи защиту ручным запуском."
+  elif [[ $(doctor_fact remna_configured) == yes && $flag == 0 && $docker != ok && -n $docker ]]; then
     case $unit in
       inactive|failed)
         doctor_cause_add docker_dependency high supported "Сначала проверь Docker, затем Remnanode" "Docker API недоступен; docker.service=$unit; Compose Remnanode настроен." "Открой Service Manager и журналы Docker, затем повтори диагностику ноды." "Не установлено, почему служба остановлена; возможен иной Docker context." ;;

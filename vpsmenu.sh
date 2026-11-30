@@ -3268,6 +3268,7 @@ mod_wd_status() {
   ui_kv "Попытки" "$(wd_state_get attempts)/$(wd_max_attempts)" 14
   ui_kv "Всего рестартов" "$(wd_state_get restarts_total)" 14
   if [[ -n "$(wd_state_get last_check)" ]]; then ui_kv "Последняя проверка" "$(date -d "@$(wd_state_get last_check)" '+%d.%m %H:%M:%S')" 14; fi
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then warn "Восстановление не завершено — Watchdog не запускает ноду."; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then warn "Нода остановлена вручную — watchdog её не трогает."; fi
   echo
   ui_section "Последние события"
@@ -8708,6 +8709,10 @@ doctor_docker_inspect() {
 }
 doctor_remna() {
   local docker state stopped=0
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    DOC_FACT[remna_restore_pending]=yes
+    doctor_add remna_restore services bad "Remnanode: восстановление не завершено" "Запуск, перезапуск и Watchdog заблокированы в VPSMenu." "Проверь резервную копию и заверши восстановление; не запускай ноду вручную."
+  fi
   if [[ ! -s $REMNA_COMPOSE ]]; then
     doctor_add remna services info "Remnanode: Compose не настроен в стандартном каталоге" "" ""
     return
@@ -8889,7 +8894,9 @@ doctor_correlate_services() {
   local docker unit remna flag
   docker="$(doctor_fact docker)"; unit="$(doctor_fact docker_unit)"
   remna="$(doctor_fact remna)"; flag="$(doctor_fact remna_stop_flag)"
-  if [[ $(doctor_fact remna_configured) == yes && $flag == 0 && $docker != ok && -n $docker ]]; then
+  if [[ $(doctor_fact remna_restore_pending) == yes ]]; then
+    doctor_cause_add remna_restore_pending urgent observed "Незавершённое восстановление Remnanode" "Сохранён защитный маркер восстановления." "Открой Remnanode и проверь резервную копию; заверши восстановление." "Маркер не доказывает остановку уже работающего контейнера; не обходи защиту ручным запуском."
+  elif [[ $(doctor_fact remna_configured) == yes && $flag == 0 && $docker != ok && -n $docker ]]; then
     case $unit in
       inactive|failed)
         doctor_cause_add docker_dependency high supported "Сначала проверь Docker, затем Remnanode" "Docker API недоступен; docker.service=$unit; Compose Remnanode настроен." "Открой Service Manager и журналы Docker, затем повтори диагностику ноды." "Не установлено, почему служба остановлена; возможен иной Docker context." ;;
@@ -8943,7 +8950,7 @@ doctor_action_route() {
     storage_errors) echo logs ;;
     ipv4_route|dns_failure|dns_probe|connection_probe|tls_time|tls_probe|tcp_retrans) echo network ;;
     docker_dependency) echo services ;;
-    remna_state|remna_marker) echo remna ;;
+    remna_state|remna_marker|remna_restore_pending) echo remna ;;
     *) return 1 ;;
   esac
 }
@@ -8989,12 +8996,28 @@ DOC_PREVIOUS_PATH=""
 declare -a DOC_HISTORY_FILES=()
 
 doctor_history_dir() { printf '%s/doctor-history' "$STATE_DIR"; }
+doctor_history_safe_dir() { # reject foreign or writable directory, including symlink
+  local owner mode
+  [[ -d $1 && ! -L $1 ]] || return 1
+  read -r owner mode < <(stat -c '%u %a' -- "$1") || return 1
+  [[ $owner == "$EUID" && $mode =~ ^[0-7]{3,4}$ ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
 doctor_history_prepare() {
   local dir
   dir="$(doctor_history_dir)"
-  [[ ! -L $dir ]] || return 1
+  [[ ! -L $STATE_DIR && ! -L $dir ]] || return 1
+  (umask 077; mkdir -p -- "$STATE_DIR") || return 1
+  doctor_history_safe_dir "$STATE_DIR" || return 1
   (umask 077; mkdir -p -- "$dir") || return 1
+  doctor_history_safe_dir "$dir" || return 1
   chmod 700 -- "$dir"
+}
+doctor_history_safe_file() {
+  local owner links mode
+  [[ -f $1 && ! -L $1 ]] || return 1
+  read -r owner links mode < <(stat -c '%u %h %a' -- "$1") || return 1
+  [[ $owner == "$EUID" && $links == 1 && $mode == 600 ]]
 }
 doctor_fact_keys() {
   printf '%s\n' cpu_busy cpu_iowait cpu_steal mem_available_pct swap_total_kb swap_used_pct load_per_cpu_pct disk_max_pct inode_max_pct psi_cpu psi_memory psi_io oom_records io_error_records tcp_sent tcp_retrans failed_services docker_restarting docker_unhealthy docker_oom
@@ -9022,9 +9045,9 @@ doctor_history_list() {
   local dir path
   dir="$(doctor_history_dir)"
   DOC_HISTORY_FILES=()
-  [[ -d $dir && ! -L $dir ]] || return 0
+  doctor_history_safe_dir "$STATE_DIR" && doctor_history_safe_dir "$dir" || return 0
   while IFS= read -r path; do
-    [[ -f $path && ! -L $path ]] || continue
+    doctor_history_safe_file "$path" || continue
     [[ ${path##*/} =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]{9}-(quick|full|resources|network|services)\.tsv$ ]] || continue
     DOC_HISTORY_FILES+=("$path")
   done < <(find "$dir" -maxdepth 1 -type f -name '*.tsv' -print | LC_ALL=C sort -r)
@@ -9035,12 +9058,22 @@ doctor_history_save_locked() {
   doctor_history_prepare || return 1
   dir="$(doctor_history_dir)"
   [[ ! -L $dir/.lock ]] || return 1
-  exec 8>"$dir/.lock" || return 1
+  if [[ -e $dir/.lock ]]; then
+    # Upgrade the old root-owned regular lock (created with the old umask).
+    local owner links
+    [[ -f $dir/.lock ]] || return 1
+    read -r owner links < <(stat -c '%u %h' -- "$dir/.lock") || return 1
+    [[ $owner == "$EUID" && $links == 1 ]] || return 1
+    chmod 600 -- "$dir/.lock" || return 1
+  fi
+  umask 077
+  exec 8>>"$dir/.lock" || return 1
+  doctor_history_safe_file "$dir/.lock" || return 1
   flock -x -w 5 8 || return 1
   stamp="$(date -u +%Y%m%dT%H%M%SZ-%N)" || return 1
   path="$dir/$stamp-$DOC_MODE.tsv"
   tmp="$(mktemp "$dir/.snapshot.XXXXXXXX")" || return 1
-  if ! doctor_snapshot_write >"$tmp" || ! doctor_snapshot_valid "$tmp" || ! chmod 600 "$tmp" || ! mv -T -- "$tmp" "$path"; then
+  if ! doctor_snapshot_write >"$tmp" || ! chmod 600 "$tmp" || ! doctor_snapshot_valid "$tmp" || ! mv -T -- "$tmp" "$path"; then
     rm -f -- "$tmp"; return 1
   fi
   doctor_history_list
@@ -9068,17 +9101,18 @@ doctor_history_save() {
   return 0
 }
 doctor_snapshot_valid() {
-  [[ -f $1 && ! -L $1 ]] || return 1
+  doctor_history_safe_file "$1" || return 1
   local bytes
   bytes="$(stat -c %s -- "$1")" || return 1
   (( bytes > 0 && bytes <= 65536 )) || return 1
-  LC_ALL=C awk -F '\t' '
+  LC_ALL=C awk -F '\t' -v allowed="$(doctor_fact_keys | paste -sd ' ' -)" '
+    BEGIN {n=split(allowed,k," ");for(i=1;i<=n;i++)keys[k[i]]=1}
     NR==1 {if(NF!=2 || $1!="schema" || $2!="1")exit 1;next}
     NR==2 {if(NF!=2 || $1!="mode" || $2!~/^(quick|full|resources|network|services)$/)exit 1;next}
     NR==3 {if(NF!=2 || $1!="time" || $2!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/)exit 1;next}
-    $1=="finding" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(ok|warn|bad|unknown|info)$/ {if(seen[$1,$2]++)exit 1;next}
-    $1=="cause" && NF==4 && $2~/^[a-z0-9_]+$/ && $3~/^(urgent|high|normal)$/ && $4~/^(observed|supported|possible)$/ {if(seen[$1,$2]++)exit 1;next}
-    $1=="fact" && NF==3 && $2~/^[a-z0-9_]+$/ && $3~/^(0|[1-9][0-9]*)$/ {if(seen[$1,$2]++)exit 1;next}
+    $1=="finding" && NF==3 && length($2)<=64 && $2~/^[a-z0-9_]+$/ && $3~/^(ok|warn|bad|unknown|info)$/ {if(seen[$1,$2]++)exit 1;next}
+    $1=="cause" && NF==4 && length($2)<=64 && $2~/^[a-z0-9_]+$/ && $3~/^(urgent|high|normal)$/ && $4~/^(observed|supported|possible)$/ {if(seen[$1,$2]++)exit 1;next}
+    $1=="fact" && NF==3 && ($2 in keys) && $3~/^(0|[1-9][0-9]{0,12})$/ {if(seen[$1,$2]++)exit 1;next}
     {exit 1} END{if(NR<3 || NR>300)exit 1}' "$1"
 }
 doctor_compare() {
@@ -9146,6 +9180,7 @@ doctor_export() ( # explicit export; private independent pair, no overwrite
 doctor_history_menu() {
   local i pick selected
   header "VPS Doctor — история"
+  if ! doctor_history_prepare; then err "История недоступна: проверь владельца и права каталога."; pause; return 1; fi
   doctor_history_list
   if (( ${#DOC_HISTORY_FILES[@]} == 0 )); then info "История пока пуста."; pause; return 0; fi
   for i in "${!DOC_HISTORY_FILES[@]}"; do

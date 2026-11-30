@@ -133,6 +133,10 @@ doctor_docker_inspect() {
 }
 doctor_remna() {
   local docker state stopped=0
+  if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then
+    DOC_FACT[remna_restore_pending]=yes
+    doctor_add remna_restore services bad "Remnanode: восстановление не завершено" "Запуск, перезапуск и Watchdog заблокированы в VPSMenu." "Проверь резервную копию и заверши восстановление; не запускай ноду вручную."
+  fi
   if [[ ! -s $REMNA_COMPOSE ]]; then
     doctor_add remna services info "Remnanode: Compose не настроен в стандартном каталоге" "" ""
     return
