@@ -80,21 +80,34 @@ geo_set_override() { # empty candidate means restore original primary Compose
   tmp=$(mktemp "$REMNA_DIR/.geodata-override.XXXXXX") || return 1
   if ! install -m 0644 "$candidate" "$tmp" || ! mv -fT -- "$tmp" "$override"; then rm -f -- "$tmp"; return 1; fi
 }
+geo_xray_pid() {
+  local rows
+  rows=$(timeout 10 docker top "$REMNA_CONTAINER" -eo pid,comm 2>/dev/null) || return 1
+  # Remnanode uses rw-core (symlink to Xray); older images may use xray.
+  awk 'NF==2 && $1 ~ /^[0-9]+$/ && ($2=="xray" || $2=="rw-core") { pid=$1; n++ } END { if(n==1) print pid; else exit 1 }' <<<"$rows"
+}
 geo_xray_up() {
-  timeout 10 docker top "$REMNA_CONTAINER" -eo comm 2>/dev/null | grep -qx xray
+  geo_xray_pid >/dev/null
 }
 geo_wait_xray() {
-  local i stable=0
+  local i stable=0 pid last=''
+  info "Ожидание Xray после пересоздания (до 30 проверок). Не прерывай Ctrl+C: операция ещё не завершена."
   for ((i=0;i<30;i++)); do
-    if geo_xray_up; then
-      stable=$((stable+1))
+    if pid=$(geo_xray_pid); then
+      if [[ $pid == "$last" ]]; then stable=$((stable+1)); else stable=1; last=$pid; fi
+      info "Проверка $((i+1))/30: Xray обнаружен (PID $pid), стабильность $stable/3."
       if (( stable >= 3 )); then return 0; fi
-    else stable=0; fi
-    sleep 4
+    else
+      stable=0; last=''
+      info "Проверка $((i+1))/30: ожидаем запуска Xray."
+    fi
+    if (( i < 29 )); then sleep 4; fi
   done
+  err "Запуск Xray не подтверждён за 30 проверок."
   return 1
 }
 geo_recreate() {
+  info "Пересоздание Remnanode с текущим локальным образом."
   rcompose up -d --no-deps --force-recreate --pull never remnanode && geo_wait_xray
 }
 geo_current_image_ok() {
