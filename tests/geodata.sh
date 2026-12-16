@@ -75,4 +75,47 @@ curl() {
 geo_download_file https://example.invalid asset.dat geoip.dat "$tmp/download"
 ASSET=bad
 if geo_download_file https://example.invalid asset.dat geoip.dat "$tmp/download"; then echo 'expected checksum failure' >&2; exit 1; fi
+# Health detection: current Remnanode alias, legacy name, absent core, query error.
+(
+  timeout() {
+    [[ "$*" == '10 docker top remnanode -eo pid,comm' ]] || return 1
+    printf '%s\n' "$TOP_ROWS"
+    return "$TOP_RC"
+  }
+  TOP_RC=0
+  TOP_ROWS=$'PID COMMAND\n12 rw-node\n13 rw-core'
+  [[ $(geo_xray_pid) == 13 ]]
+  geo_xray_up
+  TOP_ROWS=$'PID COMMAND\n12 rw-node\n14 xray'
+  [[ $(geo_xray_pid) == 14 ]]
+  geo_xray_up
+  TOP_ROWS=$'PID COMMAND\n12 rw-node\n15 xray-helper'
+  if geo_xray_up; then echo 'false positive health' >&2; exit 1; fi
+  TOP_ROWS=$'PID COMMAND\n13 rw-core\n14 xray'
+  if geo_xray_up; then echo 'ambiguous health' >&2; exit 1; fi
+  TOP_ROWS=$'PID COMMAND\n13 rw-core'
+  TOP_RC=1
+  if geo_xray_up; then echo 'failed query accepted' >&2; exit 1; fi
+)
+# A restarting process must not count as stable; use persistent call counter
+# because geo_xray_pid runs in command substitution.
+(
+  printf '0\n' >"$tmp/health-count"
+  geo_xray_pid() {
+    local n
+    read -r n <"$tmp/health-count"
+    n=$((n+1))
+    printf '%s\n' "$n" >"$tmp/health-count"
+    case $n in
+      1|2) printf '101\n' ;;
+      3|4|5) printf '102\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  sleep() { :; }
+  geo_wait_xray
+  [[ $(cat "$tmp/health-count") == 5 ]]
+  geo_xray_pid() { return 1; }
+  if geo_wait_xray; then echo 'missing core accepted' >&2; exit 1; fi
+)
 echo 'GeoData tests OK'

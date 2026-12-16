@@ -9,3 +9,7 @@ Menu 7 → 15. Setup also offers Full + Expanded before starting a new node.
 - A shared Remnanode/Watchdog lock protects operations. A recovery marker blocks normal restart if rollback fails or the process is interrupted during activation. Inspect the recovery override path in the marker before manual repair. Do not remove the marker until recovery is verified.
 - Optional systemd timer runs Mondays at 04:00 local VPS time with up to 45 minutes jitter; it skips stopped nodes or unmanaged bases. If files change, connections will briefly drop during recreation. No timer is enabled by default. A successful install on a running node is required before enabling it.
 - No panel or Xray routing profile changes. Not all category semantics are guaranteed across upstream releases; check real routing and resource consumption on a test VPS before rollout.
+
+### Interrupted activation
+
+If an activation was interrupted, do not remove the recovery marker blindly. Check the marker, saved override, current Compose mapping, actual container mounts, file hashes and Xray process/client traffic. Preserve the saved override as the rollback configuration before clearing the marker under the shared lock. An empty saved override means the primary Compose was in use before activation. The 3.6.1 health check recognizes both `rw-core` and `xray` and requires three observations of the same PID; it shows progress while waiting. A successful process check is not proof of working traffic.
