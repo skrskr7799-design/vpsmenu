@@ -111,6 +111,10 @@ mod_remna_setup() {
 
   remna_validate || { pause; return 1; }
 
+  if confirm "Подключить GeoIP Full + GeoSite Expanded перед запуском?" N; then
+    remna_locked geo_install_apply || { err "Geodata не применены."; pause; return 1; }
+  fi
+
   if confirm "Запустить контейнер сейчас?" Y; then
     step "Запуск"
     if remna_locked remna_start_apply; then
@@ -220,6 +224,7 @@ menu_remna() {
     menu_item 12 "Бэкап конфигов"
     menu_item 13 "Восстановить из бэкапа"
     menu_item 14 "Watchdog (контроль и автоперезапуск)"
+    menu_item 15 "GeoData Manager (GeoIP / GeoSite)"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
@@ -237,6 +242,7 @@ menu_remna() {
       12) mod_remna_backup ;;
       13) mod_remna_restore ;;
       14) menu_watchdog ;;
+      15) menu_geodata ;;
       0)  return 0 ;;
       *)  warn "Нет такого пункта."; sleep 1 ;;
     esac
