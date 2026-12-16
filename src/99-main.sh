@@ -70,6 +70,7 @@ main() {
     --install)  self_install; exit $? ;;
     --update)   check_os; mod_update; exit $? ;;
     --watchdog) watchdog_run; exit $? ;;
+    --geodata-update) remna_locked geo_auto_apply; exit $? ;;
     --dashboard) os_pretty_init; dash_render 1; exit 0 ;;
     --audit)    os_pretty_init; audit_cli "${2:-quick}"; exit $? ;;
     --doctor)   os_pretty_init; doctor_cli "${2:-quick}"; exit $? ;;
