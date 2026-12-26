@@ -78,7 +78,7 @@ dash_system() {
   while read -r _ size used avail pct mnt; do
     (( shown >= 4 )) && break
     pct=${pct%\%}
-    ui_meter "$(ui_trunc "$mnt" 7)" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
+    ui_meter "$mnt" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
     if [[ $pct =~ ^[0-9]+$ ]] && (( pct >= 85 )); then diskhot=1; fi
     shown=$(( shown + 1 ))
   done < <(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | tail -n +2)
@@ -95,7 +95,7 @@ dash_network() {
     esac
     read -r a1 a2 _ <<<"$addrs"
     case $state in UP) col=$C_GREEN ;; DOWN) col=$C_RED ;; *) col=$C_DIM ;; esac
-    ui_kv "$(ui_trunc "$name" 9)" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
+    ui_kv "$name" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
   done < <(ip -brief addr 2>/dev/null)
   if (( hidden > 0 )); then ui_kv "Docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
   nbs="$(nb_summary)"
@@ -281,7 +281,7 @@ mod_dashboard() {
     dash_render "$force"
     force=0
     echo
-    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
+    ui_wrap "  " "${C_ACCENT}[r]$C_RESET обновить · ${C_ACCENT}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_ACCENT}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key

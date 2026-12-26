@@ -579,7 +579,7 @@ audit_report() { # печатает находки по категориям (б
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
       last=${AUD_CAT[$i]}
-      ui_section "${AUD_CATNAME[$last]:-$last}"
+      if (( adaptive )); then ui_section "${AUD_CATNAME[$last]:-$last}"; else ui_section_legacy "${AUD_CATNAME[$last]:-$last}"; fi
     fi
     pen=""
     case ${AUD_STATUS[$i]} in
@@ -614,8 +614,8 @@ audit_summary() {
   local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
-  ui_section "Итог"
   if (( adaptive )); then
+    ui_section "Итог"
     ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
     bw=$((UI_W-4)); (( bw<=20 )) || bw=20
     printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
@@ -627,7 +627,8 @@ audit_summary() {
     ui_kv "Пройдено" "${AUD_N[ok]}" 10
     return 0
   fi
-  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
+  ui_section_legacy "Итог"
+  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good legacy)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
 }
@@ -644,7 +645,7 @@ audit_save_report() { # сохраняет отчёт в текстовый фа
   backup_prepare || return 1
   f="$BACKUP_DIR/audit-${AUD_MODE}-$(date +%Y%m%d-%H%M%S).txt"
   (
-    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_ACCENT=''
     printf 'Аудит безопасности (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
     audit_report
     audit_summary

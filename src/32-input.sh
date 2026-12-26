@@ -47,7 +47,7 @@ read_choice() {
     hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 k || { echo; exit 0; }
     case $k in
       "") ;;                                   # Enter без ввода — спросить снова

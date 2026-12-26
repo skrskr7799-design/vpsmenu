@@ -99,7 +99,7 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_ACCENT}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
       "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
@@ -135,7 +135,7 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
     echo
     hint "$hintline"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
       [1-9])

@@ -3,7 +3,9 @@
 doctor_render_summary() {
   ui_section "Результат"
   ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
-  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
+  if (( DOC_COUNTS[bad] > 0 )); then ui_line bad "Проблемы: ${DOC_COUNTS[bad]}"; else ui_line off "Проблемы: 0"; fi
+  if (( DOC_COUNTS[warn] > 0 )); then ui_line warn "Предупреждения: ${DOC_COUNTS[warn]}"; else ui_line off "Предупреждения: 0"; fi
+  ui_line ok "OK: ${DOC_COUNTS[ok]}"
   ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
   ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo

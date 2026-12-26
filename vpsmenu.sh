@@ -118,11 +118,19 @@ fi
 
 # ══════════════════════════ Оформление: цвета, сообщения, заголовок, пункты меню ══════════════════════════
 
-if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
-  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'; C_DIM=$'\e[2m'
-  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_CYAN=$'\e[36m'
-else
-  C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+# MZT CONTROL semantic palette; leave the user's terminal background alone.
+# Basic ANSI fallback for older SSH clients and no colors for redirected output.
+C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_ACCENT=''
+if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'
+  if [[ ${TERM:-} == *256color* || ${COLORTERM:-} == truecolor || ${COLORTERM:-} == 24bit ]]; then
+    C_ACCENT=$'\e[38;5;183m'; C_DIM=$'\e[38;5;246m'
+    C_GREEN=$'\e[38;5;114m'; C_YELLOW=$'\e[38;5;179m'
+    C_RED=$'\e[38;5;203m'; C_CYAN=$'\e[38;5;109m'
+  else
+    C_ACCENT=$'\e[35m'; C_DIM=$'\e[2m'
+    C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_CYAN=$'\e[36m'
+  fi
 fi
 
 touch "$LOG_FILE" 2>/dev/null && chmod 600 "$LOG_FILE" 2>/dev/null
@@ -149,9 +157,9 @@ warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; log WARN "$*"; }
 
 err()  { printf '%s[✘]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; log ERROR "$*"; }
 
-step() { printf '\n%s%s▶ %s%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; log STEP "$*"; }
+step() { printf '\n'; ui_wrap "${C_ACCENT}▶${C_RESET} " "$*" "  " "${C_BOLD}${C_ACCENT}"; log STEP "$*"; }
 
-hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
+hint() { ui_wrap "    " "$*" "    " "$C_DIM"; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
@@ -214,10 +222,11 @@ hr() { printf '  %s%s%s\n' "$C_DIM" "$(ui_rule $(( UI_W - 2 )))" "$C_RESET"; }
 # lines; on wrapped values strip SGR rather than split an escape sequence.
 # Width uses Bash UTF-8 characters (Russian/Latin/box drawing), not full wcwidth.
 ui_wrap() { # first prefix, text, continuation prefix
-  local prefix=$1 value=$2 next=$3 plain chunk tail room cut i line
+  local prefix=$1 value=$2 next=$3 style=${4:-} plain chunk tail room cut i line reset=""
+  [[ -z $style ]] || reset=$C_RESET
   ui_visible_text "$value" plain
   if [[ $plain != *$'\n'* ]] && (( $(ui_vlen "$prefix") + ${#plain} <= UI_W )); then
-    printf '%s%s\n' "$prefix" "$value"
+    printf '%s%s%s%s\n' "$prefix" "$style" "$value" "$reset"
     return 0
   fi
   while IFS= read -r line; do
@@ -226,7 +235,7 @@ ui_wrap() { # first prefix, text, continuation prefix
       room=$((UI_W-$(ui_vlen "$prefix")))
       if (( room < 1 )); then prefix=""; room=$UI_W; fi
       if (( ${#line} <= room )); then
-        printf '%s%s\n' "$prefix" "$line"
+        printf '%s%s%s%s\n' "$prefix" "$style" "$line" "$reset"
         prefix=$next
         break
       fi
@@ -237,7 +246,7 @@ ui_wrap() { # first prefix, text, continuation prefix
           if [[ ${chunk:i:1} == " " ]]; then cut=$i; break; fi
         done
       fi
-      printf '%s%s\n' "$prefix" "${line:0:cut}"
+      printf '%s%s%s%s\n' "$prefix" "$style" "${line:0:cut}" "$reset"
       tail="${line:cut}"
       while [[ $tail == " "* ]]; do tail="${tail:1}"; done
       line=$tail; prefix=$next
@@ -246,7 +255,13 @@ ui_wrap() { # first prefix, text, continuation prefix
   return 0
 }
 # ── Блоки интерфейса ────────────────────────────────────────────────────────
-ui_section() { # ui_section "Название" — разделитель с заголовком
+ui_section() { # ui_section "Название" — заголовок без рамки, переносим целиком
+  printf '\n'
+  ui_wrap "  " "$1" "  " "${C_BOLD}${C_ACCENT}"
+}
+
+# Non-interactive audit reports keep the established text format.
+ui_section_legacy() {
   local t=$1 n
   t="$(ui_trunc "$t" $(( UI_W - 9 )))"
   n=$(( UI_W - ${#t} - 6 ))
@@ -258,7 +273,7 @@ ui_kv() { # ui_kv "Метка" "значение" [ширина метки]
   [[ $w =~ ^[1-9][0-9]?$ ]] || w=9
   # Long labels and narrow terminals use an indented second line.
   if (( UI_W < 40 || ${#label} > w || UI_W-w-3 < 16 )); then
-    ui_wrap "  $C_DIM" "$label$C_RESET" "  "
+    ui_wrap "  " "$label" "  " "$C_DIM"
     ui_wrap "    " "$value" "    "
   else
     prefix="  $(ui_pad "$C_DIM$label$C_RESET" "$w") "
@@ -279,7 +294,7 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
 
 # Content numbers are not menu keys.
 ui_numbered() {
-  ui_wrap "$(printf '  %s%2s%s  ' "$C_CYAN" "$1" "$C_RESET")" "$2" "      "
+  ui_wrap "$(printf '  %s%2s%s  ' "$C_ACCENT" "$1" "$C_RESET")" "$2" "      "
 }
 ui_table_line() {
   ui_wrap "  " "$1" "    "
@@ -315,7 +330,8 @@ ui_service_rows() {
 }
 
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
-  local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
+  local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level full="━" empty="─"
+  if [[ ${4:-} == legacy ]]; then full="█"; empty="░"; fi
   [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
   pct=$((10#$pct))
   [[ $w =~ ^[1-9][0-9]?$ ]] || w=1
@@ -325,9 +341,9 @@ ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% з
   if [[ $mode == good ]]; then level=$(( 100 - pct )); fi
   if (( level >= 90 )); then col=$C_RED; elif (( level >= 70 )); then col=$C_YELLOW; else col=$C_GREEN; fi
   out+="$col"
-  for (( i = 0; i < filled; i++ )); do out+="█"; done
+  for (( i = 0; i < filled; i++ )); do out+="$full"; done
   out+="$C_DIM"
-  for (( i = filled; i < w; i++ )); do out+="░"; done
+  for (( i = filled; i < w; i++ )); do out+="$empty"; done
   out+="$C_RESET"
   printf '%s' "$out"
 }
@@ -376,7 +392,7 @@ ui_spin() { # ui_spin "Сообщение" команда… — команда 
   "$@" >"$out" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    printf '\r  %s%s%s %s' "$C_CYAN" "${frames:$(( i % 10 )):1}" "$C_RESET" "$msg"
+    printf '\r  %s%s%s %s' "$C_ACCENT" "${frames:$(( i % 10 )):1}" "$C_RESET" "$msg"
     i=$(( i + 1 ))
     sleep 0.1
   done
@@ -395,25 +411,14 @@ ui_spin() { # ui_spin "Сообщение" команда… — команда 
 
 # ── Заголовок экрана с «хлебными крошками» ──────────────────────────────────
 header() { # header "Название экрана"
-  local title=${1:-} caller=${FUNCNAME[1]:-} left right inner gap path="" i fn t leaf lastmenu=""
+  local title=${1:-} caller=${FUNCNAME[1]:-} path="" i fn t leaf lastmenu=""
   if [[ -t 1 ]] && command -v clear >/dev/null 2>&1; then clear; fi
   UI_MENU_ITEMS=()
   ui_refresh_size
 
-  left="VPS MENU  v${APP_VERSION}"
-  right="${OS_PRETTY} · ${UI_HOST}"
-  if (( UI_COMPACT )); then
-    echo
-    ui_wrap "  ${C_BOLD}${C_CYAN}VPS MENU${C_RESET} " "${C_DIM}v${APP_VERSION} · ${UI_HOST}${C_RESET}" "  "
-  else
-    inner=$(( UI_W - 4 ))
-    if (( ${#left} + ${#right} + 4 > inner )); then right="$(ui_trunc "$right" $(( inner - ${#left} - 4 )))"; fi
-    gap=$(( inner - 2 - ${#left} - ${#right} ))
-    if (( gap < 1 )); then gap=1; fi
-    printf '\n  %s╭%s╮%s\n' "$C_DIM" "$(ui_rule "$inner")" "$C_RESET"
-    printf '  %s│%s %s%s%s%*s%s%s%s %s│%s\n' "$C_DIM" "$C_RESET" "${C_BOLD}${C_CYAN}" "$left" "$C_RESET" "$gap" "" "$C_DIM" "$right" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '  %s╰%s╯%s\n' "$C_DIM" "$(ui_rule "$inner")" "$C_RESET"
-  fi
+  printf '\n'
+  ui_wrap "  ${C_BOLD}${C_ACCENT}" "VPS MENU${C_RESET}  ${C_DIM}v${APP_VERSION}${C_RESET}" "  "
+  ui_wrap "  " "${OS_PRETTY} · ${UI_HOST}" "  " "$C_DIM"
 
   # путь по вложенным меню берём из стека вызовов
   for (( i = ${#FUNCNAME[@]} - 1; i >= 1; i-- )); do
@@ -424,10 +429,10 @@ header() { # header "Название экрана"
   done
   leaf="${title#[0-9]*. }"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
-  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || -z $leaf ]]; then leaf=""; fi
+  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || $caller == main_menu_render || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
   ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
-  hr
+  printf '\n'
 }
 
 menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или буква; 0 («назад/выход») приглушён
@@ -435,7 +440,7 @@ menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или 
   if [[ $1 == 0 ]]; then
     ui_wrap "$(printf '  %s%2s%s  ' "$C_DIM" "$1" "$C_RESET")" "$C_DIM$2$C_RESET" "      "
   else
-    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET")" "$2" "      "
+    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_ACCENT}" "$1" "$C_RESET")" "$2" "      "
   fi
 }
 
@@ -499,7 +504,7 @@ read_choice() {
     hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 k || { echo; exit 0; }
     case $k in
       "") ;;                                   # Enter без ввода — спросить снова
@@ -3148,11 +3153,14 @@ geo_download_file() {
 }
 geo_download() {
   local dir=$1 tag base
+  step "Поиск актуального релиза GeoData"
   tag=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 \
     https://api.github.com/repos/XTLS/Xray-rules-dat/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') || return 1
   [[ $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || return 1
   base="https://github.com/XTLS/Xray-rules-dat/releases/download/$tag"
+  step "GeoIP Full: загрузка и SHA-256"
   geo_download_file "$base" geoip-full.dat geoip.dat "$dir" || return 1
+  step "GeoSite Expanded: загрузка и SHA-256"
   geo_download_file "$base" geosite-expand.dat geosite.dat "$dir" || return 1
   printf '%s\n' "$tag" >"$dir/release"
 }
@@ -3286,6 +3294,7 @@ geo_install_apply() {
   fi
   candidate=$(mktemp "$root/.candidate.XXXXXX") || return 1
   if ! geo_render_override "$dir" >"$candidate"; then rm -f -- "$candidate"; return 1; fi
+  step "Применение конфигурации GeoData"
   geo_activate "$candidate"; rc=$?
   rm -f -- "$candidate"
   if (( rc != 0 )) && [[ ! -e $REMNA_STOP_FLAG.restore-pending ]]; then rm -rf -- "$dir"; fi
@@ -5156,6 +5165,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
   new_ver="$(script_version_of "$1")"
   old_ver="$APP_VERSION"
   ts="$(date +%Y%m%d-%H%M%S)"
+  step "Подготовка резервной копии"
   backup_prepare || return 1
   src="$INSTALL_PATH"
   [[ -f $src ]] || src="$SELF"
@@ -5169,6 +5179,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
     conf_set GITHUB_REPO "$(update_repo)"
     conf_set GITHUB_BRANCH "$(update_branch)"
   fi
+  step "Установка проверенного файла"
   if ! install -m 0755 -o root -g root "$1" "$INSTALL_PATH"; then
     err "Не удалось записать $INSTALL_PATH."
     return 1
@@ -5193,7 +5204,7 @@ mod_update() {
 
   local tmp remote
   tmp="$(mktemp)"
-  step "Проверяю обновления"
+  step "Загрузка и проверка версии"
   if ! update_fetch "$tmp"; then rm -f "$tmp"; pause; return 1; fi
   remote="$(script_version_of "$tmp")"
   info "Версия в репозитории: $remote"
@@ -5338,7 +5349,7 @@ dash_system() {
   while read -r _ size used avail pct mnt; do
     (( shown >= 4 )) && break
     pct=${pct%\%}
-    ui_meter "$(ui_trunc "$mnt" 7)" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
+    ui_meter "$mnt" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
     if [[ $pct =~ ^[0-9]+$ ]] && (( pct >= 85 )); then diskhot=1; fi
     shown=$(( shown + 1 ))
   done < <(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | tail -n +2)
@@ -5355,7 +5366,7 @@ dash_network() {
     esac
     read -r a1 a2 _ <<<"$addrs"
     case $state in UP) col=$C_GREEN ;; DOWN) col=$C_RED ;; *) col=$C_DIM ;; esac
-    ui_kv "$(ui_trunc "$name" 9)" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
+    ui_kv "$name" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
   done < <(ip -brief addr 2>/dev/null)
   if (( hidden > 0 )); then ui_kv "Docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
   nbs="$(nb_summary)"
@@ -5541,7 +5552,7 @@ mod_dashboard() {
     dash_render "$force"
     force=0
     echo
-    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
+    ui_wrap "  " "${C_ACCENT}[r]$C_RESET обновить · ${C_ACCENT}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_ACCENT}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key
@@ -5665,7 +5676,7 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_ACCENT}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
       "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
@@ -5701,7 +5712,7 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
     echo
     hint "$hintline"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
       [1-9])
@@ -6570,7 +6581,7 @@ audit_report() { # печатает находки по категориям (б
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
       last=${AUD_CAT[$i]}
-      ui_section "${AUD_CATNAME[$last]:-$last}"
+      if (( adaptive )); then ui_section "${AUD_CATNAME[$last]:-$last}"; else ui_section_legacy "${AUD_CATNAME[$last]:-$last}"; fi
     fi
     pen=""
     case ${AUD_STATUS[$i]} in
@@ -6605,8 +6616,8 @@ audit_summary() {
   local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
-  ui_section "Итог"
   if (( adaptive )); then
+    ui_section "Итог"
     ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
     bw=$((UI_W-4)); (( bw<=20 )) || bw=20
     printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
@@ -6618,7 +6629,8 @@ audit_summary() {
     ui_kv "Пройдено" "${AUD_N[ok]}" 10
     return 0
   fi
-  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
+  ui_section_legacy "Итог"
+  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good legacy)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
 }
@@ -6635,7 +6647,7 @@ audit_save_report() { # сохраняет отчёт в текстовый фа
   backup_prepare || return 1
   f="$BACKUP_DIR/audit-${AUD_MODE}-$(date +%Y%m%d-%H%M%S).txt"
   (
-    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_ACCENT=''
     printf 'Аудит безопасности (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
     audit_report
     audit_summary
@@ -7662,7 +7674,7 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
     done
     echo
     hint "1–9 зайти · u вверх · q назад"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])
@@ -9485,7 +9497,9 @@ doctor_history_menu() {
 doctor_render_summary() {
   ui_section "Результат"
   ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
-  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
+  if (( DOC_COUNTS[bad] > 0 )); then ui_line bad "Проблемы: ${DOC_COUNTS[bad]}"; else ui_line off "Проблемы: 0"; fi
+  if (( DOC_COUNTS[warn] > 0 )); then ui_line warn "Предупреждения: ${DOC_COUNTS[warn]}"; else ui_line off "Предупреждения: 0"; fi
+  ui_line ok "OK: ${DOC_COUNTS[ok]}"
   ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
   ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo
@@ -9674,41 +9688,51 @@ mod_overview() {
 
 # ══════════════════════════ Главное меню и точка входа ══════════════════════════
 
+main_menu_render() {
+  header "Главное меню"
+  if (( ! UI_COMPACT )); then
+    ui_section "Состояние сервера"
+    status_panel
+  else
+    hint "Статусы сервера — пункт 11."
+  fi
+  if [[ -n $UPDATE_AVAILABLE ]]; then
+    ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
+  fi
+  ui_section "Наблюдение"
+  menu_item d "Панель состояния сервера"
+  menu_item s "Управление службами systemd"
+  menu_item a "Аудит безопасности"
+  menu_item n "NetBird — приватная сеть (VPN)"
+  menu_item m "Анализ диска и хранилища"
+  menu_item l "Журналы и ошибки"
+  ui_section "Доступ и защита"
+  menu_item 1 "Пользователи"
+  menu_item 2 "SSH: root, ключи, порт"
+  menu_item 3 "UFW (файрвол)"
+  menu_item 4 "nftables"
+  menu_item 5 "Fail2ban"
+  ui_section "Контейнеры и сеть"
+  menu_item 6 "Docker"
+  menu_item 7 "Remnanode"
+  menu_item 8 "WARP Native"
+  ui_section "Обслуживание"
+  menu_item 9 "Оптимизация и обслуживание"
+  menu_item 10 "Мастер быстрой настройки"
+  menu_item 11 "Обзор системы"
+  menu_item 12 "Управление скриптом (установка, обновление)"
+  menu_item 13 "Профили серверов"
+  ui_section "Диагностика"
+  menu_item 14 "Диагностика сети (speedtest, ping)"
+  menu_item 15 "VPS Toolkit — расширенная диагностика"
+  menu_item 16 "VPS Doctor — поиск причин неисправностей"
+  echo
+  menu_item 0 "Выход"
+}
+
 main_menu() {
   while true; do
-    header "Главное меню"
-    if (( ! UI_COMPACT )); then
-      status_panel
-      hr
-    fi
-    if [[ -n $UPDATE_AVAILABLE ]]; then
-      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
-      hr
-    fi
-    menu_item d "Панель состояния сервера"
-    menu_item s "Управление службами systemd"
-    menu_item a "Аудит безопасности"
-    menu_item n "NetBird — приватная сеть (VPN)"
-    menu_item m "Анализ диска и хранилища"
-    menu_item l "Журналы и ошибки"
-    echo
-    menu_item 1 "Пользователи"
-    menu_item 2 "SSH: root, ключи, порт"
-    menu_item 3 "UFW (файрвол)"
-    menu_item 4 "nftables"
-    menu_item 5 "Fail2ban"
-    menu_item 6 "Docker"
-    menu_item 7 "Remnanode"
-    menu_item 8 "WARP Native"
-    menu_item 9 "Оптимизация и обслуживание"
-    menu_item 10 "Мастер быстрой настройки"
-    menu_item 11 "Обзор системы"
-    menu_item 12 "Управление скриптом (установка, обновление)"
-    menu_item 13 "Профили серверов"
-    menu_item 14 "Диагностика сети (speedtest, ping)"
-    menu_item 15 "VPS Toolkit — расширенная диагностика"
-    menu_item 16 "VPS Doctor — поиск причин неисправностей"
-    menu_item 0 "Выход"
+    main_menu_render
     echo; read_choice
     case $CHOICE in
       d|D|в|В) mod_dashboard ;;

@@ -23,3 +23,17 @@ Completed remaining storage cleanup/list rows, network ping presentation and mai
 ## A9.1 regression
 
 The first PTY CI run failed: stdout was a terminal but stdin was redirected, and tput reported its fallback size. A top-level header also indexed the breadcrumb array with an empty caller. Capture stdout through a dedicated fd and use stty size, retaining tput fallback for non-TTY output; skip empty stack entries and guard the caller. Keep the redirected-stdin PTY fixture; fail on shell errors. New CI pending.
+
+
+## MZT CONTROL — visual polish (candidate)
+
+- Shared semantic palette matches VPNShop CLI (xterm 183, 246, 114, 179, 203, 109); basic ANSI fallback and no-color output. Terminal background is unchanged.
+- Frame-free header with complete hostname/OS, grouped main menu (all 23 keys and their order unchanged), slim resource meters, full Dashboard mount/interface names, Doctor counts with separate semantic markers. Zero problems/warnings are neutral, not alarms. Narrow main menu links to existing overview for status.
+- Update and GeoData announce actual stages, without estimated percentages or changed commands, confirmations, health gate, rollback or timings. Raw external output, audit's plain report layout, machine-readable exports and functional routes are unchanged.
+- PTY fixtures exercise width and color modes plus real navigation keys with host probes/handlers stubbed. Physical SSH on a real VPS remains a separate acceptance step.
+
+### Next review candidates (not implemented here)
+
+1. Add a separately reviewed signed/checksummed release updater: current self-update fetches a mutable branch, verifies identity, version and shell syntax, but does not authenticate a pinned release artifact.
+2. Audit dashboard unknown/unavailable states and explicit resource pressure. Some counters default to zero on missing samples; distinguish unknown from healthy before revising diagnostics.
+3. Consider a summary of actual disk/container cleanup candidates and impact, preserving existing confirmation and protection rules. Do not automatically delete anything.
