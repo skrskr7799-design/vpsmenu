@@ -1,40 +1,50 @@
 # ══════════════════════════ Главное меню и точка входа ══════════════════════════
 
+main_menu_render() {
+  header "Главное меню"
+  if (( ! UI_COMPACT )); then
+    ui_section "Состояние сервера"
+    status_panel
+  else
+    hint "Статусы сервера — пункт 11."
+  fi
+  if [[ -n $UPDATE_AVAILABLE ]]; then
+    ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
+  fi
+  ui_section "Наблюдение"
+  menu_item d "Панель состояния сервера"
+  menu_item s "Управление службами systemd"
+  menu_item a "Аудит безопасности"
+  menu_item n "NetBird — приватная сеть (VPN)"
+  menu_item m "Анализ диска и хранилища"
+  menu_item l "Журналы и ошибки"
+  ui_section "Доступ и защита"
+  menu_item 1 "Пользователи"
+  menu_item 2 "SSH: root, ключи, порт"
+  menu_item 3 "UFW (файрвол)"
+  menu_item 4 "nftables"
+  menu_item 5 "Fail2ban"
+  ui_section "Контейнеры и сеть"
+  menu_item 6 "Docker"
+  menu_item 7 "Remnanode"
+  menu_item 8 "WARP Native"
+  ui_section "Обслуживание"
+  menu_item 9 "Оптимизация и обслуживание"
+  menu_item 10 "Мастер быстрой настройки"
+  menu_item 11 "Обзор системы"
+  menu_item 12 "Управление скриптом (установка, обновление)"
+  menu_item 13 "Профили серверов"
+  ui_section "Диагностика"
+  menu_item 14 "Диагностика сети (speedtest, ping)"
+  menu_item 15 "VPS Toolkit — расширенная диагностика"
+  menu_item 16 "VPS Doctor — поиск причин неисправностей"
+  echo
+  menu_item 0 "Выход"
+}
+
 main_menu() {
   while true; do
-    header "Главное меню"
-    if (( ! UI_COMPACT )); then
-      status_panel
-      hr
-    fi
-    if [[ -n $UPDATE_AVAILABLE ]]; then
-      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
-      hr
-    fi
-    menu_item d "Панель состояния сервера"
-    menu_item s "Управление службами systemd"
-    menu_item a "Аудит безопасности"
-    menu_item n "NetBird — приватная сеть (VPN)"
-    menu_item m "Анализ диска и хранилища"
-    menu_item l "Журналы и ошибки"
-    echo
-    menu_item 1 "Пользователи"
-    menu_item 2 "SSH: root, ключи, порт"
-    menu_item 3 "UFW (файрвол)"
-    menu_item 4 "nftables"
-    menu_item 5 "Fail2ban"
-    menu_item 6 "Docker"
-    menu_item 7 "Remnanode"
-    menu_item 8 "WARP Native"
-    menu_item 9 "Оптимизация и обслуживание"
-    menu_item 10 "Мастер быстрой настройки"
-    menu_item 11 "Обзор системы"
-    menu_item 12 "Управление скриптом (установка, обновление)"
-    menu_item 13 "Профили серверов"
-    menu_item 14 "Диагностика сети (speedtest, ping)"
-    menu_item 15 "VPS Toolkit — расширенная диагностика"
-    menu_item 16 "VPS Doctor — поиск причин неисправностей"
-    menu_item 0 "Выход"
+    main_menu_render
     echo; read_choice
     case $CHOICE in
       d|D|в|В) mod_dashboard ;;

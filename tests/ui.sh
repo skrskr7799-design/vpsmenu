@@ -19,7 +19,7 @@ assert_width() {
 }
 [[ $(ui_trunc abc -1) == "" && $(ui_trunc abc 0) == "" && $(ui_trunc abc 1) == "…" ]] || fail "trunc bounds"
 [[ $(ui_rule -5) == "" ]] || fail "negative rule"
-[[ $(ui_bar 08 10) == '█░░░░░░░░░' ]] || fail "decimal percent"
+[[ $(ui_bar 08 10) == '━─────────' ]] || fail "decimal percent"
 C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_CYAN=$'\e[36m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'; C_RESET=$'\e[0m'
 for width in 24 32 48 64 78; do
   UI_W=$width; UI_COMPACT=0; (( width >= 64 )) || UI_COMPACT=1
@@ -64,6 +64,7 @@ ui_numbered 12 test >/dev/null
 [[ ${#UI_MENU_ITEMS[@]} == 0 ]] || fail "content number became navigation key"
 # Synthetic analytical findings, no actual probes or host mutations.
 doctor_reset
+doctor_add disk_unknown resources unknown "Не подтверждено: очень длинное название проверки дисков" "Отсутствуют данные полного списка" "Проверь df"
 doctor_add memory resources bad "Очень длинное название проверки памяти" "Доступно всего несколько процентов оперативной памяти" "Проверь процессы и ограничения контейнеров"
 declare -A DOC_FACT
 DOC_FACT[mem_available_pct]=4

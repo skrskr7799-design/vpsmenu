@@ -325,7 +325,7 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
     done
     echo
     hint "1–9 зайти · u вверх · q назад"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])

@@ -22,7 +22,7 @@ set -uo pipefail
 # ══════════════════════════ Константы и глобальные переменные ══════════════════════════
 
 readonly APP_NAME="vpsmenu"
-readonly APP_VERSION="3.6.1"
+readonly APP_VERSION="3.7.0"
 readonly INSTALL_PATH="/usr/local/bin/${APP_NAME}"
 readonly LOG_FILE="${VPSMENU_LOG_FILE:-/var/log/${APP_NAME}.log}"
 
@@ -118,11 +118,19 @@ fi
 
 # ══════════════════════════ Оформление: цвета, сообщения, заголовок, пункты меню ══════════════════════════
 
-if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
-  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'; C_DIM=$'\e[2m'
-  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_CYAN=$'\e[36m'
-else
-  C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+# MZT CONTROL semantic palette; leave the user's terminal background alone.
+# Basic ANSI fallback for older SSH clients and no colors for redirected output.
+C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_ACCENT=''
+if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'
+  if [[ ${TERM:-} == *256color* || ${COLORTERM:-} == truecolor || ${COLORTERM:-} == 24bit ]]; then
+    C_ACCENT=$'\e[38;5;183m'; C_DIM=$'\e[38;5;246m'
+    C_GREEN=$'\e[38;5;114m'; C_YELLOW=$'\e[38;5;179m'
+    C_RED=$'\e[38;5;203m'; C_CYAN=$'\e[38;5;109m'
+  else
+    C_ACCENT=$'\e[35m'; C_DIM=$'\e[2m'
+    C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_CYAN=$'\e[36m'
+  fi
 fi
 
 touch "$LOG_FILE" 2>/dev/null && chmod 600 "$LOG_FILE" 2>/dev/null
@@ -149,9 +157,9 @@ warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; log WARN "$*"; }
 
 err()  { printf '%s[✘]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; log ERROR "$*"; }
 
-step() { printf '\n%s%s▶ %s%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; log STEP "$*"; }
+step() { printf '\n'; ui_wrap "${C_ACCENT}▶${C_RESET} " "$*" "  " "${C_BOLD}${C_ACCENT}"; log STEP "$*"; }
 
-hint() { ui_wrap "    " "$C_DIM$*$C_RESET" "    "; }
+hint() { ui_wrap "    " "$*" "    " "$C_DIM"; }
 
 # ── Размеры терминала ───────────────────────────────────────────────────────
 ui_refresh_size() {
@@ -214,10 +222,11 @@ hr() { printf '  %s%s%s\n' "$C_DIM" "$(ui_rule $(( UI_W - 2 )))" "$C_RESET"; }
 # lines; on wrapped values strip SGR rather than split an escape sequence.
 # Width uses Bash UTF-8 characters (Russian/Latin/box drawing), not full wcwidth.
 ui_wrap() { # first prefix, text, continuation prefix
-  local prefix=$1 value=$2 next=$3 plain chunk tail room cut i line
+  local prefix=$1 value=$2 next=$3 style=${4:-} plain chunk tail room cut i line reset=""
+  [[ -z $style ]] || reset=$C_RESET
   ui_visible_text "$value" plain
   if [[ $plain != *$'\n'* ]] && (( $(ui_vlen "$prefix") + ${#plain} <= UI_W )); then
-    printf '%s%s\n' "$prefix" "$value"
+    printf '%s%s%s%s\n' "$prefix" "$style" "$value" "$reset"
     return 0
   fi
   while IFS= read -r line; do
@@ -226,7 +235,7 @@ ui_wrap() { # first prefix, text, continuation prefix
       room=$((UI_W-$(ui_vlen "$prefix")))
       if (( room < 1 )); then prefix=""; room=$UI_W; fi
       if (( ${#line} <= room )); then
-        printf '%s%s\n' "$prefix" "$line"
+        printf '%s%s%s%s\n' "$prefix" "$style" "$line" "$reset"
         prefix=$next
         break
       fi
@@ -237,7 +246,7 @@ ui_wrap() { # first prefix, text, continuation prefix
           if [[ ${chunk:i:1} == " " ]]; then cut=$i; break; fi
         done
       fi
-      printf '%s%s\n' "$prefix" "${line:0:cut}"
+      printf '%s%s%s%s\n' "$prefix" "$style" "${line:0:cut}" "$reset"
       tail="${line:cut}"
       while [[ $tail == " "* ]]; do tail="${tail:1}"; done
       line=$tail; prefix=$next
@@ -246,7 +255,13 @@ ui_wrap() { # first prefix, text, continuation prefix
   return 0
 }
 # ── Блоки интерфейса ────────────────────────────────────────────────────────
-ui_section() { # ui_section "Название" — разделитель с заголовком
+ui_section() { # ui_section "Название" — заголовок без рамки, переносим целиком
+  printf '\n'
+  ui_wrap "  " "$1" "  " "${C_BOLD}${C_ACCENT}"
+}
+
+# Non-interactive audit reports keep the established text format.
+ui_section_legacy() {
   local t=$1 n
   t="$(ui_trunc "$t" $(( UI_W - 9 )))"
   n=$(( UI_W - ${#t} - 6 ))
@@ -258,7 +273,7 @@ ui_kv() { # ui_kv "Метка" "значение" [ширина метки]
   [[ $w =~ ^[1-9][0-9]?$ ]] || w=9
   # Long labels and narrow terminals use an indented second line.
   if (( UI_W < 40 || ${#label} > w || UI_W-w-3 < 16 )); then
-    ui_wrap "  $C_DIM" "$label$C_RESET" "  "
+    ui_wrap "  " "$label" "  " "$C_DIM"
     ui_wrap "    " "$value" "    "
   else
     prefix="  $(ui_pad "$C_DIM$label$C_RESET" "$w") "
@@ -272,6 +287,7 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
     ok)   ic="✔"; col=$C_GREEN ;;
     warn) ic="!"; col=$C_YELLOW ;;
     bad)  ic="✘"; col=$C_RED ;;
+    unknown) ic="?"; col=$C_CYAN ;;
     *)    ic="·"; col=$C_DIM ;;
   esac
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
@@ -279,7 +295,7 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
 
 # Content numbers are not menu keys.
 ui_numbered() {
-  ui_wrap "$(printf '  %s%2s%s  ' "$C_CYAN" "$1" "$C_RESET")" "$2" "      "
+  ui_wrap "$(printf '  %s%2s%s  ' "$C_ACCENT" "$1" "$C_RESET")" "$2" "      "
 }
 ui_table_line() {
   ui_wrap "  " "$1" "    "
@@ -315,7 +331,8 @@ ui_service_rows() {
 }
 
 ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% зелёная, <90% жёлтая, иначе красная (good — наоборот: чем больше, тем лучше)
-  local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level
+  local pct=${1:-0} w=${2:-20} mode=${3:-} filled i col out="" level full="━" empty="─"
+  if [[ ${4:-} == legacy ]]; then full="█"; empty="░"; fi
   [[ $pct =~ ^[0-9]{1,9}$ ]] || pct=0
   pct=$((10#$pct))
   [[ $w =~ ^[1-9][0-9]?$ ]] || w=1
@@ -325,9 +342,9 @@ ui_bar() { # ui_bar ПРОЦЕНТ [ширина] [good] — шкала: <70% з
   if [[ $mode == good ]]; then level=$(( 100 - pct )); fi
   if (( level >= 90 )); then col=$C_RED; elif (( level >= 70 )); then col=$C_YELLOW; else col=$C_GREEN; fi
   out+="$col"
-  for (( i = 0; i < filled; i++ )); do out+="█"; done
+  for (( i = 0; i < filled; i++ )); do out+="$full"; done
   out+="$C_DIM"
-  for (( i = filled; i < w; i++ )); do out+="░"; done
+  for (( i = filled; i < w; i++ )); do out+="$empty"; done
   out+="$C_RESET"
   printf '%s' "$out"
 }
@@ -376,7 +393,7 @@ ui_spin() { # ui_spin "Сообщение" команда… — команда 
   "$@" >"$out" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    printf '\r  %s%s%s %s' "$C_CYAN" "${frames:$(( i % 10 )):1}" "$C_RESET" "$msg"
+    printf '\r  %s%s%s %s' "$C_ACCENT" "${frames:$(( i % 10 )):1}" "$C_RESET" "$msg"
     i=$(( i + 1 ))
     sleep 0.1
   done
@@ -395,25 +412,14 @@ ui_spin() { # ui_spin "Сообщение" команда… — команда 
 
 # ── Заголовок экрана с «хлебными крошками» ──────────────────────────────────
 header() { # header "Название экрана"
-  local title=${1:-} caller=${FUNCNAME[1]:-} left right inner gap path="" i fn t leaf lastmenu=""
+  local title=${1:-} caller=${FUNCNAME[1]:-} path="" i fn t leaf lastmenu=""
   if [[ -t 1 ]] && command -v clear >/dev/null 2>&1; then clear; fi
   UI_MENU_ITEMS=()
   ui_refresh_size
 
-  left="VPS MENU  v${APP_VERSION}"
-  right="${OS_PRETTY} · ${UI_HOST}"
-  if (( UI_COMPACT )); then
-    echo
-    ui_wrap "  ${C_BOLD}${C_CYAN}VPS MENU${C_RESET} " "${C_DIM}v${APP_VERSION} · ${UI_HOST}${C_RESET}" "  "
-  else
-    inner=$(( UI_W - 4 ))
-    if (( ${#left} + ${#right} + 4 > inner )); then right="$(ui_trunc "$right" $(( inner - ${#left} - 4 )))"; fi
-    gap=$(( inner - 2 - ${#left} - ${#right} ))
-    if (( gap < 1 )); then gap=1; fi
-    printf '\n  %s╭%s╮%s\n' "$C_DIM" "$(ui_rule "$inner")" "$C_RESET"
-    printf '  %s│%s %s%s%s%*s%s%s%s %s│%s\n' "$C_DIM" "$C_RESET" "${C_BOLD}${C_CYAN}" "$left" "$C_RESET" "$gap" "" "$C_DIM" "$right" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf '  %s╰%s╯%s\n' "$C_DIM" "$(ui_rule "$inner")" "$C_RESET"
-  fi
+  printf '\n'
+  ui_wrap "  ${C_BOLD}${C_ACCENT}" "VPS MENU${C_RESET}  ${C_DIM}v${APP_VERSION}${C_RESET}" "  "
+  ui_wrap "  " "${OS_PRETTY} · ${UI_HOST}" "  " "$C_DIM"
 
   # путь по вложенным меню берём из стека вызовов
   for (( i = ${#FUNCNAME[@]} - 1; i >= 1; i-- )); do
@@ -424,10 +430,10 @@ header() { # header "Название экрана"
   done
   leaf="${title#[0-9]*. }"
   if [[ -n $lastmenu ]]; then leaf="${leaf#"$lastmenu: "}"; fi   # «SSH › SSH: параметры» → «SSH › параметры»
-  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || -z $leaf ]]; then leaf=""; fi
+  if [[ -n $caller && -n ${MENU_TITLES[$caller]:-} ]] || [[ $caller == main_menu || $caller == main_menu_render || -z $leaf ]]; then leaf=""; fi
   if [[ -n $leaf ]]; then leaf=" ${C_DIM}›${C_RESET} ${C_BOLD}${leaf}${C_RESET}"; fi
   ui_wrap "  " "${C_DIM}vpsmenu${C_RESET}$path$leaf" "  "
-  hr
+  printf '\n'
 }
 
 menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или буква; 0 («назад/выход») приглушён
@@ -435,7 +441,7 @@ menu_item() { # menu_item КЛЮЧ "Текст" — КЛЮЧ: цифра или 
   if [[ $1 == 0 ]]; then
     ui_wrap "$(printf '  %s%2s%s  ' "$C_DIM" "$1" "$C_RESET")" "$C_DIM$2$C_RESET" "      "
   else
-    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_CYAN}" "$1" "$C_RESET")" "$2" "      "
+    ui_wrap "$(printf '  %s%2s%s  ' "${C_BOLD}${C_ACCENT}" "$1" "$C_RESET")" "$2" "      "
   fi
 }
 
@@ -444,6 +450,7 @@ badge() { # badge ok|warn|bad|off "текст"
     ok)   printf '%s●%s %s' "$C_GREEN" "$C_RESET" "$2" ;;
     warn) printf '%s●%s %s' "$C_YELLOW" "$C_RESET" "$2" ;;
     bad)  printf '%s●%s %s' "$C_RED" "$C_RESET" "$2" ;;
+    unknown) printf '%s?%s %s' "$C_CYAN" "$C_RESET" "$2" ;;
     *)    printf '%s○ %s%s' "$C_DIM" "$2" "$C_RESET" ;;
   esac
 }
@@ -499,7 +506,7 @@ read_choice() {
     hint "Клавиша — выбрать · 0 или Esc — назад"
   fi
   while [[ -z $CHOICE ]]; do
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 k || { echo; exit 0; }
     case $k in
       "") ;;                                   # Enter без ввода — спросить снова
@@ -3084,12 +3091,14 @@ remna_is_running() { remna_running_status; }
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
   if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
-  if ! cmd_exists docker || ! service_active docker; then
-    if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi
-    return 0
+  if ! cmd_exists docker; then echo "unknown|команда Docker недоступна"; return 0; fi
+  local n since st txt rows
+  if ! rows="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q remnanode 2>/dev/null)"; then
+    echo "unknown|состояние Remnanode не подтверждено"; return 0
   fi
-  local n since st txt
-  n="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
+  if ! n="$(awk 'NF {if(NF!=1 || $1!~/^[0-9a-f]+$/ || length($1)<12 || length($1)>64)bad=1; n++} END{if(bad)exit 1;print n+0}' <<<"$rows")"; then
+    echo "unknown|ответ Compose не распознан"; return 0
+  fi
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"
@@ -3148,11 +3157,14 @@ geo_download_file() {
 }
 geo_download() {
   local dir=$1 tag base
+  step "Поиск актуального релиза GeoData"
   tag=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 \
     https://api.github.com/repos/XTLS/Xray-rules-dat/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') || return 1
   [[ $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || return 1
   base="https://github.com/XTLS/Xray-rules-dat/releases/download/$tag"
+  step "GeoIP Full: загрузка и SHA-256"
   geo_download_file "$base" geoip-full.dat geoip.dat "$dir" || return 1
+  step "GeoSite Expanded: загрузка и SHA-256"
   geo_download_file "$base" geosite-expand.dat geosite.dat "$dir" || return 1
   printf '%s\n' "$tag" >"$dir/release"
 }
@@ -3286,6 +3298,7 @@ geo_install_apply() {
   fi
   candidate=$(mktemp "$root/.candidate.XXXXXX") || return 1
   if ! geo_render_override "$dir" >"$candidate"; then rm -f -- "$candidate"; return 1; fi
+  step "Применение конфигурации GeoData"
   geo_activate "$candidate"; rc=$?
   rm -f -- "$candidate"
   if (( rc != 0 )) && [[ ! -e $REMNA_STOP_FLAG.restore-pending ]]; then rm -rf -- "$dir"; fi
@@ -5156,6 +5169,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
   new_ver="$(script_version_of "$1")"
   old_ver="$APP_VERSION"
   ts="$(date +%Y%m%d-%H%M%S)"
+  step "Подготовка резервной копии"
   backup_prepare || return 1
   src="$INSTALL_PATH"
   [[ -f $src ]] || src="$SELF"
@@ -5169,6 +5183,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
     conf_set GITHUB_REPO "$(update_repo)"
     conf_set GITHUB_BRANCH "$(update_branch)"
   fi
+  step "Установка проверенного файла"
   if ! install -m 0755 -o root -g root "$1" "$INSTALL_PATH"; then
     err "Не удалось записать $INSTALL_PATH."
     return 1
@@ -5193,7 +5208,7 @@ mod_update() {
 
   local tmp remote
   tmp="$(mktemp)"
-  step "Проверяю обновления"
+  step "Загрузка и проверка версии"
   if ! update_fetch "$tmp"; then rm -f "$tmp"; pause; return 1; fi
   remote="$(script_version_of "$tmp")"
   info "Версия в репозитории: $remote"
@@ -5266,157 +5281,221 @@ DASH_PREV_RX=""
 DASH_PREV_TX=""
 DASH_PREV_TS=0
 DASH_PREV_IFACE=""
-DASH_CPU_IDLE=""
-DASH_CPU_TOTAL=""
-DASH_CPU_PCT=0
+DASH_CPU_SAMPLE=""
+DASH_CPU_PCT=""
+DASH_CPU_WAIT=""
+DASH_CPU_STEAL=""
 DASH_CACHE_TS=0
 DASH_UPD_ALL=""
 DASH_UPD_SEC=""
+DASH_UPD_HELD=""
 DASH_SSH_FAILED=""
 DASH_SSH_TOP=""
 DASH_BANNED=""
 DASH_BANNED_TOTAL=""
 
-dash_meminfo_kb() { awk -v k="$1:" '$1 == k {print $2; exit}' /proc/meminfo; }
-
 dash_uptime() {
   local up d h m
-  read -r up _ </proc/uptime
-  up=${up%.*}
+  read -r up _ </proc/uptime || return 1
+  [[ $up =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  up=${up%.*}; up=$((10#$up))
   d=$(( up / 86400 )); h=$(( up % 86400 / 3600 )); m=$(( up % 3600 / 60 ))
   if (( d > 0 )); then printf '%d д %d ч %d мин' "$d" "$h" "$m"
   elif (( h > 0 )); then printf '%d ч %d мин' "$h" "$m"
   else printf '%d мин' "$m"; fi
 }
 
-dash_cpu_sample() { awk '/^cpu / {idle = $5 + $6; total = 0; for (i = 2; i <= NF; i++) total += $i; print idle, total}' /proc/stat; }
+dash_cpu_sample() { awk '$1=="cpu" {if(NF<9)exit 1; for(i=2;i<=9;i++)if($i!~/^[0-9]+$/)exit 1; print; found=1;exit} END{if(!found)exit 1}' /proc/stat; }
 
 dash_cpu_refresh() { # first sample uses 250ms, subsequent samples use elapsed render interval
-  local idle total dt di
-  read -r idle total < <(dash_cpu_sample) || return 1
-  if [[ -z $DASH_CPU_TOTAL ]]; then
-    DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
+  local sample delta
+  DASH_CPU_PCT=""; DASH_CPU_WAIT=""; DASH_CPU_STEAL=""
+  if ! sample="$(dash_cpu_sample)"; then DASH_CPU_SAMPLE=""; return 1; fi
+  if [[ -z $DASH_CPU_SAMPLE ]]; then
+    DASH_CPU_SAMPLE=$sample
     sleep 0.25
-    read -r idle total < <(dash_cpu_sample) || return 1
+    if ! sample="$(dash_cpu_sample)"; then DASH_CPU_SAMPLE=""; return 1; fi
   fi
-  dt=$(( total - DASH_CPU_TOTAL )); di=$(( idle - DASH_CPU_IDLE ))
-  if (( dt > 0 && di >= 0 && di <= dt )); then DASH_CPU_PCT=$((100 * (dt-di) / dt)); fi
-  DASH_CPU_IDLE=$idle; DASH_CPU_TOTAL=$total
+  if ! delta="$(doctor_cpu_delta "$DASH_CPU_SAMPLE" "$sample")"; then
+    DASH_CPU_SAMPLE=$sample
+    return 1
+  fi
+  DASH_CPU_SAMPLE=$sample
+  read -r DASH_CPU_PCT DASH_CPU_WAIT DASH_CPU_STEAL <<<"$delta"
 }
 
 dash_cpu_pct() { dash_cpu_refresh && printf '%s' "$DASH_CPU_PCT"; }
+dash_mem_sample() { resource_memory_snapshot /proc/meminfo; }
+dash_load_sample() { awk 'NR==1 && $1~/^[0-9]+([.][0-9]+)?$/ && $2~/^[0-9]+([.][0-9]+)?$/ && $3~/^[0-9]+([.][0-9]+)?$/ {print $1,$2,$3;found=1} END{if(!found)exit 1}' /proc/loadavg; }
+dash_disk_sample() { timeout -k 1 5 df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null; }
+
+# A real zero gets a normal meter; an unavailable source never gets an empty green bar.
+dash_unknown() { ui_kv "$1" "$(badge unknown "${2:-данные недоступны}")"; }
 
 dash_system() {
-  local cores l1 l5 l15 cpu mt ma mu mp st sf su sp size used avail pct mnt shown=0 diskhot=0
+  local cores load kernel up mt ma mu mp st sf su sp rows size used avail pct mnt
+  local shown=0 total=0 diskhot=0 invalid=0 details
   ui_section "Система"
   ui_kv "Хост" "$UI_HOST · $OS_PRETTY"
-  ui_kv "Ядро" "$(uname -r) · аптайм $(dash_uptime)"
-  cores="$(nproc 2>/dev/null || echo 1)"
-  read -r l1 l5 l15 _ </proc/loadavg
-  dash_cpu_refresh
-  cpu=$DASH_CPU_PCT
-  ui_meter "CPU" "$cpu" "нагрузка $l1 / $l5 / $l15 · ядер $cores"
+  kernel="$(uname -r 2>/dev/null)" || kernel=""
+  up="$(dash_uptime 2>/dev/null)" || up=""
+  ui_kv "Ядро" "${kernel:-неизвестно} · аптайм ${up:-неизвестно}"
+  cores="$(nproc 2>/dev/null)" || cores=""
+  [[ $cores =~ ^[1-9][0-9]*$ ]] || cores="неизвестно"
+  load="$(dash_load_sample 2>/dev/null)" || load=""
+  details="нагрузка ${load:-неизвестно} · ядер $cores"
+  if dash_cpu_refresh; then
+    ui_meter "CPU" "$DASH_CPU_PCT" "$details"
+    ui_kv "CPU wait" "I/O $DASH_CPU_WAIT% · steal $DASH_CPU_STEAL%"
+  else
+    dash_unknown "CPU" "замер не получен"
+    ui_kv "Load" "$details"
+  fi
 
-  read -r mt ma st sf < <(awk '
-    /^MemTotal:/ {mt=$2} /^MemAvailable:/ {ma=$2}
-    /^SwapTotal:/ {st=$2} /^SwapFree:/ {sf=$2}
-    END {print mt+0,ma+0,st+0,sf+0}
-  ' /proc/meminfo)
-  mt=${mt:-0}; ma=${ma:-0}
-  mu=$(( mt - ma )); mp=0
-  if (( mt > 0 )); then mp=$(( 100 * mu / mt )); fi
-  ui_meter "RAM" "$mp" "$(ui_human_kb "$mu") / $(ui_human_kb "$mt")"
-
-   st=${st:-0}; sf=${sf:-0}
-  if (( st > 0 )); then
+  local memory
+  if memory="$(dash_mem_sample 2>/dev/null)"; then read -r mt ma st sf <<<"$memory"; else mt="?"; ma="?"; st="?"; sf="?"; fi
+  if [[ $mt != "?" && $ma != "?" ]]; then
+    mu=$(( mt - ma )); mp=$(( 100 * mu / mt ))
+    ui_meter "RAM" "$mp" "$(ui_human_kb "$mu") / $(ui_human_kb "$mt")"
+  else
+    dash_unknown "RAM"
+  fi
+  if [[ $st == "?" || $sf == "?" ]]; then
+    dash_unknown "Swap"
+  elif (( st > 0 )); then
     su=$(( st - sf )); sp=$(( 100 * su / st ))
     ui_meter "Swap" "$sp" "$(ui_human_kb "$su") / $(ui_human_kb "$st")"
   else
-    ui_kv "Swap" "${C_DIM}нет${C_RESET}"
+    ui_kv "Swap" "${C_DIM}нет (0 KiB)${C_RESET}"
   fi
 
+  if ! rows="$(dash_disk_sample)"; then
+    dash_unknown "Диски" "df не завершился успешно"
+    return 0
+  fi
   while read -r _ size used avail pct mnt; do
-    (( shown >= 4 )) && break
-    pct=${pct%\%}
-    ui_meter "$(ui_trunc "$mnt" 7)" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
-    if [[ $pct =~ ^[0-9]+$ ]] && (( pct >= 85 )); then diskhot=1; fi
-    shown=$(( shown + 1 ))
-  done < <(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | tail -n +2)
+    [[ -n $mnt && $size =~ ^[0-9]{1,13}$ && $used =~ ^[0-9]{1,13}$ && $avail =~ ^-?[0-9]+$ && $pct =~ ^[0-9]{1,8}%$ ]] || { invalid=1; continue; }
+    pct=$((10#${pct%\%}))
+    size=$((10#$size)); used=$((10#$used))
+    if (( size == 0 )); then invalid=1; continue; fi
+    total=$((total+1))
+    if (( pct >= 85 )); then diskhot=1; fi
+    if (( shown < 4 )); then
+      ui_meter "$mnt" "$pct" "$(ui_human_kb "$used") / $(ui_human_kb "$size")"
+      shown=$((shown+1))
+    fi
+  done < <(printf '%s\n' "$rows" | tail -n +2)
+  if (( total == 0 )); then dash_unknown "Диски" "нет подтверждённых точек монтирования"; fi
+  if (( invalid )); then ui_line unknown "Часть строк df не удалось разобрать"; fi
+  if (( total > shown )); then hint "Показано $shown из $total точек. Полный список — пункт m."; fi
   if (( diskhot )); then ui_line warn "Диск заполнен на 85% или больше: открой анализ хранилища клавишей m"; fi
 }
 
+dash_net_counters() { # RX/TX bytes for the same interface, both required
+  awk -v i="$1" '$1==i":" {if(NF<10 || $2!~/^[0-9]+$/ || $10!~/^[0-9]+$/)exit 1;print $2,$10;found=1;exit} END{if(!found)exit 1}' /proc/net/dev
+}
+
 dash_network() {
-  local name state addrs a1 a2 col hidden=0 iface rx tx now dt rrx rtx rate="" nbs
+  local name state addrs col hidden=0 iface rx tx now dt rrx rtx rate nbs rows routes counters
   ui_section "Сеть"
-  while read -r name state addrs; do
-    [[ $name == lo ]] && continue
-    case $name in
-      docker*|br-*|veth*|virbr*|cni*|flannel*) hidden=$(( hidden + 1 )); continue ;;
-    esac
-    read -r a1 a2 _ <<<"$addrs"
-    case $state in UP) col=$C_GREEN ;; DOWN) col=$C_RED ;; *) col=$C_DIM ;; esac
-    ui_kv "$(ui_trunc "$name" 9)" "${col}${state}${C_RESET} ${a1:-—} ${a2:-}"
-  done < <(ip -brief addr 2>/dev/null)
-  if (( hidden > 0 )); then ui_kv "Docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
-  nbs="$(nb_summary)"
+  if rows="$(timeout -k 1 4 ip -brief addr 2>/dev/null)"; then
+    local seen=0
+    while read -r name state addrs; do
+      [[ -n $name && $name != lo ]] || continue
+      seen=$((seen+1))
+      case $name in
+        docker*|br-*|veth*|virbr*|cni*|flannel*) hidden=$(( hidden + 1 )); continue ;;
+      esac
+      case $state in UP) col=$C_GREEN ;; DOWN) col=$C_RED ;; *) col=$C_DIM ;; esac
+      ui_kv "$name" "${col}${state:-неизвестно}${C_RESET} ${addrs:-—}"
+    done <<<"$rows"
+    if (( hidden > 0 )); then ui_kv "Docker" "${C_DIM}интерфейсов контейнеров: $hidden${C_RESET}"; fi
+    if (( ! seen )); then ui_line off "Нет обнаруженных интерфейсов кроме loopback"; fi
+  else
+    dash_unknown "Интерфейсы"
+  fi
+  nbs="$(nb_summary)" || nbs="unknown|статус недоступен"
   if [[ ${nbs%%|*} != off ]]; then ui_kv "NetBird" "$(badge "${nbs%%|*}" "${nbs#*|}")"; fi
 
-  iface="$(ip route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
-  if [[ -n $iface ]]; then
-    read -r rx tx < <(sed 's/^ *//; s/:/ /' /proc/net/dev | awk -v i="$iface" '$1 == i {print $2, $10}')
-    now="$(date +%s)"
-    if [[ $iface == "$DASH_PREV_IFACE" && -n $DASH_PREV_RX && $DASH_PREV_TS -gt 0 && -n ${rx:-} && -n ${tx:-} ]] && (( rx >= DASH_PREV_RX && tx >= DASH_PREV_TX )); then
-      dt=$(( now - DASH_PREV_TS ))
-      if (( dt > 0 )); then
-        rrx=$(( (rx - DASH_PREV_RX) / dt / 1024 )); rtx=$(( (tx - DASH_PREV_TX) / dt / 1024 ))
-        rate=" · сейчас ↓ $(ui_human_kb "$rrx")/с ↑ $(ui_human_kb "$rtx")/с"
-      fi
-    fi
-    if [[ -n ${rx:-} ]]; then
-      ui_kv "Трафик" "$iface: ↓ $(ui_human_kb $(( rx / 1024 ))) ↑ $(ui_human_kb $(( tx / 1024 ))) с загрузки${rate}"
-      DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now; DASH_PREV_IFACE=$iface
-    fi
+  if ! routes="$(timeout -k 1 4 ip route show default 2>/dev/null)"; then
+    dash_unknown "Трафик" "маршрут по умолчанию недоступен"
+    DASH_PREV_IFACE=""; return 0
   fi
+  iface="$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$routes")"
+  if [[ -z $iface ]]; then
+    ui_kv "Трафик" "маршрут по умолчанию не найден"
+    DASH_PREV_IFACE=""; return 0
+  fi
+  if ! counters="$(dash_net_counters "$iface")"; then
+    dash_unknown "Трафик" "$iface: счётчики недоступны"
+    DASH_PREV_IFACE=""; return 0
+  fi
+  read -r rx tx <<<"$counters"
+  if [[ ! $rx =~ ^[0-9]{1,18}$ || ! $tx =~ ^[0-9]{1,18}$ ]]; then
+    dash_unknown "Трафик" "$iface: некорректные счётчики"
+    DASH_PREV_IFACE=""; return 0
+  fi
+  rx=$((10#$rx)); tx=$((10#$tx))
+  now="$(date +%s)"
+  rate=" · скорость: нужен следующий замер"
+  if [[ $iface == "$DASH_PREV_IFACE" && -n $DASH_PREV_RX && -n $DASH_PREV_TX ]] && (( now > DASH_PREV_TS && rx >= DASH_PREV_RX && tx >= DASH_PREV_TX )); then
+    dt=$(( now - DASH_PREV_TS ))
+    rrx=$(( (rx - DASH_PREV_RX) / dt / 1024 )); rtx=$(( (tx - DASH_PREV_TX) / dt / 1024 ))
+    rate=" · сейчас ↓ $(ui_human_kb "$rrx")/с ↑ $(ui_human_kb "$rtx")/с"
+  fi
+  ui_kv "Трафик" "$iface: ↓ $(ui_human_kb $(( rx / 1024 ))) ↑ $(ui_human_kb $(( tx / 1024 ))) накоплено${rate}"
+  DASH_PREV_RX=$rx; DASH_PREV_TX=$tx; DASH_PREV_TS=$now; DASH_PREV_IFACE=$iface
 }
 
 dash_services() {
-  local sysstate failed n=0 u
+  local sysstate failed rows n=0 u rc=0
   ui_section "Службы"
-  if ! cmd_exists systemctl; then ui_line off "systemd недоступен"; return 0; fi
-  sysstate="$(timeout 4 systemctl is-system-running 2>/dev/null)"
-  if ! failed="$(timeout 4 systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print $1}')"; then
-    ui_line warn "Состояние служб недоступно"; return 0
+  if ! cmd_exists systemctl; then ui_line unknown "systemd недоступен"; return 0; fi
+  sysstate="$(timeout -k 1 4 systemctl is-system-running 2>/dev/null)" || rc=$?
+  if (( rc >= 124 )) || [[ $sysstate == running && $rc != 0 ]]; then sysstate=""; fi
+  case $sysstate in
+    running) ui_kv "systemd" "$(badge ok "$sysstate")" ;;
+    degraded|maintenance|stopping|starting|initializing) ui_kv "systemd" "$(badge warn "$sysstate")" ;;
+    *) dash_unknown "systemd" "${sysstate:-состояние недоступно}" ;;
+  esac
+  if ! rows="$(LC_ALL=C timeout -k 1 4 systemctl --failed --no-legend --plain --no-pager 2>/dev/null)" || ! failed="$(systemd_failed_units <<<"$rows")"; then
+    ui_line unknown "Список упавших юнитов недоступен"; return 0
   fi
   if [[ -z $failed ]]; then
-    ui_line ok "Упавших служб нет ${C_DIM}(состояние системы: ${sysstate:-?})${C_RESET}"
+    if [[ $sysstate == running ]]; then ui_line ok "Упавших юнитов нет"; else ui_line off "В выборке упавших юнитов нет"; fi
   else
-    ui_line bad "Упавшие службы: $(wc -l <<<"$failed") ${C_DIM}(состояние системы: ${sysstate:-?})${C_RESET}"
+    ui_line bad "Упавшие юниты: $(wc -l <<<"$failed")"
     while read -r u; do
       n=$(( n + 1 ))
       if (( n > 5 )); then break; fi
-      ui_wrap "    " "$C_RED$u$C_RESET" "    "
+      ui_wrap "    " "$u" "    " "$C_RED"
     done <<<"$failed"
     hint "Разобраться: клавиша s в главном меню (управление службами)"
   fi
 }
 
 dash_docker() {
-  local rows name status up=0 total=0 shown=0 icon col rs
+  local rows name state status up=0 total=0 shown=0 icon col rs unit
   ui_section "Docker"
-  if ! cmd_exists docker; then ui_line off "Docker не установлен"; return 0; fi
-  if ! service_active docker; then ui_line bad "Docker не запущен"; return 0; fi
-  if ! rows="$(timeout 5 docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null)"; then
-    ui_line warn "Список контейнеров недоступен"; return 0
+  if ! cmd_exists docker; then ui_line off "Команда Docker не найдена"; return 0; fi
+  if ! rows="$(timeout -k 1 5 docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null)" || ! doctor_docker_counts <<<"$rows" >/dev/null; then
+    unit="$(timeout -k 1 4 systemctl is-active docker 2>/dev/null)" || true
+    case $unit in failed) ui_line bad "docker.service: failed" ;; inactive) ui_line warn "docker.service: inactive" ;; esac
+    ui_line unknown "Список контейнеров недоступен"; return 0
   fi
   if [[ -z $rows ]]; then
     ui_line off "Контейнеров нет"
   else
-    while IFS='|' read -r name status _; do
+    while IFS='|' read -r name state status; do
       total=$(( total + 1 ))
-      case $status in
-        Up*)        up=$(( up + 1 )); icon="●"; col=$C_GREEN ;;
-        Exited*|Dead*) icon="●"; col=$C_RED ;;
-        *)          icon="●"; col=$C_YELLOW ;;
+      case $state in
+        running)
+          up=$((up+1)); icon="●"; col=$C_GREEN
+          if [[ $status == *"(unhealthy)"* ]]; then col=$C_RED
+          elif [[ $status == *"(health: starting)"* ]]; then col=$C_YELLOW; fi ;;
+        dead) icon="●"; col=$C_RED ;;
+        restarting|paused|removing) icon="●"; col=$C_YELLOW ;;
+        *) icon="○"; col=$C_DIM ;;
       esac
       if (( shown < 8 )); then
         ui_kv "$name" "$col$icon$C_RESET $status" 18
@@ -5429,22 +5508,26 @@ dash_docker() {
   if [[ -s $REMNA_COMPOSE ]]; then
     rs="$(remna_panel_state)"
     ui_kv "Remnanode" "$(badge "${rs%%|*}" "${rs#*|}")"
-    if wd_enabled; then
-      ui_kv "Watchdog" "включён · автоперезапуск: $(wd_autorestart_on && echo включён || echo выключен)"
-    else
-      ui_kv "Watchdog" "${C_DIM}выключен${C_RESET}"
-    fi
+    unit="$(timeout -k 1 4 systemctl is-enabled "${APP_NAME}-watchdog.timer" 2>/dev/null)" || true
+    case $unit in
+      enabled|enabled-runtime) ui_kv "Watchdog" "автозапуск включён · перезапуск: $(wd_autorestart_on && echo включён || echo выключен)" ;;
+      disabled|masked|masked-runtime) ui_kv "Watchdog" "${C_DIM}$unit${C_RESET}" ;;
+      *) dash_unknown "Watchdog" "состояние автозапуска недоступно" ;;
+    esac
   fi
 }
 
 dash_security_refresh() { # тяжёлые проверки — результат кэшируется на 2 минуты
   local out logtxt
-  DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
-  if cmd_exists apt-get && out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)"; then
+  DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_UPD_HELD=""; DASH_SSH_FAILED=""; DASH_SSH_TOP=""; DASH_BANNED=""; DASH_BANNED_TOTAL=""
+  if cmd_exists apt-get && out="$(LC_ALL=C timeout -k 1 15 apt-get -s upgrade 2>/dev/null)" &&
+     grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' <<<"$out"; then
     read -r DASH_UPD_ALL DASH_UPD_SEC < <(apt_security_stats <<<"$out")
+    DASH_UPD_HELD="$(awk '/^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded[.]$/ {print $10}' <<<"$out")"
+    [[ $DASH_UPD_HELD =~ ^[0-9]+$ ]] || { DASH_UPD_ALL=""; DASH_UPD_SEC=""; DASH_UPD_HELD=""; }
   fi
   if logtxt="$(timeout -k 1 6 journalctl -u ssh -u sshd --since '24 hours ago' -o cat --no-pager -q 2>/dev/null)"; then
-    if [[ -n $logtxt ]]; then
+    if [[ -n $logtxt && $logtxt != "-- No entries --" ]]; then
       logtxt="$(grep -E 'Failed password|Invalid user|authentication failure' <<<"$logtxt")"
       if [[ -z $logtxt ]]; then
         DASH_SSH_FAILED=0
@@ -5458,6 +5541,8 @@ dash_security_refresh() { # тяжёлые проверки — результа
     out="$(timeout -k 1 4 fail2ban-client status sshd 2>/dev/null)" || out=""
     DASH_BANNED="$(sed -n 's/.*Currently banned:[[:space:]]*//p' <<<"$out")"
     DASH_BANNED_TOTAL="$(sed -n 's/.*Total banned:[[:space:]]*//p' <<<"$out")"
+    [[ $DASH_BANNED =~ ^[0-9]+$ ]] || DASH_BANNED=""
+    [[ $DASH_BANNED_TOTAL =~ ^[0-9]+$ ]] || DASH_BANNED_TOTAL=""
   fi
   DASH_CACHE_TS="$(date +%s)"
 }
@@ -5486,7 +5571,7 @@ dash_security() { # dash_security [force]
 
   if [[ -n $DASH_SSH_FAILED ]]; then
     if (( DASH_SSH_FAILED == 0 )); then
-      ui_line ok "Неудачных входов по SSH за 24 ч нет"
+      ui_line off "В доступном журнале SSH не найдено неудачных входов за 24 ч"
     elif (( DASH_SSH_FAILED < 50 )); then
       ui_line warn "Неудачных входов по SSH за 24 ч: $DASH_SSH_FAILED"
     else
@@ -5494,26 +5579,28 @@ dash_security() { # dash_security [force]
     fi
     if [[ -n $DASH_SSH_TOP ]]; then printf '      %sчаще всего: %s%s\n' "$C_DIM" "$DASH_SSH_TOP" "$C_RESET"; fi
   else
-    ui_line off "Неудачные входы SSH: нет подтверждённых данных за 24 ч"
+    ui_line unknown "Неудачные входы SSH: нет подтверждённых данных за 24 ч"
   fi
   if [[ -n $DASH_BANNED ]]; then
-    ui_line ok "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
+    ui_line off "Fail2ban: забанено сейчас $DASH_BANNED ${C_DIM}(всего ${DASH_BANNED_TOTAL:-?})${C_RESET}"
   elif cmd_exists fail2ban-client; then
-    ui_line warn "Fail2ban: состояние jail sshd не подтверждено"
+    ui_line unknown "Fail2ban: состояние jail sshd не подтверждено"
   else
     ui_line off "Fail2ban не установлен"
   fi
   if [[ -n $DASH_UPD_ALL ]]; then
     if (( DASH_UPD_SEC > 0 )); then
-      ui_line warn "Обновлений безопасности: $DASH_UPD_SEC ${C_DIM}(всего пакетов: $DASH_UPD_ALL)${C_RESET}"
+      ui_line warn "По локальным индексам: security $DASH_UPD_SEC ${C_DIM}(всего пакетов: $DASH_UPD_ALL)${C_RESET}"
     elif (( DASH_UPD_ALL > 0 )); then
-      ui_line off "Доступно обновлений: $DASH_UPD_ALL (безопасности — нет)"
+      ui_line off "Обновлений по локальным индексам: $DASH_UPD_ALL (security — 0)"
     else
-      ui_line ok "Система обновлена"
+      ui_line off "APT upgrade: по локальным индексам не выбрано пакетов"
     fi
+    if (( DASH_UPD_HELD > 0 )); then ui_line warn "APT upgrade: не обновлено пакетов — $DASH_UPD_HELD"; fi
   else
-    ui_line off "Обновления: данные недоступны"
+    ui_line unknown "Обновления: данные недоступны"
   fi
+  hint "Проверка журналов и APT: $(date -d "@$DASH_CACHE_TS" "+%H:%M:%S" 2>/dev/null || echo неизвестно); индексы APT не обновлялись."
   local reboot_rc=0
   reboot_state /var/run/reboot-required "$OS_ID" || reboot_rc=$?
   case $reboot_rc in
@@ -5541,7 +5628,7 @@ mod_dashboard() {
     dash_render "$force"
     force=0
     echo
-    ui_wrap "  " "${C_CYAN}[r]$C_RESET обновить · ${C_CYAN}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_CYAN}[q]$C_RESET назад" "  "
+    ui_wrap "  " "${C_ACCENT}[r]$C_RESET обновить · ${C_ACCENT}[a]$C_RESET авто 5 с: $( ((auto)) && echo "вкл" || echo "выкл") · ${C_ACCENT}[q]$C_RESET назад" "  "
     key=""
     if (( auto )); then
       IFS= read -rsn1 -t 5 key
@@ -5665,7 +5752,7 @@ svc_row() { # svc_row НОМЕР ИНДЕКС — строка списка
   else
     ev="$(ui_pad "$etxt" 6)"
     dw=$(( UI_W - 51 ))
-    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_CYAN}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
+    ui_table_line "$(printf '%s%d%s %s%s%s %s %s%s%s %s%s%s %s%s%s' "${C_BOLD}${C_ACCENT}" "$n" "$C_RESET" "$col" "$ic" "$C_RESET" "$nm" \
       "$col" "$sb" "$C_RESET" "$ecol" "$ev" "$C_RESET" "$C_DIM" "$( ((dw > 8)) && ui_trunc "${SVC_DESC[$i]}" "$dw" )" "$C_RESET")"
   fi
 }
@@ -5701,7 +5788,7 @@ svc_pick() { # svc_pick [фильтр] ["заголовок"] → $SVC_PICKED; �
     else hintline="1–9 выбрать · n/→ дальше · p/← назад · f фильтр · / поиск · q отмена"; fi
     echo
     hint "$hintline"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 1; }
     case $key in
       [1-9])
@@ -6570,7 +6657,7 @@ audit_report() { # печатает находки по категориям (б
   for i in "${!AUD_ID[@]}"; do
     if [[ ${AUD_CAT[$i]} != "$last" ]]; then
       last=${AUD_CAT[$i]}
-      ui_section "${AUD_CATNAME[$last]:-$last}"
+      if (( adaptive )); then ui_section "${AUD_CATNAME[$last]:-$last}"; else ui_section_legacy "${AUD_CATNAME[$last]:-$last}"; fi
     fi
     pen=""
     case ${AUD_STATUS[$i]} in
@@ -6605,8 +6692,8 @@ audit_summary() {
   local g lvl word col adaptive=${1:-0} bw
   g="$(audit_grade)"; lvl=${g%%|*}; word=${g#*|}
   case $lvl in ok) col=$C_GREEN ;; warn) col=$C_YELLOW ;; *) col=$C_RED ;; esac
-  ui_section "Итог"
   if (( adaptive )); then
+    ui_section "Итог"
     ui_kv "Оценка" "$col$AUD_SCORE/100$C_RESET · $word" 10
     bw=$((UI_W-4)); (( bw<=20 )) || bw=20
     printf '  %s\n' "$(ui_bar "$AUD_SCORE" "$bw" good)"
@@ -6618,7 +6705,8 @@ audit_summary() {
     ui_kv "Пройдено" "${AUD_N[ok]}" 10
     return 0
   fi
-  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good)"
+  ui_section_legacy "Итог"
+  printf '  Оценка: %s%s%d/100%s · %s   %s\n' "$C_BOLD" "$col" "$AUD_SCORE" "$C_RESET" "$word" "$(ui_bar "$AUD_SCORE" 20 good legacy)"
   printf '  %sкритичных %d · высоких %d · средних %d · низких %d · принято %d · пройдено %d%s\n' "$C_DIM" \
     "${AUD_N[critical]}" "${AUD_N[high]}" "${AUD_N[medium]}" "${AUD_N[low]}" "${AUD_N[accepted]}" "${AUD_N[ok]}" "$C_RESET"
 }
@@ -6635,7 +6723,7 @@ audit_save_report() { # сохраняет отчёт в текстовый фа
   backup_prepare || return 1
   f="$BACKUP_DIR/audit-${AUD_MODE}-$(date +%Y%m%d-%H%M%S).txt"
   (
-    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_ACCENT=''
     printf 'Аудит безопасности (%s) · %s · %s\n' "$AUD_MODE" "$UI_HOST" "$(date '+%F %T')"
     audit_report
     audit_summary
@@ -6915,8 +7003,9 @@ nb_valid_url() { [[ $1 =~ ^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~
 
 nb_summary() { # печатает «уровень|текст» (для Dashboard)
   if ! nb_installed; then echo "off|не установлен"; return 0; fi
-  if ! nb_service_active; then echo "warn|установлен, служба не запущена"; return 0; fi
-  nb_collect
+  if ! nb_service_active; then echo "unknown|статус службы не подтверждён"; return 0; fi
+  if ! nb_collect; then echo "unknown|запрос состояния не выполнен"; return 0; fi
+  if [[ -z $(nb_field Management) ]]; then echo "unknown|статус Management недоступен"; return 0; fi
   if nb_is_connected; then
     echo "ok|подключён · $(nb_field 'NetBird IP' | cut -d/ -f1) · пиров $(nb_field 'Peers count' | awk '{print $1}')"
   else
@@ -7662,7 +7751,7 @@ st_explore() { # st_explore [КАТАЛОГ] — цифра: зайти, u: вв
     done
     echo
     hint "1–9 зайти · u вверх · q назад"
-    printf '  %s❯%s ' "$C_CYAN" "$C_RESET"
+    printf '  %s❯%s ' "$C_ACCENT" "$C_RESET"
     IFS= read -rsn1 key || { echo; return 0; }
     case $key in
       [1-9])
@@ -8658,28 +8747,60 @@ doctor_cpu() {
   fi
   doctor_add cpu resources "$state" "CPU: короткий замер" "Загрузка $busy%, I/O wait $wait%, steal $steal% (окно 1 с)" "$advice"
 }
-doctor_memory_values() {
-  awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
-      if($2!~/^[0-9]+$/ || $3!="kB" || seen[$1]++) bad=1
+# Independent validation: a missing swap field must not erase valid RAM,
+# and a missing MemAvailable must never be substituted with zero.
+resource_memory_snapshot() {
+  LC_ALL=C awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
+      if($2!~/^[0-9]+$/ || length($2)>13 || $3!="kB" || seen[$1]++) bad[$1]=1
       v[$1]=$2+0
     }
-    END {t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
-      if(bad || t<=0 || !seen["MemAvailable:"] || a>t || !seen["SwapTotal:"] || !seen["SwapFree:"] || f>s) exit 1
-      printf "%d %.0f %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
+    END {
+      t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
+      ram=seen["MemTotal:"]==1 && seen["MemAvailable:"]==1 && !bad["MemTotal:"] && !bad["MemAvailable:"] && t>0 && a<=t
+      swap=seen["SwapTotal:"]==1 && seen["SwapFree:"]==1 && !bad["SwapTotal:"] && !bad["SwapFree:"] && f<=s
+      if(ram)printf "%.0f %.0f ",t,a; else printf "? ? "
+      if(swap)printf "%.0f %.0f\n",s,f; else print "? ?"
+    }' "$1"
 }
+doctor_memory_values() { # compatibility for strict callers/fixtures
+  local values t a s f
+  values="$(resource_memory_snapshot "$1")" || return 1
+  read -r t a s f <<<"$values"
+  [[ $t != "?" && $s != "?" ]] || return 1
+  printf '%d %s %d\n' "$((100*a/t))" "$s" "$((s>0?100*(s-f)/s:0))"
+}
+doctor_memory_sample() { resource_memory_snapshot /proc/meminfo; }
 doctor_memory() {
-  local values available swap swap_pct state=ok advice="Резерв памяти достаточен по текущему снимку."
-  if ! values="$(doctor_memory_values /proc/meminfo)"; then
-    doctor_add memory resources unknown "RAM: данные недоступны" "" "Проверь /proc/meminfo."
+  local values t a swap free available swap_pct evidence state=ok advice="Резерв памяти достаточен по текущему снимку."
+  if ! values="$(doctor_memory_sample)"; then
+    doctor_add memory resources unknown "RAM и Swap: данные недоступны" "" "Проверь /proc/meminfo."
     return
   fi
-  read -r available swap swap_pct <<<"$values"
-  DOC_FACT[mem_available_pct]=$available; DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+  read -r t a swap free <<<"$values"
+  if [[ $swap == "?" ]]; then
+    evidence="Swap: данные недоступны."
+  elif (( swap == 0 )); then
+    DOC_FACT[swap_total_kb]=0
+    evidence="Swap не настроен (0 KiB)."
+  else
+    swap_pct=$((100*(swap-free)/swap))
+    DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+    evidence="Swap $swap KiB, занят $swap_pct%."
+  fi
+  if [[ $t == "?" ]]; then
+    doctor_add memory resources unknown "RAM: данные недоступны" "$evidence" "Проверь /proc/meminfo."
+    return
+  fi
+  available=$((100*a/t))
+  DOC_FACT[mem_available_pct]=$available
   if (( available <= 5 )); then state=bad; advice="Проверь потребителей RAM, OOM и давление памяти; не отключай swap."
   elif (( available <= 15 )); then state=warn; advice="Проверь потребителей RAM и динамику давления памяти."
   fi
-  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; swap $swap KiB, занят $swap_pct%" "$advice"
+  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; $evidence" "$advice"
+  if [[ $swap == "?" ]]; then doctor_add swap resources unknown "Swap: данные недоступны" "" "Проверь /proc/meminfo."; fi
+  return 0
 }
+
 doctor_load() {
   local load cores ratio state=ok
   if ! read -r load _ </proc/loadavg || ! cores="$(doctor_query nproc 2>/dev/null)" || ! doctor_uint "$cores" || (( cores == 0 )); then
@@ -8694,26 +8815,47 @@ doctor_load() {
   (( ratio < 150 )) || state=warn
   doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
 }
-doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
-  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; for(i=7;i<=NF;i++)mount=mount " " $i; gsub(/[[:cntrl:]]/,"?",mount); seen=1}}
-    END {if(!seen || !root) exit 1; print max,mount}'
+doctor_disk_observed() { # input df -P/-Pi, validate all rows; completeness separate from observed worst
+  LC_ALL=C awk 'NR==1{header=($1=="Filesystem" && $NF=="on");next}
+    NF {
+      if(NF<6 || $2!~/^[0-9]+$/ || $3!~/^[0-9]+$/ || $4!~/^-?[0-9]+$/ || $5!~/^[0-9]+%$/ || length($5)>9) {partial=1;next}
+      p=$5+0; if($6=="/")root=1
+      if(!seen || p>max) {max=p;mount=$6;for(i=7;i<=NF;i++)mount=mount " " $i;gsub(/[[:cntrl:]]/,"?",mount);seen=1}
+    }
+    END {if(!header || !seen)exit 1; printf "%d|%d|%s\n",max,(partial||!root),mount}'
+}
+doctor_disk_summary() {
+  local observed pct partial mount
+  observed="$(doctor_disk_observed)" || return 1
+  IFS='|' read -r pct partial mount <<<"$observed"
+  (( partial == 0 )) || return 1
+  printf '%s %s\n' "$pct" "$mount"
 }
 doctor_disks() {
-  local kind data value pct mount state
+  local kind data value pct partial mount state title evidence
   for kind in disk inode; do
     local -a options=(-P -k)
     [[ $kind != inode ]] || options=(-P -i)
-    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_summary <<<"$data")"; then
+    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_observed <<<"$data")"; then
       doctor_add "$kind" resources unknown "$kind: данные недоступны" "" "Проверь df и точки монтирования."
       continue
     fi
-    read -r pct mount <<<"$value"
-    DOC_FACT["${kind}_max_pct"]=$pct
+    IFS='|' read -r pct partial mount <<<"$value"
     state=ok
     if (( pct >= 95 )); then state=bad; elif (( pct >= 85 )); then state=warn; fi
-    doctor_add "$kind" resources "$state" "$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')" "Максимум $pct% (локальная точка $mount)" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
+    title="$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')"
+    evidence="Максимум $pct% (локальная точка $mount)"
+    if (( partial )); then
+      evidence="Наблюдаемый максимум $pct% ($mount); выборка неполная."
+      if [[ $state == ok ]]; then state=unknown
+      else doctor_add "${kind}_coverage" resources unknown "$title: неполная выборка" "" "Проверь оставшиеся точки монтирования."; fi
+    else
+      DOC_FACT["${kind}_max_pct"]=$pct
+    fi
+    doctor_add "$kind" resources "$state" "$title" "$evidence" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
   done
 }
+
 doctor_pressure() {
   local kind path v state
   for kind in cpu memory io; do
@@ -8859,13 +9001,19 @@ doctor_network_collect() {
 }
 
 # ══════════════════════════ VPS Doctor: services and containers ══════════════════════════
+systemd_failed_units() {
+  LC_ALL=C awk 'NF {
+    if(NF<4 || $1!~/[.][a-z]+$/ || $3!="failed" || seen[$1]++) {bad=1;next}
+    print $1
+  } END{if(bad)exit 1}'
+}
 doctor_systemd() {
-  local rows n state=ok
-  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)"; then
+  local rows units n state=ok
+  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)" || ! units="$(systemd_failed_units <<<"$rows")"; then
     doctor_add systemd services unknown "Состояние systemd недоступно" "" "Проверь systemd и права доступа."
     return
   fi
-  n="$(awk 'NF{n++} END{print n+0}' <<<"$rows")"
+  n="$(awk 'NF{n++} END{print n+0}' <<<"$units")"
   DOC_FACT[failed_services]=$n
   (( n == 0 )) || state=warn
   doctor_add systemd services "$state" "Службы systemd" "Failed services: $n" "Открой Service Manager и Log Analyzer."
@@ -8873,8 +9021,8 @@ doctor_systemd() {
 doctor_unit_state() {
   local data
   data="$(doctor_query systemctl show "$1" -p LoadState -p ActiveState --no-pager 2>/dev/null)" || return 1
-  awk -F= '$1=="LoadState"{l=$2} $1=="ActiveState"{a=$2}
-    END{if(l=="not-found"){print "missing";exit} if(l==""||a=="")exit 1;print a}' <<<"$data"
+  awk -F= '$1=="LoadState"{l=$2;nl++} $1=="ActiveState"{a=$2;na++}
+    END{if(nl!=1||na!=1||a!~/^(active|reloading|inactive|failed|activating|deactivating|maintenance|refreshing)$/)exit 1; if(l=="not-found"){print "missing";exit} if(l!~/^(loaded|masked|error|bad-setting|stub|merged)$/)exit 1;print a}' <<<"$data"
 }
 doctor_ssh() {
   local unit value active=0 known=0 missing=0 config ports
@@ -8922,7 +9070,7 @@ doctor_ssh_listeners() {
 }
 doctor_docker_counts() {
   awk -F'|' 'NF {
-    if(NF!=3 || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
+    if(NF!=3 || $3=="" || seen[$1]++ || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
     total++; if($2=="running")run++; if($2=="restarting")restart++; if($2=="dead")dead++;
     if($3~/[(]unhealthy[)]/)unhealthy++;
   } END{if(bad)exit 1;print total+0,run+0,restart+0,dead+0,unhealthy+0}'
@@ -9484,9 +9632,16 @@ doctor_history_menu() {
 
 doctor_render_summary() {
   ui_section "Результат"
-  ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
-  ui_wrap "  " "$C_GREEN OK ${DOC_COUNTS[ok]}$C_RESET · $C_YELLOW предупреждения ${DOC_COUNTS[warn]}$C_RESET · $C_RED проблемы ${DOC_COUNTS[bad]}$C_RESET" "  "
-  ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
+  ui_kv "Пунктов" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
+  if (( DOC_COUNTS[bad] > 0 )); then ui_line bad "Проблемы: ${DOC_COUNTS[bad]}"; else ui_line off "Проблемы: 0"; fi
+  if (( DOC_COUNTS[warn] > 0 )); then ui_line warn "Предупреждения: ${DOC_COUNTS[warn]}"; else ui_line off "Предупреждения: 0"; fi
+  if (( DOC_COUNTS[ok] > 0 )); then ui_line ok "OK: ${DOC_COUNTS[ok]}"; else ui_line off "OK: 0"; fi
+  if (( DOC_COUNTS[unknown] > 0 )); then
+    ui_line unknown "Не подтверждено: ${DOC_COUNTS[unknown]}"
+    hint "Неподтверждённые пункты не считаются успешными."
+  else
+    ui_line off "Не подтверждено: 0"
+  fi
   ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo
   doctor_render_causes
@@ -9499,13 +9654,18 @@ doctor_render_details() {
     case $state in
       bad) label="ПРОБЛЕМА"; color=$C_RED ;;
       warn) label="ВНИМАНИЕ"; color=$C_YELLOW ;;
-      unknown) label="НЕИЗВЕСТНО"; color=$C_DIM ;;
+      unknown) label="НЕ ПОДТВЕРЖДЕНО"; color=$C_CYAN ;;
       ok) label="OK"; color=$C_GREEN ;;
       info) label="ИНФО"; color=$C_CYAN ;;
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      ui_wrap "  " "${color}[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      if (( UI_W < 40 )); then
+        ui_wrap "  " "[$label]" "    " "$color"
+        ui_wrap "    " "${DOC_TITLES[i]}" "    "
+      else
+        ui_wrap "  ${color}[$label]$C_RESET " "${DOC_TITLES[i]}" "    "
+      fi
       [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
       if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done
@@ -9674,41 +9834,51 @@ mod_overview() {
 
 # ══════════════════════════ Главное меню и точка входа ══════════════════════════
 
+main_menu_render() {
+  header "Главное меню"
+  if (( ! UI_COMPACT )); then
+    ui_section "Состояние сервера"
+    status_panel
+  else
+    hint "Статусы сервера — пункт 11."
+  fi
+  if [[ -n $UPDATE_AVAILABLE ]]; then
+    ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
+  fi
+  ui_section "Наблюдение"
+  menu_item d "Панель состояния сервера"
+  menu_item s "Управление службами systemd"
+  menu_item a "Аудит безопасности"
+  menu_item n "NetBird — приватная сеть (VPN)"
+  menu_item m "Анализ диска и хранилища"
+  menu_item l "Журналы и ошибки"
+  ui_section "Доступ и защита"
+  menu_item 1 "Пользователи"
+  menu_item 2 "SSH: root, ключи, порт"
+  menu_item 3 "UFW (файрвол)"
+  menu_item 4 "nftables"
+  menu_item 5 "Fail2ban"
+  ui_section "Контейнеры и сеть"
+  menu_item 6 "Docker"
+  menu_item 7 "Remnanode"
+  menu_item 8 "WARP Native"
+  ui_section "Обслуживание"
+  menu_item 9 "Оптимизация и обслуживание"
+  menu_item 10 "Мастер быстрой настройки"
+  menu_item 11 "Обзор системы"
+  menu_item 12 "Управление скриптом (установка, обновление)"
+  menu_item 13 "Профили серверов"
+  ui_section "Диагностика"
+  menu_item 14 "Диагностика сети (speedtest, ping)"
+  menu_item 15 "VPS Toolkit — расширенная диагностика"
+  menu_item 16 "VPS Doctor — поиск причин неисправностей"
+  echo
+  menu_item 0 "Выход"
+}
+
 main_menu() {
   while true; do
-    header "Главное меню"
-    if (( ! UI_COMPACT )); then
-      status_panel
-      hr
-    fi
-    if [[ -n $UPDATE_AVAILABLE ]]; then
-      ui_line warn "Доступна новая версия: $APP_VERSION → $UPDATE_AVAILABLE (пункт 12 → 1)"
-      hr
-    fi
-    menu_item d "Панель состояния сервера"
-    menu_item s "Управление службами systemd"
-    menu_item a "Аудит безопасности"
-    menu_item n "NetBird — приватная сеть (VPN)"
-    menu_item m "Анализ диска и хранилища"
-    menu_item l "Журналы и ошибки"
-    echo
-    menu_item 1 "Пользователи"
-    menu_item 2 "SSH: root, ключи, порт"
-    menu_item 3 "UFW (файрвол)"
-    menu_item 4 "nftables"
-    menu_item 5 "Fail2ban"
-    menu_item 6 "Docker"
-    menu_item 7 "Remnanode"
-    menu_item 8 "WARP Native"
-    menu_item 9 "Оптимизация и обслуживание"
-    menu_item 10 "Мастер быстрой настройки"
-    menu_item 11 "Обзор системы"
-    menu_item 12 "Управление скриптом (установка, обновление)"
-    menu_item 13 "Профили серверов"
-    menu_item 14 "Диагностика сети (speedtest, ping)"
-    menu_item 15 "VPS Toolkit — расширенная диагностика"
-    menu_item 16 "VPS Doctor — поиск причин неисправностей"
-    menu_item 0 "Выход"
+    main_menu_render
     echo; read_choice
     case $CHOICE in
       d|D|в|В) mod_dashboard ;;

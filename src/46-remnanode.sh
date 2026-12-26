@@ -386,12 +386,14 @@ remna_is_running() { remna_running_status; }
 remna_panel_state() { # печатает «уровень|текст» для панели статусов
   if [[ -e $REMNA_STOP_FLAG.restore-pending ]]; then echo "bad|восстановление не завершено"; return 0; fi
   if [[ ! -s $REMNA_COMPOSE ]]; then echo "off|не настроен"; return 0; fi
-  if ! cmd_exists docker || ! service_active docker; then
-    if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; else echo "bad|Docker не работает — нода не запущена"; fi
-    return 0
+  if ! cmd_exists docker; then echo "unknown|команда Docker недоступна"; return 0; fi
+  local n since st txt rows
+  if ! rows="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q remnanode 2>/dev/null)"; then
+    echo "unknown|состояние Remnanode не подтверждено"; return 0
   fi
-  local n since st txt
-  n="$(cd "$REMNA_DIR" && timeout 5 docker compose ps --status running -q 2>/dev/null | wc -l)" || { echo "warn|состояние Docker не подтверждено"; return 0; }
+  if ! n="$(awk 'NF {if(NF!=1 || $1!~/^[0-9a-f]+$/ || length($1)<12 || length($1)>64)bad=1; n++} END{if(bad)exit 1;print n+0}' <<<"$rows")"; then
+    echo "unknown|ответ Compose не распознан"; return 0
+  fi
   if (( n > 0 )); then echo "ok|запущен (контейнеров: $n)"; return 0; fi
   if [[ -f $REMNA_STOP_FLAG ]]; then echo "warn|остановлен вручную"; return 0; fi
   since="$(wd_state_get down_since)"

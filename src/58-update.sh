@@ -147,6 +147,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
   new_ver="$(script_version_of "$1")"
   old_ver="$APP_VERSION"
   ts="$(date +%Y%m%d-%H%M%S)"
+  step "Подготовка резервной копии"
   backup_prepare || return 1
   src="$INSTALL_PATH"
   [[ -f $src ]] || src="$SELF"
@@ -160,6 +161,7 @@ update_apply() { # update_apply СКАЧАННЫЙ_ФАЙЛ — ставит н�
     conf_set GITHUB_REPO "$(update_repo)"
     conf_set GITHUB_BRANCH "$(update_branch)"
   fi
+  step "Установка проверенного файла"
   if ! install -m 0755 -o root -g root "$1" "$INSTALL_PATH"; then
     err "Не удалось записать $INSTALL_PATH."
     return 1
@@ -184,7 +186,7 @@ mod_update() {
 
   local tmp remote
   tmp="$(mktemp)"
-  step "Проверяю обновления"
+  step "Загрузка и проверка версии"
   if ! update_fetch "$tmp"; then rm -f "$tmp"; pause; return 1; fi
   remote="$(script_version_of "$tmp")"
   info "Версия в репозитории: $remote"

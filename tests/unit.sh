@@ -39,9 +39,9 @@ eq "Привет    |" "$(ui_pad "Привет" 10)|" "pad кириллицы"
 eq "ab…" "$(ui_trunc abcdef 3)" "trunc"
 eq "━━━" "$(ui_rule 3 ━)" "rule"
 eq "340K 512M 1.2G" "$(ui_human_kb 340) $(ui_human_kb 524288) $(ui_human_kb 1300000)" "human_kb"
-eq "░░░░░░░░░░" "$(ui_bar 0 10)" "bar 0%"
-eq "█████░░░░░" "$(ui_bar 50 10)" "bar 50%"
-eq "██████████" "$(ui_bar 999 10)" "bar >100%"
+eq "──────────" "$(ui_bar 0 10)" "bar 0%"
+eq "━━━━━─────" "$(ui_bar 50 10)" "bar 50%"
+eq "━━━━━━━━━━" "$(ui_bar 999 10)" "bar >100%"
 
 # конфиг
 conf_set GITHUB_REPO a/b; conf_set GITHUB_REPO c/d; conf_set GITHUB_BRANCH dev

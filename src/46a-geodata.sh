@@ -42,11 +42,14 @@ geo_download_file() {
 }
 geo_download() {
   local dir=$1 tag base
+  step "Поиск актуального релиза GeoData"
   tag=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 \
     https://api.github.com/repos/XTLS/Xray-rules-dat/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') || return 1
   [[ $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || return 1
   base="https://github.com/XTLS/Xray-rules-dat/releases/download/$tag"
+  step "GeoIP Full: загрузка и SHA-256"
   geo_download_file "$base" geoip-full.dat geoip.dat "$dir" || return 1
+  step "GeoSite Expanded: загрузка и SHA-256"
   geo_download_file "$base" geosite-expand.dat geosite.dat "$dir" || return 1
   printf '%s\n' "$tag" >"$dir/release"
 }
@@ -180,6 +183,7 @@ geo_install_apply() {
   fi
   candidate=$(mktemp "$root/.candidate.XXXXXX") || return 1
   if ! geo_render_override "$dir" >"$candidate"; then rm -f -- "$candidate"; return 1; fi
+  step "Применение конфигурации GeoData"
   geo_activate "$candidate"; rc=$?
   rm -f -- "$candidate"
   if (( rc != 0 )) && [[ ! -e $REMNA_STOP_FLAG.restore-pending ]]; then rm -rf -- "$dir"; fi
