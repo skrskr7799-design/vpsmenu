@@ -108,8 +108,8 @@ sshd() { return 1; }
 [[ $(sshd_effective permitrootlogin $'permitrootlogin no\nport 2222') == no ]] || fail "SSH snapshot field"
 [[ $(detect_ssh_ports $'port 2222\nport 22') == "22 2222" ]] || fail "SSH snapshot ports"
 # Subsequent CPU samples must not sleep again.
-DASH_CPU_TOTAL=100; DASH_CPU_IDLE=60
-dash_cpu_sample() { echo '80 150'; }
+DASH_CPU_SAMPLE='cpu 40 0 0 60 0 0 0 0'
+dash_cpu_sample() { echo 'cpu 70 0 0 80 0 0 0 0'; }
 sleep() { fail "warm CPU sample slept"; }
 dash_cpu_refresh || fail "warm CPU sample"
 [[ $DASH_CPU_PCT == 60 ]] || fail "warm CPU percentage"

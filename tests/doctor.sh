@@ -230,4 +230,32 @@ doctor_correlate
 cause_has remna_restore_pending || fail "restore pending cause"
 [[ $(doctor_action_route remna_restore_pending) == remna && ${DOC_COUNTS[bad]} -ge 1 ]] || fail "restore pending finding"
 rm -f "$REMNA_STOP_FLAG.restore-pending"
+
+# Partial sources must preserve observed facts without claiming successful coverage.
+(
+  doctor_reset
+  doctor_memory_sample() { echo '1000 30 ? ?'; }
+  doctor_memory
+  [[ ${DOC_COUNTS[bad]} == 1 && ${DOC_COUNTS[unknown]} == 1 && $(doctor_fact mem_available_pct) == 3 ]] || fail "memory pressure + missing swap"
+  [[ -z $(doctor_fact swap_total_kb) && -z $(doctor_fact swap_used_pct) ]] || fail "invented swap facts"
+  doctor_reset
+  doctor_memory_sample() { echo '? ? 0 0'; }
+  doctor_memory
+  [[ ${DOC_COUNTS[unknown]} == 1 && $(doctor_fact swap_total_kb) == 0 && -z $(doctor_fact mem_available_pct) && -z $(doctor_fact swap_used_pct) ]] || fail "missing RAM with no swap"
+  doctor_reset
+  doctor_query() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 1000 960 40 96%% /\nmalformed row\n'; }
+  doctor_disks
+  [[ ${DOC_COUNTS[bad]} == 2 && ${DOC_COUNTS[unknown]} == 2 && -z $(doctor_fact disk_max_pct) ]] || fail "partial disk pressure"
+  doctor_reset
+  doctor_query() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 1000 10 990 1%% /\nmalformed row\n'; }
+  doctor_disks
+  [[ ${DOC_COUNTS[unknown]} == 2 && ${DOC_COUNTS[ok]} == 0 ]] || fail "partial low disk usage"
+  doctor_reset
+  doctor_query() { echo malformed; }
+  doctor_systemd
+  [[ ${DOC_COUNTS[unknown]} == 1 ]] || fail "malformed systemd"
+  doctor_query() { printf 'LoadState=loaded\nActiveState=bogus\n'; }
+  if doctor_unit_state ssh.service; then fail "malformed ActiveState"; fi
+) || fail "partial source fixtures"
+
 echo "VPS Doctor core tests: OK"

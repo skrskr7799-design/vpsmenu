@@ -28,6 +28,7 @@ ui_kv "Служба" "$(badge ok 'Работает')" 12
 ui_meter "RAM" 82 "Доступная память и длинное описание"
 ui_line bad "Ошибка"
 ui_line warn "Предупреждение"
+ui_line unknown "Не подтверждено"
 ui_line ok "Готово"
 printf 'WIDTH=%s KEYS=%s\n' "$UI_W" "${UI_MENU_ITEMS[*]}"
 status_panel() { ui_kv "SSH" "$(badge ok 'root запрещён')"; }
@@ -84,7 +85,7 @@ for width in (24, 32, 48, 64, 78):
             output = data.decode("utf-8")
             assert bool(SGR.search(output)) == color, (width, color, output)
             if extended:
-                for tone in (183, 246, 114, 179, 203):
+                for tone in (183, 246, 114, 179, 203, 109):
                     assert f"38;5;{tone}m" in output, (width, tone, output)
             else:
                 assert "38;5;" not in output, (width, term, output)

@@ -32,8 +32,15 @@ The first PTY CI run failed: stdout was a terminal but stdin was redirected, and
 - Update and GeoData announce actual stages, without estimated percentages or changed commands, confirmations, health gate, rollback or timings. Raw external output, audit's plain report layout, machine-readable exports and functional routes are unchanged.
 - PTY fixtures exercise width and color modes plus real navigation keys with host probes/handlers stubbed. Physical SSH on a real VPS remains a separate acceptance step.
 
-### Next review candidates (not implemented here)
+### Next review candidates (after visual pass)
 
 1. Add a separately reviewed signed/checksummed release updater: current self-update fetches a mutable branch, verifies identity, version and shell syntax, but does not authenticate a pinned release artifact.
-2. Audit dashboard unknown/unavailable states and explicit resource pressure. Some counters default to zero on missing samples; distinguish unknown from healthy before revising diagnostics.
+2. Dashboard unknown/unavailable states and explicit resource pressure — addressed in the measurement-accuracy pass below.
 3. Consider a summary of actual disk/container cleanup candidates and impact, preserving existing confirmation and protection rules. Do not automatically delete anything.
+
+
+## MZT CONTROL — measurement accuracy
+
+Dashboard now distinguishes an observed zero, known inactivity, unavailable data and actual warnings. CPU uses the same validated aggregate delta as Doctor (guest time not counted twice, I/O wait and steal shown separately); failed/reset/no-progress samples clear the displayed percentage and recover with fresh measurements. RAM and swap fields are validated independently. Filesystem failures/partial rows are labeled instead of silently rendering zero; the four-row preview still scans all valid rows for pressure. Network counters require both RX/TX and a valid interval; first/reset samples show accumulated totals and explicitly wait for another sample. Systemd and Docker failures no longer imply absence or an inactive service. Docker running/unhealthy is distinguished from intentionally stopped containers. APT results are qualified by existing local indexes, held packages and timestamp; empty/malformed sources do not become successful zeroes.
+
+Doctor retains the existing status and snapshot schema. Valid RAM or swap observations survive unavailable companion data. Filesystem partial coverage never produces a healthy finding or complete maximum metric, and known high observed utilization remains visible. Malformed service output is unknown; summary distinguishes total attempted/recorded points, passed, problems, warnings and unconfirmed points (blue question mark). Exit codes, structured history, operation dispatch and confirmation remain unchanged. New deterministic fixtures cover missing, malformed, reset, zero, warming/recovery, partial and failed data. No live VPS changes or external network during fixtures. Actual physical SSH acceptance is still required.

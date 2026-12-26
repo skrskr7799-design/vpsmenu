@@ -2,11 +2,16 @@
 
 doctor_render_summary() {
   ui_section "Результат"
-  ui_kv "Проверено" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
+  ui_kv "Пунктов" "${#DOC_IDS[@]} · $DOC_ELAPSED с" 12
   if (( DOC_COUNTS[bad] > 0 )); then ui_line bad "Проблемы: ${DOC_COUNTS[bad]}"; else ui_line off "Проблемы: 0"; fi
   if (( DOC_COUNTS[warn] > 0 )); then ui_line warn "Предупреждения: ${DOC_COUNTS[warn]}"; else ui_line off "Предупреждения: 0"; fi
-  ui_line ok "OK: ${DOC_COUNTS[ok]}"
-  ui_kv "Неизвестно" "${DOC_COUNTS[unknown]}" 12
+  if (( DOC_COUNTS[ok] > 0 )); then ui_line ok "OK: ${DOC_COUNTS[ok]}"; else ui_line off "OK: 0"; fi
+  if (( DOC_COUNTS[unknown] > 0 )); then
+    ui_line unknown "Не подтверждено: ${DOC_COUNTS[unknown]}"
+    hint "Неподтверждённые пункты не считаются успешными."
+  else
+    ui_line off "Не подтверждено: 0"
+  fi
   ui_kv "Информация" "${DOC_COUNTS[info]}" 12
   echo
   doctor_render_causes
@@ -19,13 +24,18 @@ doctor_render_details() {
     case $state in
       bad) label="ПРОБЛЕМА"; color=$C_RED ;;
       warn) label="ВНИМАНИЕ"; color=$C_YELLOW ;;
-      unknown) label="НЕИЗВЕСТНО"; color=$C_DIM ;;
+      unknown) label="НЕ ПОДТВЕРЖДЕНО"; color=$C_CYAN ;;
       ok) label="OK"; color=$C_GREEN ;;
       info) label="ИНФО"; color=$C_CYAN ;;
     esac
     for i in "${!DOC_IDS[@]}"; do
       [[ ${DOC_STATUS[i]} == "$state" ]] || continue
-      ui_wrap "  " "${color}[$label]$C_RESET ${DOC_TITLES[i]}" "    "
+      if (( UI_W < 40 )); then
+        ui_wrap "  " "[$label]" "    " "$color"
+        ui_wrap "    " "${DOC_TITLES[i]}" "    "
+      else
+        ui_wrap "  ${color}[$label]$C_RESET " "${DOC_TITLES[i]}" "    "
+      fi
       [[ -z ${DOC_EVIDENCE[i]} ]] || ui_wrap "    " "${DOC_EVIDENCE[i]}" "    "
       if [[ $state != ok && -n ${DOC_ADVICE[i]} ]]; then ui_wrap "    → " "${DOC_ADVICE[i]}" "      "; fi
     done

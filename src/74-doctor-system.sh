@@ -32,28 +32,60 @@ doctor_cpu() {
   fi
   doctor_add cpu resources "$state" "CPU: короткий замер" "Загрузка $busy%, I/O wait $wait%, steal $steal% (окно 1 с)" "$advice"
 }
-doctor_memory_values() {
-  awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
-      if($2!~/^[0-9]+$/ || $3!="kB" || seen[$1]++) bad=1
+# Independent validation: a missing swap field must not erase valid RAM,
+# and a missing MemAvailable must never be substituted with zero.
+resource_memory_snapshot() {
+  LC_ALL=C awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {
+      if($2!~/^[0-9]+$/ || length($2)>13 || $3!="kB" || seen[$1]++) bad[$1]=1
       v[$1]=$2+0
     }
-    END {t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
-      if(bad || t<=0 || !seen["MemAvailable:"] || a>t || !seen["SwapTotal:"] || !seen["SwapFree:"] || f>s) exit 1
-      printf "%d %.0f %d\n",100*a/t,s,(s>0?100*(s-f)/s:0)}' "$1"
+    END {
+      t=v["MemTotal:"];a=v["MemAvailable:"];s=v["SwapTotal:"];f=v["SwapFree:"]
+      ram=seen["MemTotal:"]==1 && seen["MemAvailable:"]==1 && !bad["MemTotal:"] && !bad["MemAvailable:"] && t>0 && a<=t
+      swap=seen["SwapTotal:"]==1 && seen["SwapFree:"]==1 && !bad["SwapTotal:"] && !bad["SwapFree:"] && f<=s
+      if(ram)printf "%.0f %.0f ",t,a; else printf "? ? "
+      if(swap)printf "%.0f %.0f\n",s,f; else print "? ?"
+    }' "$1"
 }
+doctor_memory_values() { # compatibility for strict callers/fixtures
+  local values t a s f
+  values="$(resource_memory_snapshot "$1")" || return 1
+  read -r t a s f <<<"$values"
+  [[ $t != "?" && $s != "?" ]] || return 1
+  printf '%d %s %d\n' "$((100*a/t))" "$s" "$((s>0?100*(s-f)/s:0))"
+}
+doctor_memory_sample() { resource_memory_snapshot /proc/meminfo; }
 doctor_memory() {
-  local values available swap swap_pct state=ok advice="Резерв памяти достаточен по текущему снимку."
-  if ! values="$(doctor_memory_values /proc/meminfo)"; then
-    doctor_add memory resources unknown "RAM: данные недоступны" "" "Проверь /proc/meminfo."
+  local values t a swap free available swap_pct evidence state=ok advice="Резерв памяти достаточен по текущему снимку."
+  if ! values="$(doctor_memory_sample)"; then
+    doctor_add memory resources unknown "RAM и Swap: данные недоступны" "" "Проверь /proc/meminfo."
     return
   fi
-  read -r available swap swap_pct <<<"$values"
-  DOC_FACT[mem_available_pct]=$available; DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+  read -r t a swap free <<<"$values"
+  if [[ $swap == "?" ]]; then
+    evidence="Swap: данные недоступны."
+  elif (( swap == 0 )); then
+    DOC_FACT[swap_total_kb]=0
+    evidence="Swap не настроен (0 KiB)."
+  else
+    swap_pct=$((100*(swap-free)/swap))
+    DOC_FACT[swap_total_kb]=$swap; DOC_FACT[swap_used_pct]=$swap_pct
+    evidence="Swap $swap KiB, занят $swap_pct%."
+  fi
+  if [[ $t == "?" ]]; then
+    doctor_add memory resources unknown "RAM: данные недоступны" "$evidence" "Проверь /proc/meminfo."
+    return
+  fi
+  available=$((100*a/t))
+  DOC_FACT[mem_available_pct]=$available
   if (( available <= 5 )); then state=bad; advice="Проверь потребителей RAM, OOM и давление памяти; не отключай swap."
   elif (( available <= 15 )); then state=warn; advice="Проверь потребителей RAM и динамику давления памяти."
   fi
-  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; swap $swap KiB, занят $swap_pct%" "$advice"
+  doctor_add memory resources "$state" "Оперативная память" "Доступно $available%; $evidence" "$advice"
+  if [[ $swap == "?" ]]; then doctor_add swap resources unknown "Swap: данные недоступны" "" "Проверь /proc/meminfo."; fi
+  return 0
 }
+
 doctor_load() {
   local load cores ratio state=ok
   if ! read -r load _ </proc/loadavg || ! cores="$(doctor_query nproc 2>/dev/null)" || ! doctor_uint "$cores" || (( cores == 0 )); then
@@ -68,26 +100,47 @@ doctor_load() {
   (( ratio < 150 )) || state=warn
   doctor_add load resources "$state" "Нагрузка на ядро" "Load 1m $load; доступных CPU $cores; отношение $ratio%" "Высокий load может включать ожидание I/O, а не только CPU."
 }
-doctor_disk_summary() { # input df -P / df -Pi output; root mount required, choose worst observed mount
-  awk 'NR>1 && $5~/^[0-9]+%$/ {p=$5+0; if($6=="/") root=1; if(!seen || p>max){max=p; mount=$6; for(i=7;i<=NF;i++)mount=mount " " $i; gsub(/[[:cntrl:]]/,"?",mount); seen=1}}
-    END {if(!seen || !root) exit 1; print max,mount}'
+doctor_disk_observed() { # input df -P/-Pi, validate all rows; completeness separate from observed worst
+  LC_ALL=C awk 'NR==1{header=($1=="Filesystem" && $NF=="on");next}
+    NF {
+      if(NF<6 || $2!~/^[0-9]+$/ || $3!~/^[0-9]+$/ || $4!~/^-?[0-9]+$/ || $5!~/^[0-9]+%$/ || length($5)>9) {partial=1;next}
+      p=$5+0; if($6=="/")root=1
+      if(!seen || p>max) {max=p;mount=$6;for(i=7;i<=NF;i++)mount=mount " " $i;gsub(/[[:cntrl:]]/,"?",mount);seen=1}
+    }
+    END {if(!header || !seen)exit 1; printf "%d|%d|%s\n",max,(partial||!root),mount}'
+}
+doctor_disk_summary() {
+  local observed pct partial mount
+  observed="$(doctor_disk_observed)" || return 1
+  IFS='|' read -r pct partial mount <<<"$observed"
+  (( partial == 0 )) || return 1
+  printf '%s %s\n' "$pct" "$mount"
 }
 doctor_disks() {
-  local kind data value pct mount state
+  local kind data value pct partial mount state title evidence
   for kind in disk inode; do
     local -a options=(-P -k)
     [[ $kind != inode ]] || options=(-P -i)
-    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_summary <<<"$data")"; then
+    if ! data="$(doctor_query df "${options[@]}" -l -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null)" || ! value="$(doctor_disk_observed <<<"$data")"; then
       doctor_add "$kind" resources unknown "$kind: данные недоступны" "" "Проверь df и точки монтирования."
       continue
     fi
-    read -r pct mount <<<"$value"
-    DOC_FACT["${kind}_max_pct"]=$pct
+    IFS='|' read -r pct partial mount <<<"$value"
     state=ok
     if (( pct >= 95 )); then state=bad; elif (( pct >= 85 )); then state=warn; fi
-    doctor_add "$kind" resources "$state" "$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')" "Максимум $pct% (локальная точка $mount)" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
+    title="$([[ $kind == disk ]] && echo 'Заполнение дисков' || echo 'Использование inode')"
+    evidence="Максимум $pct% (локальная точка $mount)"
+    if (( partial )); then
+      evidence="Наблюдаемый максимум $pct% ($mount); выборка неполная."
+      if [[ $state == ok ]]; then state=unknown
+      else doctor_add "${kind}_coverage" resources unknown "$title: неполная выборка" "" "Проверь оставшиеся точки монтирования."; fi
+    else
+      DOC_FACT["${kind}_max_pct"]=$pct
+    fi
+    doctor_add "$kind" resources "$state" "$title" "$evidence" "При нехватке места открой Storage Analyzer; не удаляй файлы вслепую."
   done
 }
+
 doctor_pressure() {
   local kind path v state
   for kind in cpu memory io; do

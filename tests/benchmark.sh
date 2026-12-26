@@ -28,7 +28,7 @@ measure() {
 echo "scenario,iteration,elapsed_ms"
 measure source bash -c 'source "$1"' _ "$script"
 measure main_status status_panel
-cold_dashboard() { DASH_CPU_IDLE=""; DASH_CPU_TOTAL=""; dash_render 1; }
+cold_dashboard() { DASH_CPU_SAMPLE=""; dash_render 1; }
 measure dashboard_cold cold_dashboard
 measure dashboard_warm dash_render 0
 measure audit_quick audit_scan quick

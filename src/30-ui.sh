@@ -169,6 +169,7 @@ ui_line() { # ui_line ok|warn|bad|off "текст" — строка со зна�
     ok)   ic="✔"; col=$C_GREEN ;;
     warn) ic="!"; col=$C_YELLOW ;;
     bad)  ic="✘"; col=$C_RED ;;
+    unknown) ic="?"; col=$C_CYAN ;;
     *)    ic="·"; col=$C_DIM ;;
   esac
   ui_wrap "  $col$ic$C_RESET " "$2" "    "
@@ -331,6 +332,7 @@ badge() { # badge ok|warn|bad|off "текст"
     ok)   printf '%s●%s %s' "$C_GREEN" "$C_RESET" "$2" ;;
     warn) printf '%s●%s %s' "$C_YELLOW" "$C_RESET" "$2" ;;
     bad)  printf '%s●%s %s' "$C_RED" "$C_RESET" "$2" ;;
+    unknown) printf '%s?%s %s' "$C_CYAN" "$C_RESET" "$2" ;;
     *)    printf '%s○ %s%s' "$C_DIM" "$2" "$C_RESET" ;;
   esac
 }

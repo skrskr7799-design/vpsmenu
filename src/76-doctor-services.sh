@@ -1,11 +1,17 @@
 # ══════════════════════════ VPS Doctor: services and containers ══════════════════════════
+systemd_failed_units() {
+  LC_ALL=C awk 'NF {
+    if(NF<4 || $1!~/[.][a-z]+$/ || $3!="failed" || seen[$1]++) {bad=1;next}
+    print $1
+  } END{if(bad)exit 1}'
+}
 doctor_systemd() {
-  local rows n state=ok
-  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)"; then
+  local rows units n state=ok
+  if ! rows="$(doctor_query systemctl --failed --type=service --no-legend --plain --no-pager 2>/dev/null)" || ! units="$(systemd_failed_units <<<"$rows")"; then
     doctor_add systemd services unknown "Состояние systemd недоступно" "" "Проверь systemd и права доступа."
     return
   fi
-  n="$(awk 'NF{n++} END{print n+0}' <<<"$rows")"
+  n="$(awk 'NF{n++} END{print n+0}' <<<"$units")"
   DOC_FACT[failed_services]=$n
   (( n == 0 )) || state=warn
   doctor_add systemd services "$state" "Службы systemd" "Failed services: $n" "Открой Service Manager и Log Analyzer."
@@ -13,8 +19,8 @@ doctor_systemd() {
 doctor_unit_state() {
   local data
   data="$(doctor_query systemctl show "$1" -p LoadState -p ActiveState --no-pager 2>/dev/null)" || return 1
-  awk -F= '$1=="LoadState"{l=$2} $1=="ActiveState"{a=$2}
-    END{if(l=="not-found"){print "missing";exit} if(l==""||a=="")exit 1;print a}' <<<"$data"
+  awk -F= '$1=="LoadState"{l=$2;nl++} $1=="ActiveState"{a=$2;na++}
+    END{if(nl!=1||na!=1||a!~/^(active|reloading|inactive|failed|activating|deactivating|maintenance|refreshing)$/)exit 1; if(l=="not-found"){print "missing";exit} if(l!~/^(loaded|masked|error|bad-setting|stub|merged)$/)exit 1;print a}' <<<"$data"
 }
 doctor_ssh() {
   local unit value active=0 known=0 missing=0 config ports
@@ -62,7 +68,7 @@ doctor_ssh_listeners() {
 }
 doctor_docker_counts() {
   awk -F'|' 'NF {
-    if(NF!=3 || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
+    if(NF!=3 || $3=="" || seen[$1]++ || $1!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || $2!~/^(created|running|paused|restarting|removing|exited|dead)$/) {bad=1;next}
     total++; if($2=="running")run++; if($2=="restarting")restart++; if($2=="dead")dead++;
     if($3~/[(]unhealthy[)]/)unhealthy++;
   } END{if(bad)exit 1;print total+0,run+0,restart+0,dead+0,unhealthy+0}'

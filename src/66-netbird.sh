@@ -40,8 +40,9 @@ nb_valid_url() { [[ $1 =~ ^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~
 
 nb_summary() { # печатает «уровень|текст» (для Dashboard)
   if ! nb_installed; then echo "off|не установлен"; return 0; fi
-  if ! nb_service_active; then echo "warn|установлен, служба не запущена"; return 0; fi
-  nb_collect
+  if ! nb_service_active; then echo "unknown|статус службы не подтверждён"; return 0; fi
+  if ! nb_collect; then echo "unknown|запрос состояния не выполнен"; return 0; fi
+  if [[ -z $(nb_field Management) ]]; then echo "unknown|статус Management недоступен"; return 0; fi
   if nb_is_connected; then
     echo "ok|подключён · $(nb_field 'NetBird IP' | cut -d/ -f1) · пиров $(nb_field 'Peers count' | awk '{print $1}')"
   else

@@ -64,6 +64,7 @@ ui_numbered 12 test >/dev/null
 [[ ${#UI_MENU_ITEMS[@]} == 0 ]] || fail "content number became navigation key"
 # Synthetic analytical findings, no actual probes or host mutations.
 doctor_reset
+doctor_add disk_unknown resources unknown "Не подтверждено: очень длинное название проверки дисков" "Отсутствуют данные полного списка" "Проверь df"
 doctor_add memory resources bad "Очень длинное название проверки памяти" "Доступно всего несколько процентов оперативной памяти" "Проверь процессы и ограничения контейнеров"
 declare -A DOC_FACT
 DOC_FACT[mem_available_pct]=4
