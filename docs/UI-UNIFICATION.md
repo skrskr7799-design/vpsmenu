@@ -25,7 +25,7 @@ Completed remaining storage cleanup/list rows, network ping presentation and mai
 The first PTY CI run failed: stdout was a terminal but stdin was redirected, and tput reported its fallback size. A top-level header also indexed the breadcrumb array with an empty caller. Capture stdout through a dedicated fd and use stty size, retaining tput fallback for non-TTY output; skip empty stack entries and guard the caller. Keep the redirected-stdin PTY fixture; fail on shell errors. New CI pending.
 
 
-## MZT CONTROL — visual polish (candidate)
+## MZT CONTROL — visual polish (3.7.0)
 
 - Shared semantic palette matches VPNShop CLI (xterm 183, 246, 114, 179, 203, 109); basic ANSI fallback and no-color output. Terminal background is unchanged.
 - Frame-free header with complete hostname/OS, grouped main menu (all 23 keys and their order unchanged), slim resource meters, full Dashboard mount/interface names, Doctor counts with separate semantic markers. Zero problems/warnings are neutral, not alarms. Narrow main menu links to existing overview for status.
@@ -39,7 +39,7 @@ The first PTY CI run failed: stdout was a terminal but stdin was redirected, and
 3. Consider a summary of actual disk/container cleanup candidates and impact, preserving existing confirmation and protection rules. Do not automatically delete anything.
 
 
-## MZT CONTROL — measurement accuracy
+## MZT CONTROL — measurement accuracy (3.7.0)
 
 Dashboard now distinguishes an observed zero, known inactivity, unavailable data and actual warnings. CPU uses the same validated aggregate delta as Doctor (guest time not counted twice, I/O wait and steal shown separately); failed/reset/no-progress samples clear the displayed percentage and recover with fresh measurements. RAM and swap fields are validated independently. Filesystem failures/partial rows are labeled instead of silently rendering zero; the four-row preview still scans all valid rows for pressure. Network counters require both RX/TX and a valid interval; first/reset samples show accumulated totals and explicitly wait for another sample. Systemd and Docker failures no longer imply absence or an inactive service. Docker running/unhealthy is distinguished from intentionally stopped containers. APT results are qualified by existing local indexes, held packages and timestamp; empty/malformed sources do not become successful zeroes.
 

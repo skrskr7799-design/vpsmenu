@@ -25,7 +25,7 @@ Interactive scans run in a child session with fixed action dispatch to existing 
 Prior A7.6–7 CI and lint passed. Interactive result summary, detailed paged view and comparison are separate; repeat prefers previous valid saved snapshot of this session; fallback chooses older same-mode valid snapshot. Snapshot writes fail on I/O error and validate before publish, file-size limit 64 KiB. SSH configured ports compared with local TCP listeners, no process identity or external accessibility claim. Curl default config disabled for reproducible probes. Mount names with spaces handled; control characters replaced. Query-budget exhaustion explicitly flagged. CI benchmark includes quick and resources, no external HTTPS. This is a development milestone, not live-host acceptance. Known limitations: no active VPN client/Xray end-to-end probe, no actual hoster CPU diagnosis, short counter samples, no comprehensive firewall policy evaluation, no automatic repairs. A8 discussion next, A9 real VPS acceptance.
 
 
-### Точность неполных измерений (кандидат MZT CONTROL)
+### Точность неполных измерений (MZT CONTROL 3.7.0)
 
 - Пункт «Не подтверждено» означает, что источник недоступен, неполон или не распознан; это не успешная проверка и не доказательство неисправности.
 - RAM/Swap валидируются независимо; данные одного источника не заменяют отсутствующие поля другого. При нулевом объёме swap процент его использования не сохраняется.
