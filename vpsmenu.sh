@@ -1791,9 +1791,15 @@ mod_ssh_keys_only() {
   fi
 
   local bak=""
-  if [[ -f $SSH_DROPIN_AUTH ]]; then bak="$(mktemp)"; cp -a "$SSH_DROPIN_AUTH" "$bak"; fi
-  printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH"
-  chmod 644 "$SSH_DROPIN_AUTH"
+  if [[ -f $SSH_DROPIN_AUTH ]]; then
+    bak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_AUTH" "$bak" || { rm -f "$bak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
+  if ! printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH" || ! chmod 644 "$SSH_DROPIN_AUTH"; then
+    err "Не удалось записать SSH drop-in."
+    if ssh_auth_rollback "$bak"; then [[ -z $bak ]] || rm -f "$bak"; else err "Откат не выполнен. Резервная копия: ${bak:-отсутствует}"; fi
+    pause; return 1
+  fi
 
   local out
   if ! out="$(sshd -t 2>&1)"; then
@@ -1831,7 +1837,8 @@ mod_ssh_password_on() {
   install -d -m 0755 /run/sshd 2>/dev/null
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не проходит проверку:"; echo "$out"
-    ssh_auth_rollback "$bak"; rm -f "$bak"; pause; return 1
+    if ssh_auth_rollback "$bak"; then rm -f "$bak"; else err "Не удалось восстановить конфигурацию. Резервная копия: $bak"; fi
+    pause; return 1
   fi
   if ! ssh_apply_auth; then
     err "Не удалось применить настройки SSH — откатываю."
@@ -8215,7 +8222,7 @@ la_since() {
 la_normalize_stream() {
   sed -E -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<IPV4>/g' \
     -e 's/([[:xdigit:]]{1,4}:){2,7}[[:xdigit:]]{0,4}/<IPV6>/g' \
-    -e 's/(sshd|sudo|dockerd|containerd|systemd)\[[0-9]+\]/\1[PID]/g' \
+    -e 's/(sshd(-session|-auth)?|sudo|dockerd|containerd|systemd)\[[0-9]+\]/\1[PID]/g' \
     -e 's/(pid|PID)[=: ]+[0-9]+/\1=<PID>/g' \
     -e 's/(port|PORT)[=: ]+[0-9]+/\1=<PORT>/g' \
     -e 's/(user|username)[=: ]+[^ ,;]+/\1=<USER>/g' \
@@ -8234,7 +8241,7 @@ la_parse_lines() { # batch parsing: journal strips hostname, Docker strips times
       if (kind=="journal") sub(/^[^[:space:]]+[[:space:]]+/,"",body)
       gsub(/[[:cntrl:]|]/," ",body)
       low=tolower(body)
-      if (src=="system" && low ~ /sshd\[[0-9]+\]|sshd:/) next
+      if (src=="system" && low ~ /sshd(-session|-auth)?(\[[0-9]+\])?:/) next
       if (kind=="docker" && low !~ /error|fatal|panic|failed|exception|critical/ &&
           (priority==3 || low !~ /warn(ing)?/)) next
       if (body!="") print src,unit,ts,body
@@ -8289,7 +8296,7 @@ la_collect_ssh() {
   local tmp rc
   if ! cmd_exists journalctl; then LA_STATUS="$LA_STATUS""SSH: unavailable"$'\n'; return; fi
   tmp="$(mktemp)" || { LA_STATUS="$LA_STATUS""SSH: temp-file error"$'\n'; return; }
-  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd >"$tmp" 2>&1
+  la_query journalctl --since "$(la_since "$LA_PERIOD")" --no-pager -o short-iso-precise -n 1500 -u ssh.service -u sshd.service -t sshd -t sshd-session -t sshd-auth >"$tmp" 2>&1
   rc=$?
   if (( rc == 0 )) && ! grep -qiE 'permission denied|access denied' "$tmp"; then
     if grep -qiE 'no journal files|journal files are not accessible' "$tmp"; then
@@ -8563,7 +8570,7 @@ menu_logs() {
                 if [[ $source == Docker || $source == Remnanode ]]; then
                   timeout "$LA_TIMEOUT" docker logs --since "$from" --until "$until" --timestamps "$unit" 2>&1 | tail -n 100 | show_paged
                 elif [[ $source == SSH ]]; then
-                  timeout "$LA_TIMEOUT" journalctl -t sshd --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
+                  timeout "$LA_TIMEOUT" journalctl -t sshd -t sshd-session -t sshd-auth --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ $unit == kernel ]]; then
                   timeout "$LA_TIMEOUT" journalctl -k --since "$from" --until "$until" --no-pager -o short-iso-precise 2>&1 | tail -n 100 | show_paged
                 elif [[ -n $unit && $unit != "-" ]]; then

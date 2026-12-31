@@ -348,9 +348,15 @@ mod_ssh_keys_only() {
   fi
 
   local bak=""
-  if [[ -f $SSH_DROPIN_AUTH ]]; then bak="$(mktemp)"; cp -a "$SSH_DROPIN_AUTH" "$bak"; fi
-  printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH"
-  chmod 644 "$SSH_DROPIN_AUTH"
+  if [[ -f $SSH_DROPIN_AUTH ]]; then
+    bak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_AUTH" "$bak" || { rm -f "$bak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
+  if ! printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH" || ! chmod 644 "$SSH_DROPIN_AUTH"; then
+    err "Не удалось записать SSH drop-in."
+    if ssh_auth_rollback "$bak"; then [[ -z $bak ]] || rm -f "$bak"; else err "Откат не выполнен. Резервная копия: ${bak:-отсутствует}"; fi
+    pause; return 1
+  fi
 
   local out
   if ! out="$(sshd -t 2>&1)"; then
@@ -388,7 +394,8 @@ mod_ssh_password_on() {
   install -d -m 0755 /run/sshd 2>/dev/null
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не проходит проверку:"; echo "$out"
-    ssh_auth_rollback "$bak"; rm -f "$bak"; pause; return 1
+    if ssh_auth_rollback "$bak"; then rm -f "$bak"; else err "Не удалось восстановить конфигурацию. Резервная копия: $bak"; fi
+    pause; return 1
   fi
   if ! ssh_apply_auth; then
     err "Не удалось применить настройки SSH — откатываю."
