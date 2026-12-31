@@ -20,6 +20,7 @@ swapoff() { (( failoff )) && return 1; MOCK_SWAP_ACTIVE=""; }
 if swap_remove_apply "$file" "$fstab" "$sysctl_file"; then fail "swapoff failure accepted"; fi
 [[ -e $file && -e $sysctl_file ]] && grep -Fq "$file" "$fstab" || fail "swap files modified after failed swapoff"
 failoff=0
+swap_reload_units() { return 0; }
 swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
 [[ ! -e $file && ! -e $sysctl_file && ! -s $fstab ]] || fail "swap removal incomplete"
 # Persistent settings: isolated paths, no real swapon/sysctl.
@@ -30,14 +31,102 @@ swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
   if swap_persist_apply "$file" "$f" "$sf" 10; then fail "fstab backup failure accepted"; fi
   [[ $(cat "$f") == "# fixture" && ! -e $sf ]] || fail "fstab changed after backup failure"
   backup_prepare() { mkdir -p "$BACKUP_DIR"; }
-  sysctl() { return 1; }
+  swap_reload_units() { return 0; }
+  sysctl() { if [[ $1 == -n ]]; then echo 60; else return 1; fi; }
   if swap_persist_apply "$file" "$f" "$sf" 10; then fail "sysctl failure accepted"; fi
   grep -Fq "$file none swap sw 0 0" "$f" || fail "persistent swap entry"
-  sysctl() { return 0; }
+  sysctl() { if [[ $1 == -n ]]; then echo 10; else return 0; fi; }
   swap_persist_apply "$file" "$f" "$sf" 10 || fail "persistent swap settings"
   [[ $(grep -Fc "$file none swap sw 0 0" "$f") == 1 ]] || fail "duplicate swap entry"
   if swap_persist_apply "$file" "$f" "$TMP/nonexistent/file" 10; then fail "sysctl write failure accepted"; fi
 ) || fail "swap persistence fixture"
+# Existing swap, global tuning, and fast allocation rejected by kernel.
+(
+  f="$TMP/active.swap"; fs="$TMP/active.fstab"; sf="$TMP/active.sysctl"
+  printf '%s none swap sw 0 0\n' "$f" >"$fs"
+  touch "$f"
+  swap_active_names() { printf '%s\n' "$f"; }
+  swap_persist_apply() { [[ $* == "$f $fs $sf 10" ]]; }
+  swap_create_apply 1G 10 "$f" "$fs" "$sf" || fail "repair active swap"
+  swap_active_names() { echo /dev/zram0; }
+  swap_persist_apply() { fail "external swap was modified"; }
+  swap_create_apply 1G 10 "$f" "$fs" "$sf" || fail "external swap"
+) || fail "existing swap fixtures"
+(
+  f="$TMP/alloc.swap"; count="$TMP/alloc.count"; active_path="$TMP/alloc.active"
+  : >"$f"; : >"$count"; : >"$active_path"
+  swap_active_names() { cat "$active_path"; }
+  fallocate() { echo fast >>"$count"; }
+  mkswap() { return 0; }
+  swapon() { if grep -q slow "$count"; then echo "$f" >"$active_path"; else return 1; fi; }
+  dd() { echo slow >>"$count"; }
+  swap_allocate "$f" 16 || fail "dd fallback after rejected swapon"
+  [[ $(cat "$count") == $'fast\nslow' ]] || fail "allocation order"
+) || fail "allocation fixtures"
+(
+  f="$TMP/tune.conf"
+  echo previous >"$f"
+  sysctl() { if [[ $1 == -n ]]; then echo 60; elif [[ $1 == -w ]]; then return 0; else return 1; fi; }
+  if swap_tune_apply "$f" 10; then fail "failed sysctl accepted"; fi
+  [[ $(cat "$f") == previous ]] || fail "sysctl config not restored"
+  swap_swappiness_valid 200 || fail "200 invalid"
+  if swap_swappiness_valid 201; then fail "201 accepted"; fi
+  printf '/swapfile none swap sw,noauto 0 0\n' >"$TMP/conflict.fstab"
+  rc=0; swap_fstab_state /swapfile "$TMP/conflict.fstab" || rc=$?
+  [[ $rc == 2 ]] || fail "noauto entry accepted"
+) || fail "swap tuning fixtures"
+# Existing inactive swap is reused only after verification, never formatted.
+(
+  existing="$TMP/inactive.swap"; existing_fstab="$TMP/inactive.fstab"; existing_sf="$TMP/inactive.sysctl"
+  touch "$existing"; : >"$existing_fstab"
+  state_path="$TMP/inactive.state"; : >"$state_path"
+  swap_active_names() { cat "$state_path"; }
+  swap_existing_valid() { [[ $1 == "$existing" ]]; }
+  swapon() { printf '%s\n' "$1" >"$state_path"; }
+  mkswap() { fail "existing swap formatted"; }
+  swap_persist_apply() { [[ $* == "$existing $existing_fstab $existing_sf 10" ]]; }
+  swap_activate_existing "$existing" "$existing_fstab" "$existing_sf" 10 || fail "reactivate existing swap"
+  swap_existing_valid() { return 1; }
+  if swap_activate_existing "$existing" "$existing_fstab" "$existing_sf" 10; then fail "unverified file accepted"; fi
+) || fail "inactive swap fixtures"
+# BBR must confirm both parameters, not only the algorithm.
+(
+  config="$TMP/bbr.conf"
+  echo previous >"$config"
+  modprobe() { return 0; }
+  sysctl() {
+    case "$*" in
+      '-n net.ipv4.tcp_congestion_control') echo bbr ;;
+      '-n net.core.default_qdisc') echo pfifo_fast ;;
+      '-n net.ipv4.tcp_available_congestion_control') echo 'cubic bbr' ;;
+      *) return 0 ;;
+    esac
+  }
+  if bbr_apply "$config"; then fail "wrong qdisc accepted"; fi
+  [[ $(cat "$config") == previous ]] || fail "BBR previous file lost"
+  sysctl() {
+    case "$*" in
+      '-n net.ipv4.tcp_congestion_control') echo bbr ;;
+      '-n net.core.default_qdisc') echo fq ;;
+      '-n net.ipv4.tcp_available_congestion_control') echo 'cubic bbr' ;;
+      *) return 0 ;;
+    esac
+  }
+  bbr_apply "$config" || fail "BBR and fq not accepted"
+  grep -q 'net.core.default_qdisc = fq' "$config" || fail "BBR not persisted"
+) || fail "BBR fixtures"
+(
+  header() { :; }; pause() { :; }; installed=0
+  cmd_exists() { [[ $1 == btop && $installed == 1 ]]; }
+  apt_install() { [[ $* == btop ]] || return 1; installed=1; }
+  confirm() { return 1; }
+  mod_btop || fail "btop cancellation"
+  [[ $installed == 0 ]] || fail "btop installed without consent"
+  confirm() { [[ $1 == 'Установить btop из репозитория ОС?' ]]; }
+  btop() { [[ $* == --version ]] && echo 'btop test'; }
+  mod_btop || fail "btop installation"
+  [[ $installed == 1 ]] || fail "btop not installed"
+) || fail "btop fixtures"
 calls="$TMP/docker.calls"; faildocker=0
 docker() { printf '%s\n' "$*" >>"$calls"; (( ! faildocker )); }
 docker_cleanup_apply safe || fail "safe Docker cleanup"

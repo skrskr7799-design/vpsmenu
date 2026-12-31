@@ -45,4 +45,14 @@ for daemon in sshd sshd-session sshd-auth; do
   cat "$TMP/f2b-result"
   grep -Eq '1 matched, 0 missed' "$TMP/f2b-result"
 done
+# Validate swap tools without activating swap on the host kernel.
+swap_active_names >/dev/null
+avail_kb="$(LC_ALL=C df -Pk "$TMP" | awk 'NR==2 {print $4}')"
+[[ $avail_kb =~ ^[0-9]+$ ]]
+(umask 077; dd if=/dev/zero of="$TMP/swapfile" bs=1M count=16 status=none)
+mkswap "$TMP/swapfile"
+[[ $(blkid -p -s TYPE -o value "$TMP/swapfile") == swap ]]
+[[ $(stat -c %a "$TMP/swapfile") == 600 ]]
+btop --version
+printf 'Real swap tools and btop: OK\n'
 printf 'Real distro utility checks: OK\n'
