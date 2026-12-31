@@ -53,4 +53,10 @@ jobs:
               bash build.sh --check
               bash tests/run.sh
               bash tests/ssh-real-config.sh
+              case "$( . /etc/os-release; printf "%s:%s" "$ID" "$VERSION_ID")" in
+                ubuntu:26.*) sudo_pkg=sudo-rs ;;
+                *) sudo_pkg=sudo ;;
+              esac
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends "$sudo_pkg" ufw nftables fail2ban python3-systemd
+              bash tests/distro-real-tools.sh
             '

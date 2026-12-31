@@ -722,6 +722,11 @@ ssh_port_change_preflight() {
   (( rc == 0 )) && [[ $listening == "$1" ]]
 }
 
+# Ask the sudo policy about a specific harmless command; never execute it.
+sudo_policy_allows() {
+  LC_ALL=C sudo -n -l -U "$1" -u root -- /usr/bin/true >/dev/null 2>&1
+}
+
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
 os_read() { # parse trusted OS release without executing shell code
@@ -987,10 +992,10 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   id "$user"
   echo "  groups: $(groups "$user")"
   if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
-  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
-    ok "sudoers подтверждает права sudo."
+  if sudo_policy_allows "$user"; then
+    ok "Политика sudo разрешает тестовую команду от root. Проверь sudo -v после входа."
   else
-    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
+    err "Политика sudo не подтвердила тестовую команду для '$user' — проверь sudoers."; return 1
   fi
 
   local home grp do_copy=0
@@ -1488,9 +1493,9 @@ mod_user() { mod_user_manager; }
 
 # ══════════════════════════ SSH: root, ключи, пароль, порт ══════════════════════════
 
-ssh_rollback() { # $1 = путь к бэкапу
-  cp -a "$1" "$SSHD_CONFIG" && ok "sshd_config восстановлен из $1"
-  rm -f "$SSH_DROPIN"
+ssh_rollback() { # restore only the file this operation actually changes
+  cp -a "$1" "$SSHD_CONFIG" || return 1
+  ok "sshd_config восстановлен из $1"
 }
 
 mod_ssh_disable_root() {
@@ -1553,34 +1558,26 @@ mod_ssh_disable_root() {
   fi
   ok "Резервная копия: $bak"
 
-  if grep -qiE '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]' "$SSHD_CONFIG"; then
-    sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*$/PermitRootLogin no/I' "$SSHD_CONFIG"
-  else
-    sed -i '1i PermitRootLogin no' "$SSHD_CONFIG"
+  # Set the global directive before Include. Do not rewrite Match blocks
+  # or overwrite an administrator's existing drop-in.
+  if ! sed -i '1i PermitRootLogin no' "$SSHD_CONFIG"; then
+    err "Не удалось записать конфигурацию SSH."
+    ssh_rollback "$bak" || err "Не удалось восстановить $bak."
+    pause; return 1
   fi
-
   local out
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
-    ssh_rollback "$bak"; pause; return 1
-  fi
-
-  # При Include в начале sshd_config drop-in может иметь приоритет (first match wins).
-  if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
-    warn "Значение перекрыто файлом из sshd_config.d — создаю свой drop-in с приоритетом."
-    printf '# Создано %s\nPermitRootLogin no\n' "$APP_NAME" >"$SSH_DROPIN"
-    chmod 644 "$SSH_DROPIN"
-    if ! out="$(sshd -t 2>&1)"; then
-      err "Конфиг не прошёл проверку:"; echo "$out"
-      ssh_rollback "$bak"; pause; return 1
-    fi
+    ssh_rollback "$bak" || err "Не удалось восстановить $bak."
+    pause; return 1
   fi
 
   if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
     err "Не удалось добиться PermitRootLogin no. Откатываю."
     ssh_rollback "$bak"; pause; return 1
   fi
-  ok "Проверка конфигурации пройдена: PermitRootLogin no"
+  ok "Глобальная конфигурация: PermitRootLogin no"
+  hint "Правила Match могут задавать отдельные условия; проверяй вход в новом сеансе."
 
   local svc
   svc="$(ssh_service_name)"
@@ -1641,14 +1638,14 @@ mod_ssh_restore() {
   fi
   info "Последняя копия: $latest"
   confirm "Восстановить sshd_config из неё?" N || { info "Отменено."; pause; return 0; }
-  ssh_rollback "$latest"
+  ssh_rollback "$latest" || { err "Не удалось восстановить файл."; pause; return 1; }
+  [[ ! -f $SSH_DROPIN ]] || warn "Существующий drop-in $SSH_DROPIN не изменён; проверь его отдельно."
   install -d -m 0755 /run/sshd 2>/dev/null
   local out
   if ! out="$(sshd -t 2>&1)"; then
     err "Восстановленный конфиг не проходит проверку:"; echo "$out"; pause; return 1
   fi
-  local svc; svc="$(ssh_service_name)"
-  if systemctl restart "$svc"; then ok "Служба $svc перезапущена."; else err "Не удалось перезапустить $svc."; fi
+  if ssh_apply_auth; then ok "Настройки SSH применены."; else err "Не удалось применить настройки SSH."; pause; return 1; fi
   pause
 }
 

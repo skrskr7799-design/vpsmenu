@@ -115,6 +115,11 @@ ssh_port_change_preflight() {
   (( rc == 0 )) && [[ $listening == "$1" ]]
 }
 
+# Ask the sudo policy about a specific harmless command; never execute it.
+sudo_policy_allows() {
+  LC_ALL=C sudo -n -l -U "$1" -u root -- /usr/bin/true >/dev/null 2>&1
+}
+
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
 
 os_read() { # parse trusted OS release without executing shell code
