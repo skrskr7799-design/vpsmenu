@@ -36,6 +36,18 @@ fail_reload=1
 : >"$calls"
 if ssh_apply_restart; then fail "failed reload accepted"; fi
 [[ $(cat "$calls") == daemon-reload ]] || fail "restart after failed reload"
+# Authentication-only changes preserve socket activation without rebinding.
+: >"$calls"
+active_socket=ssh.socket; active_service=0
+ssh_apply_auth || fail "auth socket-only"
+[[ ! -s $calls ]] || fail "auth socket-only restarted a unit"
+active_service=1
+ssh_apply_auth || fail "auth active service"
+[[ $(cat "$calls") == 'restart ssh' ]] || fail "auth restart order"
+: >"$calls"
+active_socket=""
+ssh_apply_auth || fail "auth service-only"
+[[ $(cat "$calls") == 'restart ssh' ]] || fail "auth service-only restart"
 # Declining nftables interaction must leave ordering and enable untouched.
 header() { :; }; pause() { :; }; is_pkg_installed() { return 0; }
 nft() { return 0; }; ufw_is_active() { return 0; }

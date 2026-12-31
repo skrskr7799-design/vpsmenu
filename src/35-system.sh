@@ -53,13 +53,17 @@ sshd_snapshot() {
 sshd_effective() { # optional per-render snapshot; mutations always read live
   local data
   if [[ ${2+x} ]]; then data=$2; else data="$(sshd_snapshot)" || return 1; fi
-  awk -v k="$1" '$1==k {print $2; exit}' <<<"$data"
+  LC_ALL=C awk -v k="$1" 'tolower($1)==tolower(k) {print $2; exit}' <<<"$data"
 }
 
 detect_ssh_ports() {
   local output ports p
   if [[ ${1+x} ]]; then output=$1; else output="$(sshd_snapshot)" || return 1; fi
-  ports="$(awk '$1=="port" {print $2}' <<<"$output" | sort -un | tr '\n' ' ')"
+  ports="$(LC_ALL=C awk 'tolower($1)=="port" {print $2}' <<<"$output")" || return 1
+  [[ -n $ports ]] || return 1
+  # Validate before sorting: numeric sort can otherwise hide malformed duplicates.
+  while IFS= read -r p; do valid_port "$p" || return 1; done <<<"$ports"
+  ports="$(printf '%s\n' "$ports" | sort -un | tr '\n' ' ')" || return 1
   ports="$(trim "$ports")"
   [[ -n $ports ]] || return 1
   for p in $ports; do valid_port "$p" || return 1; done
@@ -86,7 +90,7 @@ os_read() { # parse trusted OS release without executing shell code
 os_target() { # 0 established, 1 compatibility candidate, 2 other
   case "$1:$2" in
     ubuntu:22.04|ubuntu:24.04) return 0 ;;
-    ubuntu:26.04|debian:12|debian:13) return 1 ;;
+    ubuntu:26.04|ubuntu:26.10|debian:12|debian:13) return 1 ;;
     *) return 2 ;;
   esac
 }

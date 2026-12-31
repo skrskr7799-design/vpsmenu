@@ -19,8 +19,10 @@ for version in 22.04 24.04; do
   fixture ubuntu "$version" "Ubuntu $version LTS" test
   os_target "$OS_ID" "$OS_VERSION" || fail "Ubuntu established"
 done
-fixture ubuntu 26.04 "Ubuntu 26.04 LTS" test
-os_target "$OS_ID" "$OS_VERSION"; [[ $? == 1 ]] || fail "Ubuntu candidate"
+for version in 26.04 26.10; do
+  fixture ubuntu "$version" "Ubuntu $version" test
+  os_target "$OS_ID" "$OS_VERSION"; [[ $? == 1 ]] || fail "Ubuntu candidate $version"
+done
 for version in 12 13; do
   fixture debian "$version" "Debian GNU/Linux $version" test
   os_target "$OS_ID" "$OS_VERSION"; [[ $? == 1 ]] || fail "Debian candidate"

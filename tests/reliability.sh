@@ -107,6 +107,19 @@ kv_del "$TMP/kv" test || fail "kv delete"
 sshd() { return 1; }
 [[ $(sshd_effective permitrootlogin $'permitrootlogin no\nport 2222') == no ]] || fail "SSH snapshot field"
 [[ $(detect_ssh_ports $'port 2222\nport 22') == "22 2222" ]] || fail "SSH snapshot ports"
+# OpenSSH 10.4/10.5 emits mixed-case directive names. Preserve values.
+mixed=$'Port 2222\nport 22\nPORT 2222\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nBanner /etc/SSH/Banner'
+[[ $(detect_ssh_ports "$mixed") == "22 2222" ]] || fail "mixed-case SSH ports"
+[[ $(sshd_effective permitrootlogin "$mixed") == no ]] || fail "mixed-case root"
+[[ $(sshd_effective PasswordAuthentication "$mixed") == no ]] || fail "mixed-case password"
+[[ $(sshd_effective kbdinteractiveauthentication "$mixed") == no ]] || fail "mixed-case keyboard-interactive"
+[[ $(sshd_effective pubkeyauthentication "$mixed") == yes ]] || fail "mixed-case pubkey"
+[[ $(sshd_effective banner "$mixed") == /etc/SSH/Banner ]] || fail "SSH value was lowercased"
+if detect_ssh_ports $'Port 22\nPort 22bad' >/dev/null; then fail "invalid port hidden by numeric sort"; fi
+if detect_ssh_ports "" >/dev/null; then fail "empty SSH snapshot accepted"; fi
+sshd() { printf '%s\n' "$mixed"; }
+[[ $(detect_ssh_ports) == "22 2222" ]] || fail "mixed-case live SSH ports"
+[[ $(sshd_effective permitrootlogin) == no ]] || fail "mixed-case live root"
 # Subsequent CPU samples must not sleep again.
 DASH_CPU_SAMPLE='cpu 40 0 0 60 0 0 0 0'
 dash_cpu_sample() { echo 'cpu 70 0 0 80 0 0 0 0'; }
