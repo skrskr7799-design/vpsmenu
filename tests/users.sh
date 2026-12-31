@@ -41,6 +41,11 @@ sudo() {
 [[ $(user_sudo_status customadmin) == yes ]] || fail "custom sudoers rule"
 [[ $(user_sudo_status noadmin) == no ]] || fail "explicit no-sudo result"
 pass "определение sudo по группе и sudoers"
+(
+  sudo() { [[ $* == "-n -l -U groupadmin -u root -- /usr/bin/true" ]]; }
+  sudo_policy_allows groupadmin || fail "sudo policy exit status"
+  if sudo_policy_allows noadmin; then fail "denied sudo policy accepted"; fi
+) || fail "sudo policy fixture"
 
 # Проверяем защиту последнего администратора: никакое удаление не должно запускаться.
 getent() {

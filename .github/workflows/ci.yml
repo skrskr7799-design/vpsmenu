@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["debian:12", "debian:13", "ubuntu:26.04"]
+        image: ["debian:12", "debian:13", "ubuntu:26.04", "ubuntu:26.10"]
     steps:
       - uses: actions/checkout@v4
       - name: Run isolated distribution tests
@@ -47,9 +47,16 @@ jobs:
           docker run --rm -e DEBIAN_FRONTEND=noninteractive -e LC_ALL=C.UTF-8 \
             -v "$PWD:/src:ro" "$DISTRO_IMAGE" bash -ec '
               apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o APT::Update::Error-Mode=any update -q
-              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends bash coreutils diffutils findutils grep sed gawk util-linux tar gzip procps iproute2 python3 systemd ca-certificates
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends bash diffutils findutils grep sed gawk util-linux tar gzip procps iproute2 python3 systemd ca-certificates openssh-server
               cp -a /src /tmp/vpsmenu
               cd /tmp/vpsmenu
               bash build.sh --check
               bash tests/run.sh
+              bash tests/ssh-real-config.sh
+              case "$( . /etc/os-release; printf "%s:%s" "$ID" "$VERSION_ID")" in
+                ubuntu:26.*) sudo_pkg=sudo-rs ;;
+                *) sudo_pkg=sudo ;;
+              esac
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends "$sudo_pkg" ufw nftables fail2ban python3-systemd
+              bash tests/distro-real-tools.sh
             '

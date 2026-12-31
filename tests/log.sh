@@ -29,6 +29,8 @@ eq "24 hours ago" "$(la_since invalid)" "fallback for invalid period"
 
 normalized="$(la_normalize 'sshd[1234]: Failed password for user roman from 203.0.113.9 port 55221')"
 eq 'sshd[PID]: Failed password for user=<USER> from <IPV4> port=<PORT>' "$normalized" "normalize pid, user, IPv4 and port"
+eq 'sshd-session[PID]: error' "$(la_normalize 'sshd-session[123]: error')" "session daemon PID"
+eq 'sshd-auth[PID]: error' "$(la_normalize 'sshd-auth[456]: error')" "auth daemon PID"
 
 LA_RAW="$TMP/raw"
 LA_GROUP_FILE=
@@ -63,7 +65,7 @@ eq "-" "$(cut -f3 <<<"$first")" "empty unit preserved for display"
 eq "2026-11-12T12:00:00+02:00" "$(cut -f4 <<<"$first")" "offset-aware first timestamp"
 eq "2026-11-12T10:05:00Z" "$(cut -f5 <<<"$first")" "offset-aware last timestamp"
 : >"$LA_RAW"
-printf '%s\n' '2026-11-12T10:00:00Z host sshd[12]: Failed password' '2026-11-12T10:00:00Z host kernel: error' >"$TMP/input"
+printf '%s\n' '2026-11-12T10:00:00Z host sshd[12]: Failed password' '2026-11-12T10:00:01Z host sshd-session[13]: Failed password' '2026-11-12T10:00:02Z host sshd-auth[14]: Invalid user' '2026-11-12T10:00:00Z host kernel: error' >"$TMP/input"
 la_parse_lines system "" journal "$TMP/input"
 eq "1" "$(wc -l <"$LA_RAW" | tr -d ' ')" "system journal excludes SSH duplicates"
 has "kernel: error" "$(cat "$LA_RAW")" "journal body retained"
@@ -79,7 +81,7 @@ eq "2" "$(wc -l <"$LA_RAW" | tr -d ' ')" "Docker warning filter"
 # SSH batch counts and examples; expired deadline must not execute a command.
 : >"$LA_RAW"
 LA_STATUS=""
-printf '%s\n' '2026-11-12T10:00:00Z host sshd[1]: Accepted publickey for alice' '2026-11-12T10:00:01Z host sshd[2]: Failed password for bob' '2026-11-12T10:00:02Z host sshd[3]: Invalid user guest' '2026-11-12T10:00:03Z host sshd[4]: Connection closed' >"$TMP/ssh"
+printf '%s\n' '2026-11-12T10:00:00Z host sshd-session[1]: Accepted publickey for alice' '2026-11-12T10:00:01Z host sshd-auth[2]: Failed password for bob' '2026-11-12T10:00:02Z host sshd[3]: Invalid user guest' '2026-11-12T10:00:03Z host sshd[4]: Connection closed' >"$TMP/ssh"
 la_parse_ssh "$TMP/ssh" || exit 1
 eq 1 "$LA_SSH_OK" "SSH accepted count"
 eq 2 "$LA_SSH_FAIL" "SSH failed count"

@@ -52,10 +52,10 @@ user_setup() { # user_setup ИМЯ [copy_keys: ask|1|0]
   id "$user"
   echo "  groups: $(groups "$user")"
   if user_in_sudo "$user"; then ok "'$user' состоит в группе sudo."; else err "'$user' НЕ в группе sudo."; return 1; fi
-  if grep -q 'may run the following' <<<"$(LC_ALL=C sudo -n -l -U "$user" 2>/dev/null)"; then
-    ok "sudoers подтверждает права sudo."
+  if sudo_policy_allows "$user"; then
+    ok "Политика sudo разрешает тестовую команду от root. Проверь sudo -v после входа."
   else
-    err "sudoers не подтверждает права для '$user' — проверь /etc/sudoers."; return 1
+    err "Политика sudo не подтвердила тестовую команду для '$user' — проверь sudoers."; return 1
   fi
 
   local home grp do_copy=0

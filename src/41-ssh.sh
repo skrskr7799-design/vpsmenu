@@ -1,8 +1,8 @@
 # ══════════════════════════ SSH: root, ключи, пароль, порт ══════════════════════════
 
-ssh_rollback() { # $1 = путь к бэкапу
-  cp -a "$1" "$SSHD_CONFIG" && ok "sshd_config восстановлен из $1"
-  rm -f "$SSH_DROPIN"
+ssh_rollback() { # restore only the file this operation actually changes
+  cp -a "$1" "$SSHD_CONFIG" || return 1
+  ok "sshd_config восстановлен из $1"
 }
 
 mod_ssh_disable_root() {
@@ -12,7 +12,8 @@ mod_ssh_disable_root() {
   fi
 
   local cur
-  cur="$(sshd_effective permitrootlogin)"
+  cur="$(sshd_effective permitrootlogin)" || { err "Не удалось прочитать конфигурацию SSH."; pause; return 1; }
+  [[ -n $cur ]] || { err "PermitRootLogin не определён — изменений нет."; pause; return 1; }
   info "Сейчас PermitRootLogin = ${cur:-неизвестно}"
   if [[ $cur == no ]]; then
     ok "Вход под root уже запрещён — менять нечего."
@@ -29,7 +30,8 @@ mod_ssh_disable_root() {
   ok "Пользователи с sudo: ${admins[*]}"
 
   local pass_auth
-  pass_auth="$(sshd_effective passwordauthentication)"
+  pass_auth="$(sshd_effective passwordauthentication)" || { err "Не удалось прочитать параметры входа SSH."; pause; return 1; }
+  [[ $pass_auth == yes || $pass_auth == no ]] || { err "PasswordAuthentication не определён — изменений нет."; pause; return 1; }
   info "Вход по паролю (PasswordAuthentication): ${pass_auth:-?}"
   if [[ $pass_auth == no ]]; then
     local any_key=0 u h
@@ -63,45 +65,41 @@ mod_ssh_disable_root() {
   fi
   ok "Резервная копия: $bak"
 
-  if grep -qiE '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]' "$SSHD_CONFIG"; then
-    sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*$/PermitRootLogin no/I' "$SSHD_CONFIG"
-  else
-    sed -i '1i PermitRootLogin no' "$SSHD_CONFIG"
+  # Set the global directive before Include. Do not rewrite Match blocks
+  # or overwrite an administrator's existing drop-in.
+  if ! sed -i '1i PermitRootLogin no' "$SSHD_CONFIG"; then
+    err "Не удалось записать конфигурацию SSH."
+    ssh_rollback "$bak" || err "Не удалось восстановить $bak."
+    pause; return 1
   fi
-
   local out
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
-    ssh_rollback "$bak"; pause; return 1
-  fi
-
-  # При Include в начале sshd_config drop-in может иметь приоритет (first match wins).
-  if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
-    warn "Значение перекрыто файлом из sshd_config.d — создаю свой drop-in с приоритетом."
-    printf '# Создано %s\nPermitRootLogin no\n' "$APP_NAME" >"$SSH_DROPIN"
-    chmod 644 "$SSH_DROPIN"
-    if ! out="$(sshd -t 2>&1)"; then
-      err "Конфиг не прошёл проверку:"; echo "$out"
-      ssh_rollback "$bak"; pause; return 1
-    fi
+    ssh_rollback "$bak" || err "Не удалось восстановить $bak."
+    pause; return 1
   fi
 
   if [[ "$(sshd_effective permitrootlogin)" != no ]]; then
     err "Не удалось добиться PermitRootLogin no. Откатываю."
     ssh_rollback "$bak"; pause; return 1
   fi
-  ok "Проверка конфигурации пройдена: PermitRootLogin no"
+  ok "Глобальная конфигурация: PermitRootLogin no"
+  hint "Правила Match могут задавать отдельные условия; проверяй вход в новом сеансе."
 
   local svc
   svc="$(ssh_service_name)"
-  if systemctl restart "$svc"; then
-    ok "Служба $svc перезапущена."
+  if ssh_apply_auth; then
+    ok "Настройки SSH применены."
   else
-    err "Не удалось перезапустить $svc — откатываю изменения."
-    ssh_rollback "$bak"; systemctl restart "$svc"
+    err "Не удалось применить настройки SSH — откатываю изменения."
+    ssh_rollback "$bak"; ssh_apply_auth || err "Откат SSH не подтверждён."
     pause; return 1
   fi
-  if service_active "$svc"; then ok "Служба $svc работает."; else err "Служба $svc не активна!"; fi
+  if service_active "$svc" || service_active ssh.socket || service_active sshd.socket; then
+    ok "SSH работает."
+  else
+    err "Ни служба, ни сокет SSH не активны!"; pause; return 1
+  fi
 
   echo
   warn "Текущую сессию пока не закрывай: открой НОВОЕ окно и проверь вход пользователем."
@@ -113,7 +111,8 @@ mod_ssh_show() {
   header "SSH: текущие параметры"
   if ! cmd_exists sshd; then err "OpenSSH-сервер не найден."; pause; return 1; fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local k label value
+  local k label value snapshot
+  snapshot="$(sshd_snapshot)" || { err "Не удалось прочитать конфигурацию SSH (sshd -T)."; pause; return 1; }
   ui_section "Параметры OpenSSH"
   for k in port permitrootlogin passwordauthentication pubkeyauthentication; do
     case $k in
@@ -122,7 +121,11 @@ mod_ssh_show() {
       passwordauthentication) label="Пароль" ;;
       pubkeyauthentication) label="SSH-ключи" ;;
     esac
-    value="$(sshd -T 2>/dev/null | awk -v k="$k" '$1==k {printf "%s ", $2}')"
+    if [[ $k == port ]]; then
+      value="$(detect_ssh_ports "$snapshot")" || value=""
+    else
+      value="$(sshd_effective "$k" "$snapshot")"
+    fi
     ui_kv "$label" "${value:-Неизвестно}" 12
   done
   ui_section "Состояние службы"
@@ -142,14 +145,14 @@ mod_ssh_restore() {
   fi
   info "Последняя копия: $latest"
   confirm "Восстановить sshd_config из неё?" N || { info "Отменено."; pause; return 0; }
-  ssh_rollback "$latest"
+  ssh_rollback "$latest" || { err "Не удалось восстановить файл."; pause; return 1; }
+  [[ ! -f $SSH_DROPIN ]] || warn "Существующий drop-in $SSH_DROPIN не изменён; проверь его отдельно."
   install -d -m 0755 /run/sshd 2>/dev/null
   local out
   if ! out="$(sshd -t 2>&1)"; then
     err "Восстановленный конфиг не проходит проверку:"; echo "$out"; pause; return 1
   fi
-  local svc; svc="$(ssh_service_name)"
-  if systemctl restart "$svc"; then ok "Служба $svc перезапущена."; else err "Не удалось перезапустить $svc."; fi
+  if ssh_apply_auth; then ok "Настройки SSH применены."; else err "Не удалось применить настройки SSH."; pause; return 1; fi
   pause
 }
 
@@ -194,6 +197,23 @@ pubkey_fingerprint() { # печатает отпечаток, если стро�
 
 ssh_drop_in_ok() {
   [[ -d /etc/ssh/sshd_config.d ]] && grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$SSHD_CONFIG"
+}
+
+# Authentication changes do not require rebinding the listening socket.
+# A socket-activated server may legitimately have no running daemon yet.
+ssh_apply_auth() {
+  local svc socket
+  svc="$(ssh_service_name)"
+  for socket in ssh.socket sshd.socket; do
+    if service_active "$socket"; then
+      if service_active "$svc"; then
+        systemctl restart "$svc"
+        return $?
+      fi
+      return 0
+    fi
+  done
+  systemctl restart "$svc"
 }
 
 ssh_apply_restart() {
@@ -261,7 +281,7 @@ ssh_close_rollback() {
 }
 
 ssh_auth_rollback() { # ssh_auth_rollback БЭКАП_DROPIN
-  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_AUTH"; else rm -f "$SSH_DROPIN_AUTH"; fi
+  if [[ -n $1 ]]; then cp -a "$1" "$SSH_DROPIN_AUTH" || return 1; else rm -f "$SSH_DROPIN_AUTH" || return 1; fi
   warn "Изменения откатены."
 }
 
@@ -289,10 +309,14 @@ mod_ssh_keys_only() {
     err "Нужен sshd_config с Include /etc/ssh/sshd_config.d."; pause; return 1
   fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local cur
-  cur="$(sshd_effective passwordauthentication)"
+  local cur snapshot
+  snapshot="$(sshd_snapshot)" || { err "Не удалось прочитать конфигурацию SSH."; pause; return 1; }
+  cur="$(sshd_effective passwordauthentication "$snapshot")"
+  [[ $cur == yes || $cur == no ]] || { err "PasswordAuthentication не определён — изменений нет."; pause; return 1; }
   info "Сейчас PasswordAuthentication = ${cur:-?}"
-  if [[ $cur == no ]]; then ok "Вход по паролю уже отключён."; pause; return 0; fi
+  if [[ $cur == no && "$(sshd_effective kbdinteractiveauthentication "$snapshot")" == no && "$(sshd_effective pubkeyauthentication "$snapshot")" == yes ]]; then
+    ok "Вход по паролю уже отключён, ключи разрешены."; pause; return 0
+  fi
 
   local -a admins=() withkeys=()
   local u h
@@ -316,26 +340,30 @@ mod_ssh_keys_only() {
   fi
 
   local bak=""
-  if [[ -f $SSH_DROPIN_AUTH ]]; then bak="$(mktemp)"; cp -a "$SSH_DROPIN_AUTH" "$bak"; fi
-  printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH"
-  chmod 644 "$SSH_DROPIN_AUTH"
+  if [[ -f $SSH_DROPIN_AUTH ]]; then
+    bak="$(mktemp)" || { pause; return 1; }
+    cp -a "$SSH_DROPIN_AUTH" "$bak" || { rm -f "$bak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  fi
+  if ! printf '# Создано %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' "$APP_NAME" >"$SSH_DROPIN_AUTH" || ! chmod 644 "$SSH_DROPIN_AUTH"; then
+    err "Не удалось записать SSH drop-in."
+    if ssh_auth_rollback "$bak"; then [[ -z $bak ]] || rm -f "$bak"; else err "Откат не выполнен. Резервная копия: ${bak:-отсутствует}"; fi
+    pause; return 1
+  fi
 
   local out
   if ! out="$(sshd -t 2>&1)"; then
     err "Конфиг не прошёл проверку (sshd -t):"; echo "$out"
     ssh_auth_rollback "$bak"; pause; return 1
   fi
-  if [[ "$(sshd_effective passwordauthentication)" != no ]]; then
-    err "Параметр перекрыт другим файлом конфигурации."
+  if ! snapshot="$(sshd_snapshot)" || [[ "$(sshd_effective passwordauthentication "$snapshot")" != no || "$(sshd_effective kbdinteractiveauthentication "$snapshot")" != no || "$(sshd_effective pubkeyauthentication "$snapshot")" != yes ]]; then
+    err "Не удалось подтвердить все параметры входа по ключам; возможен конфликт конфигурации."
     ssh_auth_rollback "$bak"; pause; return 1
   fi
-  local svc
-  svc="$(ssh_service_name)"
-  if systemctl restart "$svc"; then
-    ok "Служба $svc перезапущена: вход по паролю отключён."
+  if ssh_apply_auth; then
+    ok "Настройки SSH применены: вход по паролю отключён."
   else
-    err "Не удалось перезапустить $svc — откатываю."
-    ssh_auth_rollback "$bak"; systemctl restart "$svc"
+    err "Не удалось применить настройки SSH — откатываю."
+    ssh_auth_rollback "$bak"; ssh_apply_auth || err "Откат SSH не подтверждён."
     pause; return 1
   fi
   warn "Текущую сессию не закрывай, пока не убедишься, что новое подключение по ключу работает."
@@ -351,13 +379,27 @@ mod_ssh_password_on() {
     pause; return 0
   fi
   confirm "Включить вход по паролю обратно?" Y || { info "Отменено."; pause; return 0; }
-  rm -f "$SSH_DROPIN_AUTH"
+  local out bak
+  bak="$(mktemp)" || { pause; return 1; }
+  cp -a "$SSH_DROPIN_AUTH" "$bak" || { rm -f "$bak"; err "Не удалось сохранить SSH drop-in."; pause; return 1; }
+  if ! rm -f "$SSH_DROPIN_AUTH"; then rm -f "$bak"; err "Не удалось удалить SSH drop-in."; pause; return 1; fi
   install -d -m 0755 /run/sshd 2>/dev/null
-  local out
-  if ! out="$(sshd -t 2>&1)"; then err "Конфиг не проходит проверку:"; echo "$out"; pause; return 1; fi
-  local svc
-  svc="$(ssh_service_name)"
-  if systemctl restart "$svc"; then ok "Служба $svc перезапущена."; else err "Не удалось перезапустить $svc."; fi
+  if ! out="$(sshd -t 2>&1)"; then
+    err "Конфиг не проходит проверку:"; echo "$out"
+    if ssh_auth_rollback "$bak"; then rm -f "$bak"; else err "Не удалось восстановить конфигурацию. Резервная копия: $bak"; fi
+    pause; return 1
+  fi
+  if ! ssh_apply_auth; then
+    err "Не удалось применить настройки SSH — откатываю."
+    if ssh_auth_rollback "$bak"; then rm -f "$bak"; ssh_apply_auth || err "Откат SSH не подтверждён."; else err "Резервная копия: $bak"; fi
+    pause; return 1
+  fi
+  rm -f "$bak"
+  if [[ "$(sshd_effective passwordauthentication)" != yes ]]; then
+    warn "Drop-in VPSMenu удалён, но другая конфигурация не разрешает PasswordAuthentication."
+  else
+    ok "Вход по паролю разрешён в глобальной конфигурации SSH."
+  fi
   info "PasswordAuthentication = $(sshd_effective passwordauthentication)"
   pause
 }
@@ -370,6 +412,11 @@ mod_ssh_port_add() {
   fi
   local cur new
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -430,7 +477,7 @@ mod_ssh_port_add() {
     err "SSH не начал слушать новый порт."
     ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
   fi
-  f2b_sync_ports "$want"
+  f2b_sync_ports "$want" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
 
   echo
   warn "Старый порт пока открыт. Текущую сессию не закрывай."
@@ -447,6 +494,11 @@ mod_ssh_port_close_old() {
   fi
   local cur
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -501,7 +553,7 @@ mod_ssh_port_close_old() {
       ufw --force delete allow "${p}/tcp" >/dev/null 2>&1 && ok "UFW: правило ${p}/tcp удалено (если было)."
     done
   fi
-  f2b_sync_ports "$keep"
+  f2b_sync_ports "$keep" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
   warn "Если у хостера есть внешний файрвол — закрой старый порт и там."
   pause
 }

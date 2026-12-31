@@ -214,14 +214,14 @@ profile_step_user() {
 profile_step_ufw() {
   if ! cmd_exists ufw; then apt_install ufw || return 1; fi
   local ports
-  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ports="$(ssh_access_ports)" || { err "SSH-порты не определены."; return 1; }
   ufw_apply "$ports" "${P[UFW_EXTRA_PORTS]}"
 }
 
 profile_step_f2b() {
   f2b_install_apply || return 1
   local ports
-  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ports="$(ssh_access_ports)" || { err "SSH-порты не определены."; return 1; }
   f2b_write_jail "${ports// /,}" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
 }
 

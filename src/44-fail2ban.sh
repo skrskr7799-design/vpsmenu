@@ -14,7 +14,7 @@ f2b_configure() {
 
   echo; hint "port: порт(ы) SSH через запятую."
   cur="$(f2b_get port)"
-  ask_re "port" "${cur:-$(detect_ssh_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
+  ask_re "port" "${cur:-$(ssh_access_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
   port=$ASK_RESULT
 
   echo; hint "maxretry: сколько неудачных попыток входа до бана."
@@ -106,7 +106,7 @@ mod_f2b_authlog() {
     tail -n 80 /var/log/auth.log | show_paged
   else
     info "Файла /var/log/auth.log нет — беру журнал systemd."
-    journalctl -u "$(ssh_service_name)" -n 80 --no-pager | show_paged
+    journalctl -u ssh.service -u sshd.service -t sshd -t sshd-session -t sshd-auth -n 80 --no-pager | show_paged
   fi
   pause
 }
@@ -209,6 +209,25 @@ f2b_install_apply() {
   return 0
 }
 
+# Keep the distro's actual failure patterns; extend only the daemon identifier
+# and journal selection for the split OpenSSH processes.
+f2b_render_jail() {
+  cat <<EOF
+# Создано ${APP_NAME} $(date '+%F %T')
+# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
+[sshd]
+enabled  = true
+port     = $1
+backend  = systemd
+filter   = sshd[_daemon="sshd(?:-session|-auth)?"]
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
+maxretry = $2
+findtime = $3
+bantime  = $4
+ignoreip = $5
+EOF
+}
+
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
   local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
   local -a jail_ports=()
@@ -221,19 +240,7 @@ f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
     cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
     ok "Резервная копия: $bak"
   fi
-  if ! cat >"$F2B_JAIL" <<EOF
-# Создано ${APP_NAME} $(date '+%F %T')
-# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
-[sshd]
-enabled  = true
-port     = ${port}
-backend  = systemd
-maxretry = ${maxretry}
-findtime = ${findtime}
-bantime  = ${bantime}
-ignoreip = ${ignoreip}
-EOF
-  then
+  if ! f2b_render_jail "$port" "$maxretry" "$findtime" "$bantime" "$ignoreip" >"$F2B_JAIL"; then
     if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
     return 1
   fi

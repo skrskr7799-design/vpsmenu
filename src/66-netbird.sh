@@ -190,7 +190,7 @@ mod_nb_ssh() {
     if ! cmd_exists ufw || ! ufw_is_active; then return 1; fi
   fi
   local detected
-  detected="$(detect_ssh_ports)" || { err "SSH-порты не определены."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "SSH-порты не определены."; pause; return 1; }
   read -r -a ports <<<"$detected"
   while true; do
     header "SSH только через NetBird"
@@ -399,7 +399,7 @@ mod_nb_uninstall() {
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
   iface="$(nb_iface)"
   local detected
-  detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
   read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
     rc=0; nb_ssh_public "$p" || rc=$?

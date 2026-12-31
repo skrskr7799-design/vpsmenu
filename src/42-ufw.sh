@@ -21,16 +21,24 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
     ask "Какие порты SSH открыть (через пробел)" "$detected"
     ports="$ASK_RESULT"
     bad=0
-    for p in $ports; do valid_port "$p" || bad=1; done
-    if [[ -n $ports ]] && (( ! bad )); then break; fi
-    err "Укажи номера портов от 1 до 65535 через пробел."
+    local -a selected=()
+    read -r -a selected <<<"$ports"
+    for p in "${selected[@]}"; do valid_port "$p" || bad=1; done
+    if (( ! bad && ${#selected[@]} )); then
+      ports="$(sorted_ports "${selected[@]}")"
+      for p in $detected; do [[ " $ports " == *" $p "* ]] || bad=1; done
+      (( bad )) || break
+      err "Нельзя исключить обнаруженный SSH-порт ($detected)."
+    else
+      err "Укажи номера портов от 1 до 65535 через пробел."
+    fi
   done
 
   echo

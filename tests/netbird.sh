@@ -31,6 +31,7 @@ no()   { if "$@" >/dev/null 2>&1; then bad_ "должно отказать: $*";
 sleep() { :; }
 service_active() { return 0; }
 detect_ssh_ports() { echo 22; }
+ssh_socket_ports() { return 1; }
 nb_iface() { echo wt0; }
 nb_ip() { echo 100.64.0.5; }
 

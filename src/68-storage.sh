@@ -141,7 +141,11 @@ st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов ко
   done | sort -rn
 }
 
-st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() {
+  local out
+  out="$(LC_ALL=C timeout 15 apt-get -s autoremove 2>/dev/null)" || return 1
+  awk '/^Remv /' <<<"$out"
+}
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -566,13 +570,20 @@ mod_st_docker() {
 }
 
 mod_st_packages() {
-  local before n kb list pkg
+  local before n kb list pkg known=1 action="apt autoremove --purge"
+  local -a flags=(--purge)
+  if [[ $OS_ID == ubuntu && $OS_VERSION == 26.10 ]]; then
+    action="apt autoremove"
+    flags=(-o APT::Get::Purge=false)
+  fi
   header "Пакеты: кэш apt и старые ядра"
+  if [[ $action == "apt autoremove" ]]; then hint "Ubuntu 26.10: purge отключён для защиты общих файлов OpenSSH."; fi
   kb="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$kb")" 11
-  list="$(st_autoremove_sim)"
+  list="$(st_autoremove_sim)" || known=0
   n="$(grep -c '^Remv' <<<"$list" || true)"
-  ui_kv "apt autoremove" "пакетов к удалению: $n" 11
+  if (( known )); then ui_kv "apt autoremove" "пакетов к удалению: $n" 11
+  else warn "Не удалось получить список пакетов к удалению."; fi
   if (( n > 0 )); then
     while read -r _ pkg _; do
       [[ -n $pkg ]] && printf '    %s•%s %s\n' "$C_DIM" "$C_RESET" "$pkg"
@@ -580,7 +591,7 @@ mod_st_packages() {
   fi
   echo
   menu_item 1 "Очистить кэш apt (apt-get clean)"
-  menu_item 2 "Удалить все пакеты из списка (apt autoremove --purge)"
+  menu_item 2 "Удалить все пакеты из списка ($action)"
   menu_item 0 "Назад"
   echo; read_choice
   case $CHOICE in
@@ -593,11 +604,12 @@ mod_st_packages() {
       pause
       ;;
     2)
+      if (( ! known )); then err "Список недоступен, удаление отменено."; pause; return 1; fi
       if (( n == 0 )); then ok "apt autoremove не предлагает пакетов к удалению."; pause; return 0; fi
       hint "Будут удалены все пакеты из списка выше, не только ядра. Apt сохраняет используемое ядро."
-      if confirm "Выполнить apt autoremove --purge для $n пакетов?" N; then
+      if confirm "Выполнить $action для $n пакетов?" N; then
         before="$(st_avail_kb)"
-        if apt_run autoremove --purge -y -q; then ok "Готово."; else err "apt autoremove завершился с ошибкой."; fi
+        if apt_autoremove_safe "${flags[@]}"; then ok "Готово."; else err "apt autoremove отменён или завершился ошибкой."; fi
         st_freed_report "$before"
       fi
       pause
