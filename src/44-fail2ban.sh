@@ -209,6 +209,25 @@ f2b_install_apply() {
   return 0
 }
 
+# Keep the distro's actual failure patterns; extend only the daemon identifier
+# and journal selection for the split OpenSSH processes.
+f2b_render_jail() {
+  cat <<EOF
+# Создано ${APP_NAME} $(date '+%F %T')
+# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
+[sshd]
+enabled  = true
+port     = $1
+backend  = systemd
+filter   = sshd[_daemon="sshd(?:-session|-auth)?"]
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
+maxretry = $2
+findtime = $3
+bantime  = $4
+ignoreip = $5
+EOF
+}
+
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
   local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
   local -a jail_ports=()
@@ -221,19 +240,7 @@ f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
     cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
     ok "Резервная копия: $bak"
   fi
-  if ! cat >"$F2B_JAIL" <<EOF
-# Создано ${APP_NAME} $(date '+%F %T')
-# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
-[sshd]
-enabled  = true
-port     = ${port}
-backend  = systemd
-maxretry = ${maxretry}
-findtime = ${findtime}
-bantime  = ${bantime}
-ignoreip = ${ignoreip}
-EOF
-  then
+  if ! f2b_render_jail "$port" "$maxretry" "$findtime" "$bantime" "$ignoreip" >"$F2B_JAIL"; then
     if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
     return 1
   fi

@@ -183,7 +183,7 @@ sys_update_run() {
     err "apt upgrade завершился с ошибкой."; return 1
   fi
   step "apt autoremove"
-  apt_run autoremove -y -q || { err "Обновление выполнено, но autoremove завершился ошибкой."; return 1; }
+  apt_autoremove_safe -o APT::Get::Purge=false || { err "Обновление выполнено, но autoremove отменён или завершился ошибкой."; return 1; }
   ok "Система обновлена."
 }
 

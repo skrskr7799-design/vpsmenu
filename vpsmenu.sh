@@ -22,7 +22,7 @@ set -uo pipefail
 # ══════════════════════════ Константы и глобальные переменные ══════════════════════════
 
 readonly APP_NAME="vpsmenu"
-readonly APP_VERSION="3.7.0"
+readonly APP_VERSION="3.7.1"
 readonly INSTALL_PATH="/usr/local/bin/${APP_NAME}"
 readonly LOG_FILE="${VPSMENU_LOG_FILE:-/var/log/${APP_NAME}.log}"
 
@@ -814,6 +814,18 @@ apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidat
 }
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }
+
+# Simulate before removing anything; protect the SSH package family.
+# Ubuntu 26.10's split GSSAPI/non-GSSAPI packages share configuration files.
+apt_autoremove_safe() {
+  local out
+  out="$(LC_ALL=C apt-get -s autoremove "$@" 2>/dev/null)" || { err "Не удалось проверить список apt autoremove."; return 1; }
+  if awk '$1=="Remv" || $1=="Purg" {if($2 ~ /^openssh($|[-:])/) bad=1} END{exit !bad}' <<<"$out"; then
+    err "APT предлагает удалить пакет OpenSSH. Автоматическое удаление отменено."
+    return 1
+  fi
+  apt_run autoremove "$@" -y -q
+}
 
 port_in_use() { [[ -n "$(ss -H -tln "sport = :$1" 2>/dev/null)" ]]; }
 
@@ -2570,6 +2582,25 @@ f2b_install_apply() {
   return 0
 }
 
+# Keep the distro's actual failure patterns; extend only the daemon identifier
+# and journal selection for the split OpenSSH processes.
+f2b_render_jail() {
+  cat <<EOF
+# Создано ${APP_NAME} $(date '+%F %T')
+# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
+[sshd]
+enabled  = true
+port     = $1
+backend  = systemd
+filter   = sshd[_daemon="sshd(?:-session|-auth)?"]
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
+maxretry = $2
+findtime = $3
+bantime  = $4
+ignoreip = $5
+EOF
+}
+
 f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
   local port=$1 maxretry=$2 findtime=$3 bantime=$4 ignoreip=$5 bak="" out p
   local -a jail_ports=()
@@ -2582,19 +2613,7 @@ f2b_write_jail() { # f2b_write_jail port maxretry findtime bantime ignoreip
     cp -a "$F2B_JAIL" "$bak" || { err "Не удалось создать бэкап Fail2ban."; return 1; }
     ok "Резервная копия: $bak"
   fi
-  if ! cat >"$F2B_JAIL" <<EOF
-# Создано ${APP_NAME} $(date '+%F %T')
-# Основной файл jail.conf не трогаем — свои настройки держим в jail.d.
-[sshd]
-enabled  = true
-port     = ${port}
-backend  = systemd
-maxretry = ${maxretry}
-findtime = ${findtime}
-bantime  = ${bantime}
-ignoreip = ${ignoreip}
-EOF
-  then
+  if ! f2b_render_jail "$port" "$maxretry" "$findtime" "$bantime" "$ignoreip" >"$F2B_JAIL"; then
     if [[ -n $bak ]]; then cp -a "$bak" "$F2B_JAIL" || err "Не удалось восстановить конфиг."; else rm -f "$F2B_JAIL"; fi
     return 1
   fi
@@ -3999,7 +4018,7 @@ sys_update_run() {
     err "apt upgrade завершился с ошибкой."; return 1
   fi
   step "apt autoremove"
-  apt_run autoremove -y -q || { err "Обновление выполнено, но autoremove завершился ошибкой."; return 1; }
+  apt_autoremove_safe -o APT::Get::Purge=false || { err "Обновление выполнено, но autoremove отменён или завершился ошибкой."; return 1; }
   ok "Система обновлена."
 }
 
@@ -7681,7 +7700,11 @@ st_docker_logs_list() { # «байты<TAB>имя<TAB>путь» логов ко
   done | sort -rn
 }
 
-st_autoremove_sim() { timeout 15 apt-get -s autoremove 2>/dev/null | grep '^Remv'; }
+st_autoremove_sim() {
+  local out
+  out="$(LC_ALL=C timeout 15 apt-get -s autoremove 2>/dev/null)" || return 1
+  awk '/^Remv /' <<<"$out"
+}
 
 st_old_kernels() { # «КБ<TAB>пакет» для устаревших ядер и их заголовков (то, что снимет autoremove)
   local pkg
@@ -8106,13 +8129,20 @@ mod_st_docker() {
 }
 
 mod_st_packages() {
-  local before n kb list pkg
+  local before n kb list pkg known=1 action="apt autoremove --purge"
+  local -a flags=(--purge)
+  if [[ $OS_ID == ubuntu && $OS_VERSION == 26.10 ]]; then
+    action="apt autoremove"
+    flags=(-o APT::Get::Purge=false)
+  fi
   header "Пакеты: кэш apt и старые ядра"
+  if [[ $action == "apt autoremove" ]]; then hint "Ubuntu 26.10: purge отключён для защиты общих файлов OpenSSH."; fi
   kb="$(st_dir_kb "$ST_APT_CACHE")"
   ui_kv "Кэш apt" "$(ui_human_kb "$kb")" 11
-  list="$(st_autoremove_sim)"
+  list="$(st_autoremove_sim)" || known=0
   n="$(grep -c '^Remv' <<<"$list" || true)"
-  ui_kv "apt autoremove" "пакетов к удалению: $n" 11
+  if (( known )); then ui_kv "apt autoremove" "пакетов к удалению: $n" 11
+  else warn "Не удалось получить список пакетов к удалению."; fi
   if (( n > 0 )); then
     while read -r _ pkg _; do
       [[ -n $pkg ]] && printf '    %s•%s %s\n' "$C_DIM" "$C_RESET" "$pkg"
@@ -8120,7 +8150,7 @@ mod_st_packages() {
   fi
   echo
   menu_item 1 "Очистить кэш apt (apt-get clean)"
-  menu_item 2 "Удалить все пакеты из списка (apt autoremove --purge)"
+  menu_item 2 "Удалить все пакеты из списка ($action)"
   menu_item 0 "Назад"
   echo; read_choice
   case $CHOICE in
@@ -8133,11 +8163,12 @@ mod_st_packages() {
       pause
       ;;
     2)
+      if (( ! known )); then err "Список недоступен, удаление отменено."; pause; return 1; fi
       if (( n == 0 )); then ok "apt autoremove не предлагает пакетов к удалению."; pause; return 0; fi
       hint "Будут удалены все пакеты из списка выше, не только ядра. Apt сохраняет используемое ядро."
-      if confirm "Выполнить apt autoremove --purge для $n пакетов?" N; then
+      if confirm "Выполнить $action для $n пакетов?" N; then
         before="$(st_avail_kb)"
-        if apt_run autoremove --purge -y -q; then ok "Готово."; else err "apt autoremove завершился с ошибкой."; fi
+        if apt_autoremove_safe "${flags[@]}"; then ok "Готово."; else err "apt autoremove отменён или завершился ошибкой."; fi
         st_freed_report "$before"
       fi
       pause

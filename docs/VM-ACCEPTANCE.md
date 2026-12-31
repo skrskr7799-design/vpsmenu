@@ -1,6 +1,6 @@
 # VPSMenu 3.5.1 — disposable VPS acceptance
 
-Status: NOT RUN. Use disposable VPS/VM snapshots and provider console; never run destructive scenarios on a production node. Test Ubuntu 22.04, 24.04, 26.04 and Debian 12, 13. Record OS release, kernel, architecture, package versions, commit SHA, result and logs for every case.
+Status: NOT RUN. Use disposable VPS/VM snapshots and provider console; never run destructive scenarios on a production node. Test Ubuntu 22.04, 24.04, 26.04, 26.10 and Debian 12, 13. Record OS release, kernel, architecture, package versions, commit SHA, result and logs for every case.
 
 | ID | Scenario | Required evidence |
 |---|---|---|
@@ -31,3 +31,5 @@ Not run. For each target OS verify quick/full/targeted modes, timeout and missin
 Not run on real SSH clients. Inspect main and each submenu at 24/32/48/64/78 columns, color and NO_COLOR; test long usernames/paths/IPv6, tables, audit/doctor warnings, resize, one/two-digit shortcuts, Esc/q, confirmations, pause and Ctrl+C. Verify CLI and export formats remain usable and external tools retain their original output. Automated PTY rendering fixtures complement but do not replace this checklist.
 
 A9 additional: inject copy/validation failure during restore; verify `.restore-pending` marker beside manual stop flag, no VPSMenu start/restart/update or watchdog start, existing running container unaffected by explicit stop commands (file changes can still affect it); recover with verified backup and confirm marker removed. Confirm all configured SSH ports and UFW query failures block unsafe NetBird operations. Test alternate/complex rules and actual external reachability separately.
+
+3.7.1 / Ubuntu 26.10: include sudo-rs and uutils defaults, OpenSSH 10.5 and split packages without switching/purging them, root Match precedence, manually overridden systemd ListenStream, SSH journal events from all daemon identifiers and Fail2ban actions, external firewall reachability, and verified rollback. Container tests are not a substitute for this matrix.

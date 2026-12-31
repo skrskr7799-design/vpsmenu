@@ -15,7 +15,7 @@ sudo --version
 cp --version
 mv --version
 rm --version
-useradd -M -G sudo -s /bin/sh vpsmenu_ci_admin
+useradd -m -G sudo -s /bin/sh vpsmenu_ci_admin
 useradd -M -s /bin/sh vpsmenu_ci_guest
 sudo_policy_allows vpsmenu_ci_admin
 if sudo_policy_allows vpsmenu_ci_guest; then echo "Unexpected sudo policy"; exit 1; fi
@@ -35,4 +35,14 @@ conf_set TEST_KEY "a&b|c"
 ufw --version
 nft --version
 fail2ban-client --version
+# Test the generated jail against the distro's installed configuration and
+# actual regex engine, without activating fail2ban or modifying firewall rules.
+f2b_render_jail 2222 3 10m 2d '127.0.0.1/8 ::1' >/etc/fail2ban/jail.d/99-vpsmenu-ci.local
+fail2ban-client -t
+for daemon in sshd sshd-session sshd-auth; do
+  printf 'Dec 31 12:00:00 host %s[1234]: Failed password for invalid user testuser from 192.0.2.10 port 54321 ssh2\n' "$daemon" >"$TMP/auth.log"
+  LC_ALL=C fail2ban-regex "$TMP/auth.log" 'sshd[_daemon="sshd(?:-session|-auth)?"]' >"$TMP/f2b-result"
+  cat "$TMP/f2b-result"
+  grep -Eq '1 matched, 0 missed' "$TMP/f2b-result"
+done
 printf 'Real distro utility checks: OK\n'

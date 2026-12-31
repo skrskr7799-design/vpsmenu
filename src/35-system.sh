@@ -208,6 +208,18 @@ apt_security_stats() { # APT simulation from LC_ALL=C: all and security candidat
 
 apt_run() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@"; }
 
+# Simulate before removing anything; protect the SSH package family.
+# Ubuntu 26.10's split GSSAPI/non-GSSAPI packages share configuration files.
+apt_autoremove_safe() {
+  local out
+  out="$(LC_ALL=C apt-get -s autoremove "$@" 2>/dev/null)" || { err "Не удалось проверить список apt autoremove."; return 1; }
+  if awk '$1=="Remv" || $1=="Purg" {if($2 ~ /^openssh($|[-:])/) bad=1} END{exit !bad}' <<<"$out"; then
+    err "APT предлагает удалить пакет OpenSSH. Автоматическое удаление отменено."
+    return 1
+  fi
+  apt_run autoremove "$@" -y -q
+}
+
 port_in_use() { [[ -n "$(ss -H -tln "sport = :$1" 2>/dev/null)" ]]; }
 
 ports_listening() { # ждёт до 6 секунд, пока ВСЕ перечисленные порты начнут слушаться

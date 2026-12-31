@@ -66,6 +66,20 @@ if ssh_socket_parse_ports '*:99999 (Stream)' >/dev/null; then fail "invalid sock
   [[ $(ssh_access_ports) == 22 ]] || fail "service-only ports"
   ssh_port_change_preflight 22 || fail "service-only mutation"
 ) || fail "socket access fixtures"
+# No package removal is attempted if the simulation fails or selects OpenSSH.
+(
+  apt_run() { echo ran >>"$TMP/apt-ran"; }
+  apt-get() { printf 'Remv openssh-server-gssapi [1]\n'; }
+  if apt_autoremove_safe; then fail "SSH package removal accepted"; fi
+  apt-get() { printf 'Purg openssh-server:amd64 [1]\n'; }
+  if apt_autoremove_safe; then fail "SSH package purge accepted"; fi
+  apt-get() { return 1; }
+  if apt_autoremove_safe; then fail "failed APT simulation accepted"; fi
+  [[ ! -e $TMP/apt-ran ]] || fail "unsafe APT removal executed"
+  apt-get() { printf 'Remv libunused [1]\n'; }
+  apt_autoremove_safe || fail "safe autoremove rejected"
+  [[ $(cat "$TMP/apt-ran") == ran ]] || fail "safe autoremove not invoked"
+) || fail "APT removal guard"
 # Declining nftables interaction must leave ordering and enable untouched.
 header() { :; }; pause() { :; }; is_pkg_installed() { return 0; }
 nft() { return 0; }; ufw_is_active() { return 0; }
