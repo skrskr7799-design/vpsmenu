@@ -246,7 +246,7 @@ profile_step() { # profile_step ШАГ; пункты с собственными
     nft) STEP_PAUSED=1; mod_nft_setup || return 1; service_active nftables && service_enabled nftables || return 2 ;;
     f2b)       profile_step_f2b ;;
     docker)    profile_step_docker ;;
-    bbr)       bbr_apply ;;
+    bbr)       bbr_apply "$BBR_SYSCTL" ;;
     swap)      swap_create_apply "${P[SWAP_SIZE]}" "${P[SWAPPINESS]}" ;;
     autoupd)   autoupdates_apply "${P[AUTOREBOOT]}" ;;
     speedtest) speedtest_install ;;

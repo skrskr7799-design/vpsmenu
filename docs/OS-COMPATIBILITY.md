@@ -49,3 +49,5 @@ Distro container CI tests real packaged OpenSSH configuration, sudo authorizatio
 ## 3.7.2 — swap, BBR and maintenance
 
 Existing /swap.img, partition or zram can be tuned explicitly without disabling or recreating it. /swapfile fstab repair rejects conflicts. Allocation retries via dd; activation is checked before success. Btrfs/ZFS and unsupported virtualized filesystems remain separate manual configurations. Native df/dd/mkswap/blkid and btop are exercised in container CI without enabling swap or changing host kernel sysctl. BBR requires both bbr and fq. Live VPS validation remains outstanding.
+
+An existing inactive /swapfile can be activated by explicit confirmation if it is a regular root-owned mode-0600 file with one link and a verified swap signature. It is never reformatted automatically.

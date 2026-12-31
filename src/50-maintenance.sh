@@ -32,7 +32,7 @@ mod_bbr() {
     pause; return 0
   fi
   confirm "Включить BBR (+ fq) и сохранить после перезагрузки?" Y || { info "Отменено."; pause; return 0; }
-  bbr_apply
+  bbr_apply "$BBR_SYSCTL"
   pause
 }
 
@@ -109,6 +109,27 @@ swap_tune_apply() { # sysctl_file value; no swapoff, no reallocation
   err "Применение vm.swappiness=$value не подтверждено."; return 1
 }
 
+# A previously created file can be recovered without formatting it.
+swap_existing_valid() {
+  [[ -f $1 && ! -L $1 ]] || return 1
+  [[ $(stat -c '%u:%a:%h' -- "$1" 2>/dev/null) == '0:600:1' ]] || return 1
+  [[ $(blkid -p -s TYPE -o value "$1" 2>/dev/null) == swap ]]
+}
+
+swap_activate_existing() { # file fstab sysctl value
+  local file=$1 fstab=$2 sf=$3 value=$4 active rc=0
+  swap_swappiness_valid "$value" || return 1
+  swap_existing_valid "$file" || { err "Не подтверждён безопасный существующий swap-файл."; return 1; }
+  swap_fstab_state "$file" "$fstab" || rc=$?
+  (( rc < 2 )) || { err "Конфликт fstab — активация отменена."; return 1; }
+  active="$(swap_active_names)" || return 1
+  if ! grep -Fxq -- "$file" <<<"$active"; then
+    swapon "$file" || { err "Не удалось активировать существующий файл; он сохранён."; return 1; }
+  fi
+  active="$(swap_active_names)" && grep -Fxq -- "$file" <<<"$active" || { err "Активация не подтверждена."; return 1; }
+  swap_persist_apply "$file" "$fstab" "$sf" "$value"
+}
+
 swap_ask_swappiness() {
   local current
   current="$(sysctl -n vm.swappiness 2>/dev/null)" || current=""
@@ -153,7 +174,14 @@ mod_swap() {
 
   if [[ -e $SWAPFILE || -L $SWAPFILE ]]; then
     warn "Файл $SWAPFILE уже существует, но не подключён."
-    hint "Автоматически не удаляю существующий файл. Проверь его тип, содержимое и запись fstab."
+    if swap_existing_valid "$SWAPFILE"; then
+      if confirm "Активировать существующий swap без форматирования?" N; then
+        swap_ask_swappiness 10
+        swap_activate_existing "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL" "$ASK_RESULT" || { pause; return 1; }
+      fi
+      pause; return 0
+    fi
+    hint "Не подтверждены тип и права файла. Автоматически не удаляю и не форматирую его."
     pause; return 1
   fi
 
@@ -302,8 +330,8 @@ tz_ntp_apply() { # tz_ntp_apply ЧАСОВОЙ_ПОЯС (пусто — не м�
   fi
 }
 
-bbr_apply() { # optional path for tests
-  local file=${1:-$BBR_SYSCTL} virt cc qd avail tmp backup="" actual_cc actual_qd
+bbr_apply() { # explicit path (also used by tests)
+  local file=$1 virt cc qd avail tmp backup="" actual_cc actual_qd
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — менять сетевые параметры ядра в таком контейнере обычно нельзя."

@@ -75,6 +75,20 @@ swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
   rc=0; swap_fstab_state /swapfile "$TMP/conflict.fstab" || rc=$?
   [[ $rc == 2 ]] || fail "noauto entry accepted"
 ) || fail "swap tuning fixtures"
+# Existing inactive swap is reused only after verification, never formatted.
+(
+  existing="$TMP/inactive.swap"; existing_fstab="$TMP/inactive.fstab"; existing_sf="$TMP/inactive.sysctl"
+  touch "$existing"; : >"$existing_fstab"
+  state_path="$TMP/inactive.state"; : >"$state_path"
+  swap_active_names() { cat "$state_path"; }
+  swap_existing_valid() { [[ $1 == "$existing" ]]; }
+  swapon() { printf '%s\n' "$1" >"$state_path"; }
+  mkswap() { fail "existing swap formatted"; }
+  swap_persist_apply() { [[ $* == "$existing $existing_fstab $existing_sf 10" ]]; }
+  swap_activate_existing "$existing" "$existing_fstab" "$existing_sf" 10 || fail "reactivate existing swap"
+  swap_existing_valid() { return 1; }
+  if swap_activate_existing "$existing" "$existing_fstab" "$existing_sf" 10; then fail "unverified file accepted"; fi
+) || fail "inactive swap fixtures"
 # BBR must confirm both parameters, not only the algorithm.
 (
   config="$TMP/bbr.conf"
