@@ -619,7 +619,7 @@ ufw_c()            { LC_ALL=C ufw "$@"; }   # вывод ufw переводит�
 
 ufw_is_active()    { local s; cmd_exists ufw || return 1; s="$(ufw_c status 2>/dev/null)"; grep -q '^Status: active' <<<"$s"; }   # без конвейера: grep -q при pipefail мог давать ложный отказ (SIGPIPE)
 
-valid_port() { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
 apt_update_once() {
   (( APT_UPDATED )) && return 0
@@ -675,6 +675,51 @@ detect_ssh_ports() {
   [[ -n $ports ]] || return 1
   for p in $ports; do valid_port "$p" || return 1; done
   printf '%s\n' "$ports"
+}
+
+# The active socket can bind ports different from sshd_config.
+ssh_socket_parse_ports() {
+  local rows ports p
+  rows="$(LC_ALL=C awk '
+    {for(i=1;i<=NF;i++) if($i=="(Stream)") {
+      if(i<2 || $(i-1)!~ /:[0-9]+$/) {bad=1;continue}
+      v=$(i-1);sub(/^.*:/,"",v);print v
+    }}
+    END {if(bad)exit 1}' <<<"$1")" || return 1
+  [[ -n $rows ]] || return 1
+  while IFS= read -r p; do valid_port "$p" || return 1; done <<<"$rows"
+  ports="$(printf '%s\n' "$rows" | sort -un | paste -sd' ')" || return 1
+  [[ -n $ports ]] || return 1
+  printf '%s\n' "$ports"
+}
+
+ssh_socket_ports() { # 0 active and parsed; 1 no active socket; 2 unreadable
+  local socket raw
+  for socket in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$socket" 2>/dev/null; then
+      raw="$(systemctl show -p Listen --value "$socket" 2>/dev/null)" || return 2
+      ssh_socket_parse_ports "$raw" || return 2
+      return 0
+    fi
+  done
+  return 1
+}
+
+ssh_access_ports() { # protect configured AND socket-activated ports
+  local configured listening rc=0
+  local -a ports=()
+  configured="$(detect_ssh_ports)" || return 1
+  listening="$(ssh_socket_ports)" || rc=$?
+  (( rc < 2 )) || return 1
+  read -r -a ports <<<"$configured $listening"
+  sorted_ports "${ports[@]}"
+}
+
+ssh_port_change_preflight() {
+  local listening rc=0
+  listening="$(ssh_socket_ports)" || rc=$?
+  (( rc == 1 )) && return 0
+  (( rc == 0 )) && [[ $listening == "$1" ]]
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }
@@ -1863,6 +1908,11 @@ mod_ssh_port_add() {
   fi
   local cur new
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -1923,7 +1973,7 @@ mod_ssh_port_add() {
     err "SSH не начал слушать новый порт."
     ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
   fi
-  f2b_sync_ports "$want"
+  f2b_sync_ports "$want" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
 
   echo
   warn "Старый порт пока открыт. Текущую сессию не закрывай."
@@ -1940,6 +1990,11 @@ mod_ssh_port_close_old() {
   fi
   local cur
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -1994,7 +2049,7 @@ mod_ssh_port_close_old() {
       ufw --force delete allow "${p}/tcp" >/dev/null 2>&1 && ok "UFW: правило ${p}/tcp удалено (если было)."
     done
   fi
-  f2b_sync_ports "$keep"
+  f2b_sync_ports "$keep" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
   warn "Если у хостера есть внешний файрвол — закрой старый порт и там."
   pause
 }
@@ -2046,16 +2101,24 @@ mod_ufw_setup() {
 
   step "Первичная настройка"
   local detected ports p bad
-  detected="$(detect_ssh_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "Не удалось определить SSH-порты. Включение UFW отменено."; pause; return 1; }
   info "Порт(ы) SSH на этом сервере: $detected"
   warn "Порт SSH обязательно должен быть открыт, иначе после включения UFW ты потеряешь доступ."
   while true; do
     ask "Какие порты SSH открыть (через пробел)" "$detected"
     ports="$ASK_RESULT"
     bad=0
-    for p in $ports; do valid_port "$p" || bad=1; done
-    if [[ -n $ports ]] && (( ! bad )); then break; fi
-    err "Укажи номера портов от 1 до 65535 через пробел."
+    local -a selected=()
+    read -r -a selected <<<"$ports"
+    for p in "${selected[@]}"; do valid_port "$p" || bad=1; done
+    if (( ! bad && ${#selected[@]} )); then
+      ports="$(sorted_ports "${selected[@]}")"
+      for p in $detected; do [[ " $ports " == *" $p "* ]] || bad=1; done
+      (( bad )) || break
+      err "Нельзя исключить обнаруженный SSH-порт ($detected)."
+    else
+      err "Укажи номера портов от 1 до 65535 через пробел."
+    fi
   done
 
   echo
@@ -2315,7 +2378,7 @@ f2b_configure() {
 
   echo; hint "port: порт(ы) SSH через запятую."
   cur="$(f2b_get port)"
-  ask_re "port" "${cur:-$(detect_ssh_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
+  ask_re "port" "${cur:-$(ssh_access_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
   port=$ASK_RESULT
 
   echo; hint "maxretry: сколько неудачных попыток входа до бана."
@@ -2407,7 +2470,7 @@ mod_f2b_authlog() {
     tail -n 80 /var/log/auth.log | show_paged
   else
     info "Файла /var/log/auth.log нет — беру журнал systemd."
-    journalctl -u "$(ssh_service_name)" -n 80 --no-pager | show_paged
+    journalctl -u ssh.service -u sshd.service -t sshd -t sshd-session -t sshd-auth -n 80 --no-pager | show_paged
   fi
   pause
 }
@@ -4688,14 +4751,14 @@ profile_step_user() {
 profile_step_ufw() {
   if ! cmd_exists ufw; then apt_install ufw || return 1; fi
   local ports
-  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ports="$(ssh_access_ports)" || { err "SSH-порты не определены."; return 1; }
   ufw_apply "$ports" "${P[UFW_EXTRA_PORTS]}"
 }
 
 profile_step_f2b() {
   f2b_install_apply || return 1
   local ports
-  ports="$(detect_ssh_ports)" || { err "SSH-порты не определены."; return 1; }
+  ports="$(ssh_access_ports)" || { err "SSH-порты не определены."; return 1; }
   f2b_write_jail "${ports// /,}" "${P[F2B_MAXRETRY]}" "${P[F2B_FINDTIME]}" "${P[F2B_BANTIME]}" "${P[F2B_IGNOREIP]}"
 }
 
@@ -7207,7 +7270,7 @@ mod_nb_ssh() {
     if ! cmd_exists ufw || ! ufw_is_active; then return 1; fi
   fi
   local detected
-  detected="$(detect_ssh_ports)" || { err "SSH-порты не определены."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "SSH-порты не определены."; pause; return 1; }
   read -r -a ports <<<"$detected"
   while true; do
     header "SSH только через NetBird"
@@ -7416,7 +7479,7 @@ mod_nb_uninstall() {
   if ! nb_installed; then warn "NetBird не установлен."; pause; return 0; fi
   iface="$(nb_iface)"
   local detected
-  detected="$(detect_ssh_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
+  detected="$(ssh_access_ports)" || { err "Не удалось проверить SSH-порты — удаление отменено."; pause; return 1; }
   read -r -a sshp <<<"$detected"
   for p in "${sshp[@]}"; do
     rc=0; nb_ssh_public "$p" || rc=$?

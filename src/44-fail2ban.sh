@@ -14,7 +14,7 @@ f2b_configure() {
 
   echo; hint "port: порт(ы) SSH через запятую."
   cur="$(f2b_get port)"
-  ask_re "port" "${cur:-$(detect_ssh_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
+  ask_re "port" "${cur:-$(ssh_access_ports | tr ' ' ',')}" '^[0-9]{1,5}(,[0-9]{1,5})*$' "Формат: 22 или 22,2222."
   port=$ASK_RESULT
 
   echo; hint "maxretry: сколько неудачных попыток входа до бана."
@@ -106,7 +106,7 @@ mod_f2b_authlog() {
     tail -n 80 /var/log/auth.log | show_paged
   else
     info "Файла /var/log/auth.log нет — беру журнал systemd."
-    journalctl -u "$(ssh_service_name)" -n 80 --no-pager | show_paged
+    journalctl -u ssh.service -u sshd.service -t sshd -t sshd-session -t sshd-auth -n 80 --no-pager | show_paged
   fi
   pause
 }

@@ -420,6 +420,11 @@ mod_ssh_port_add() {
   fi
   local cur new
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   info "Сейчас SSH слушает порт(ы): $cur"
   hint "Безопасная схема: сначала добавляем новый порт (старый остаётся), проверяешь вход, затем закрываешь старый."
   while true; do
@@ -480,7 +485,7 @@ mod_ssh_port_add() {
     err "SSH не начал слушать новый порт."
     ssh_port_rollback "$dbak" "$ufw_added" "$new"; pause; return 1
   fi
-  f2b_sync_ports "$want"
+  f2b_sync_ports "$want" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
 
   echo
   warn "Старый порт пока открыт. Текущую сессию не закрывай."
@@ -497,6 +502,11 @@ mod_ssh_port_close_old() {
   fi
   local cur
   cur="$(detect_ssh_ports)" || { err "Не удалось определить порты SSH — изменений нет."; pause; return 1; }
+  if ! ssh_port_change_preflight "$cur"; then
+    err "Порты systemd-сокета не совпадают с sshd_config или недоступны. Изменения отменены."
+    hint "Проверь systemctl cat ssh.socket и systemctl show ssh.socket -p Listen."
+    pause; return 1
+  fi
   local -a ports=() gone=()
   read -r -a ports <<<"$cur"
   if (( ${#ports[@]} < 2 )); then
@@ -551,7 +561,7 @@ mod_ssh_port_close_old() {
       ufw --force delete allow "${p}/tcp" >/dev/null 2>&1 && ok "UFW: правило ${p}/tcp удалено (если было)."
     done
   fi
-  f2b_sync_ports "$keep"
+  f2b_sync_ports "$keep" || warn "Порты Fail2ban не синхронизированы — проверь jail sshd."
   warn "Если у хостера есть внешний файрвол — закрой старый порт и там."
   pause
 }

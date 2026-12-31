@@ -12,7 +12,7 @@ ufw_c()            { LC_ALL=C ufw "$@"; }   # вывод ufw переводит�
 
 ufw_is_active()    { local s; cmd_exists ufw || return 1; s="$(ufw_c status 2>/dev/null)"; grep -q '^Status: active' <<<"$s"; }   # без конвейера: grep -q при pipefail мог давать ложный отказ (SIGPIPE)
 
-valid_port() { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
 apt_update_once() {
   (( APT_UPDATED )) && return 0
@@ -68,6 +68,51 @@ detect_ssh_ports() {
   [[ -n $ports ]] || return 1
   for p in $ports; do valid_port "$p" || return 1; done
   printf '%s\n' "$ports"
+}
+
+# The active socket can bind ports different from sshd_config.
+ssh_socket_parse_ports() {
+  local rows ports p
+  rows="$(LC_ALL=C awk '
+    {for(i=1;i<=NF;i++) if($i=="(Stream)") {
+      if(i<2 || $(i-1)!~ /:[0-9]+$/) {bad=1;continue}
+      v=$(i-1);sub(/^.*:/,"",v);print v
+    }}
+    END {if(bad)exit 1}' <<<"$1")" || return 1
+  [[ -n $rows ]] || return 1
+  while IFS= read -r p; do valid_port "$p" || return 1; done <<<"$rows"
+  ports="$(printf '%s\n' "$rows" | sort -un | paste -sd' ')" || return 1
+  [[ -n $ports ]] || return 1
+  printf '%s\n' "$ports"
+}
+
+ssh_socket_ports() { # 0 active and parsed; 1 no active socket; 2 unreadable
+  local socket raw
+  for socket in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$socket" 2>/dev/null; then
+      raw="$(systemctl show -p Listen --value "$socket" 2>/dev/null)" || return 2
+      ssh_socket_parse_ports "$raw" || return 2
+      return 0
+    fi
+  done
+  return 1
+}
+
+ssh_access_ports() { # protect configured AND socket-activated ports
+  local configured listening rc=0
+  local -a ports=()
+  configured="$(detect_ssh_ports)" || return 1
+  listening="$(ssh_socket_ports)" || rc=$?
+  (( rc < 2 )) || return 1
+  read -r -a ports <<<"$configured $listening"
+  sorted_ports "${ports[@]}"
+}
+
+ssh_port_change_preflight() {
+  local listening rc=0
+  listening="$(ssh_socket_ports)" || rc=$?
+  (( rc == 1 )) && return 0
+  (( rc == 0 )) && [[ $listening == "$1" ]]
 }
 
 user_in_sudo() { local g; g="$(id -nG "$1" 2>/dev/null | tr ' ' '\n')"; grep -qx sudo <<<"$g"; }

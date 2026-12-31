@@ -48,6 +48,24 @@ ssh_apply_auth || fail "auth active service"
 active_socket=""
 ssh_apply_auth || fail "auth service-only"
 [[ $(cat "$calls") == 'restart ssh' ]] || fail "auth service-only restart"
+# systemd Listen property parsing: IPv4, IPv6, wildcard and malformed data.
+[[ $(ssh_socket_parse_ports '0.0.0.0:2222 (Stream) [::]:22 (Stream) *:2222 (Stream)') == '22 2222' ]] || fail "socket ports"
+if ssh_socket_parse_ports '/run/ssh.sock (Stream)' >/dev/null; then fail "non-TCP socket accepted"; fi
+if ssh_socket_parse_ports '*:99999 (Stream)' >/dev/null; then fail "invalid socket port accepted"; fi
+(
+  detect_ssh_ports() { echo 22; }
+  ssh_socket_ports() { echo 2222; }
+  [[ $(ssh_access_ports) == '22 2222' ]] || fail "firewall socket union"
+  if ssh_port_change_preflight 22; then fail "socket conflict accepted"; fi
+  ssh_socket_ports() { echo 22; }
+  ssh_port_change_preflight 22 || fail "matching socket"
+  ssh_socket_ports() { return 2; }
+  if ssh_access_ports; then fail "unknown socket accepted"; fi
+  if ssh_port_change_preflight 22; then fail "unknown socket mutation accepted"; fi
+  ssh_socket_ports() { return 1; }
+  [[ $(ssh_access_ports) == 22 ]] || fail "service-only ports"
+  ssh_port_change_preflight 22 || fail "service-only mutation"
+) || fail "socket access fixtures"
 # Declining nftables interaction must leave ordering and enable untouched.
 header() { :; }; pause() { :; }; is_pkg_installed() { return 0; }
 nft() { return 0; }; ufw_is_active() { return 0; }
