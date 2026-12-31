@@ -57,6 +57,6 @@ jobs:
                 ubuntu:26.*) sudo_pkg=sudo-rs ;;
                 *) sudo_pkg=sudo ;;
               esac
-              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends "$sudo_pkg" ufw nftables fail2ban python3-systemd
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends "$sudo_pkg" ufw nftables fail2ban python3-systemd btop
               bash tests/distro-real-tools.sh
             '

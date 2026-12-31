@@ -27,9 +27,8 @@ mod_bbr() {
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
   qd="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
   info "Сейчас: congestion_control=${cc:-?}, qdisc=${qd:-?} · ядро $(uname -r)"
-  if [[ $cc == bbr ]]; then
-    ok "BBR уже включён."
-    [[ -f $BBR_SYSCTL ]] || hint "Он включён не этим скриптом (файла $BBR_SYSCTL нет)."
+  if [[ $cc == bbr && $qd == fq && -f $BBR_SYSCTL ]]; then
+    ok "BBR + fq уже активны; файл настройки VPSMenu найден."
     pause; return 0
   fi
   confirm "Включить BBR (+ fq) и сохранить после перезагрузки?" Y || { info "Отменено."; pause; return 0; }
@@ -303,38 +302,52 @@ tz_ntp_apply() { # tz_ntp_apply ЧАСОВОЙ_ПОЯС (пусто — не м�
   fi
 }
 
-bbr_apply() {
-  local virt cc avail
+bbr_apply() { # optional path for tests
+  local file=${1:-$BBR_SYSCTL} virt cc qd avail tmp backup="" actual_cc actual_qd
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   if [[ $virt == openvz || $virt == lxc* ]]; then
     warn "Виртуализация: $virt — менять сетевые параметры ядра в таком контейнере обычно нельзя."
   fi
-  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
-  if [[ $cc == bbr ]]; then ok "BBR уже включён."; return 0; fi
-  modprobe tcp_bbr 2>/dev/null
-  avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)"
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" && [[ -n $cc ]] || { err "TCP congestion control недоступен."; return 1; }
+  qd="$(sysctl -n net.core.default_qdisc 2>/dev/null)" && [[ -n $qd ]] || { err "default_qdisc недоступен."; return 1; }
+  [[ ! -L $file && ( ! -e $file || -f $file ) ]] || return 1
+  modprobe tcp_bbr 2>/dev/null || true
+  avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)" || return 1
   if [[ " $avail " != *" bbr "* ]]; then err "Ядро не поддерживает BBR (доступно: ${avail:-?})."; return 1; fi
-  printf '# Создано %s\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' "$APP_NAME" >"$BBR_SYSCTL"
-  echo tcp_bbr >"/etc/modules-load.d/${APP_NAME}-bbr.conf"
-  sysctl -p "$BBR_SYSCTL" >/dev/null 2>&1
-  if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == bbr ]]; then
-    ok "BBR включён: $(sysctl -n net.ipv4.tcp_congestion_control) / $(sysctl -n net.core.default_qdisc)"
-  else
-    err "Не удалось применить BBR — откатываю."
-    rm -f "$BBR_SYSCTL" "/etc/modules-load.d/${APP_NAME}-bbr.conf"
-    return 1
+  tmp="$(mktemp "${file}.vpsmenu.XXXXXX")" || return 1
+  if [[ -e $file ]]; then
+    backup="$(mktemp "${file}.backup.XXXXXX")" || { rm -f -- "$tmp"; return 1; }
+    cp -a -- "$file" "$backup" || { rm -f -- "$tmp" "$backup"; return 1; }
   fi
+  if ! printf '# Создано %s\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' "$APP_NAME" >"$tmp" || ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$file"; then
+    rm -f -- "$tmp"; [[ -z $backup ]] || rm -f -- "$backup"; return 1
+  fi
+  if sysctl -p "$file" >/dev/null 2>&1 &&
+     actual_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" &&
+     actual_qd="$(sysctl -n net.core.default_qdisc 2>/dev/null)" &&
+     [[ $actual_cc == bbr && $actual_qd == fq ]]; then
+    if [[ $file == "$BBR_SYSCTL" && ! -e /etc/modules-load.d/${APP_NAME}-bbr.conf ]]; then
+      printf 'tcp_bbr\n' >/etc/modules-load.d/"${APP_NAME}-bbr.conf" || warn "Не удалось сохранить загрузку модуля BBR; проверь после перезагрузки."
+    fi
+    [[ -z $backup ]] || rm -f -- "$backup"
+    ok "BBR включён: $actual_cc / $actual_qd"
+    return 0
+  fi
+  if [[ -n $backup ]]; then mv -fT -- "$backup" "$file" || err "Не удалось восстановить $file. Копия: $backup"; else rm -f -- "$file" || err "Не удалось удалить $file."; fi
+  sysctl -w "net.ipv4.tcp_congestion_control=$cc" "net.core.default_qdisc=$qd" >/dev/null 2>&1 || warn "Не удалось полностью восстановить сетевые параметры."
+  err "Не удалось подтвердить BBR + fq."; return 1
 }
 
 swap_persist_apply() { # file fstab sysctl_file swappiness
-  local file=$1 fstab=$2 sysctl_file=$3 swappiness=$4 backup rc=0
+  local file=$1 fstab=$2 sysctl_file=$3 swappiness=$4 backup tmp rc=0
   swap_swappiness_valid "$swappiness" || return 1
   swap_fstab_state "$file" "$fstab" || rc=$?
   if (( rc == 2 )); then err "Конфликт записей fstab или файл недоступен. Swap не отключён."; return 1; fi
   if (( rc == 1 )); then
     backup="$(swap_fstab_backup "$fstab")" || { err "Не удалось сохранить fstab."; return 1; }
-    if ! printf '\n%s none swap sw 0 0\n' "$file" >>"$fstab"; then
-      err "Не удалось записать fstab. Копия: $backup"; return 1
+    tmp="$(mktemp "${fstab}.vpsmenu.XXXXXX")" || return 1
+    if ! cp -a -- "$fstab" "$tmp" || ! printf '\n%s none swap sw 0 0\n' "$file" >>"$tmp" || ! mv -fT -- "$tmp" "$fstab"; then
+      rm -f -- "$tmp"; err "Не удалось записать fstab. Копия: $backup"; return 1
     fi
     ok "Запись добавлена в fstab. Копия: $backup"
   fi
@@ -363,7 +376,10 @@ swap_create_apply() { # size swappiness [file fstab sysctl] (optional paths for 
   if [[ ! $size =~ ^[1-9][0-9]{0,8}[MG]$ ]] || ! swap_swappiness_valid "$swappiness"; then err "Некорректный размер swap или swappiness."; return 1; fi
   if ! active="$(swap_active_names)"; then err "Состояние swap недоступно — создание отменено."; return 1; fi
   if [[ -n $active ]]; then
-    if grep -Fxq -- "$file" <<<"$active"; then swap_persist_apply "$file" "$fstab" "$sf" "$swappiness"; return $?; fi
+    if grep -Fxq -- "$file" <<<"$active"; then
+      [[ -f $file && ! -L $file ]] || { err "Необычный тип активного swap-файла."; return 1; }
+      swap_persist_apply "$file" "$fstab" "$sf" "$swappiness"; return $?
+    fi
     info "Найдена другая активная подкачка — новый файл не создаю; настройки не меняю."; return 0
   fi
   if [[ -e $file || -L $file ]]; then err "$file уже существует — проверь файл (Оптимизация → Swap)."; return 1; fi

@@ -42,7 +42,7 @@ profile_value_ok() { # profile_value_ok КЛЮЧ ЗНАЧЕНИЕ
     F2B_IGNOREIP) re='^[0-9a-fA-F:./ ]+$' ;;
     DOCKER_LOG_SIZE) re='^([1-9][0-9]*[kmg])?$' ;;
     SWAP_SIZE) re='^([1-9][0-9]*[MG])?$' ;;
-    SWAPPINESS) re='^([0-9]|[1-9][0-9]|100)$' ;;
+    SWAPPINESS) re='^([0-9]|[1-9][0-9]|1[0-9][0-9]|200)$' ;;
     *) return 1 ;;
   esac
   [[ $v =~ $re ]]
@@ -361,7 +361,7 @@ profile_questionnaire() {
   fi
   pq_bool BBR "Включить BBR?"
   pq_val SWAP_SIZE "Swap: размер" "Например 1G или 2G. Пусто — не создавать."
-  if [[ -n ${P[SWAP_SIZE]} ]]; then pq_val SWAPPINESS "Swap: swappiness (0–100)" "Для VPS обычно 10."; fi
+  if [[ -n ${P[SWAP_SIZE]} ]]; then pq_val SWAPPINESS "Swap: swappiness (0–200)" "Для VPS обычно 10."; fi
   pq_bool AUTOUPDATES "Включить автообновления безопасности?"
   if [[ ${P[AUTOUPDATES]} == 1 ]]; then pq_bool AUTOREBOOT "Разрешить ночную автоперезагрузку (04:00)?"; fi
   pq_bool SPEEDTEST "Установить speedtest-cli?"

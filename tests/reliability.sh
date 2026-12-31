@@ -53,12 +53,12 @@ swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
   swap_create_apply 1G 10 "$f" "$fs" "$sf" || fail "external swap"
 ) || fail "existing swap fixtures"
 (
-  f="$TMP/alloc.swap"; count="$TMP/alloc.count"; active="$TMP/alloc.active"
-  : >"$f"; : >"$count"; : >"$active"
-  swap_active_names() { cat "$active"; }
+  f="$TMP/alloc.swap"; count="$TMP/alloc.count"; active_path="$TMP/alloc.active"
+  : >"$f"; : >"$count"; : >"$active_path"
+  swap_active_names() { cat "$active_path"; }
   fallocate() { echo fast >>"$count"; }
   mkswap() { return 0; }
-  swapon() { if grep -q slow "$count"; then echo "$f" >"$active"; else return 1; fi; }
+  swapon() { if grep -q slow "$count"; then echo "$f" >"$active_path"; else return 1; fi; }
   dd() { echo slow >>"$count"; }
   swap_allocate "$f" 16 || fail "dd fallback after rejected swapon"
   [[ $(cat "$count") == $'fast\nslow' ]] || fail "allocation order"
@@ -75,6 +75,44 @@ swap_remove_apply "$file" "$fstab" "$sysctl_file" || fail "swap removal"
   rc=0; swap_fstab_state /swapfile "$TMP/conflict.fstab" || rc=$?
   [[ $rc == 2 ]] || fail "noauto entry accepted"
 ) || fail "swap tuning fixtures"
+# BBR must confirm both parameters, not only the algorithm.
+(
+  config="$TMP/bbr.conf"
+  echo previous >"$config"
+  modprobe() { return 0; }
+  sysctl() {
+    case "$*" in
+      '-n net.ipv4.tcp_congestion_control') echo bbr ;;
+      '-n net.core.default_qdisc') echo pfifo_fast ;;
+      '-n net.ipv4.tcp_available_congestion_control') echo 'cubic bbr' ;;
+      *) return 0 ;;
+    esac
+  }
+  if bbr_apply "$config"; then fail "wrong qdisc accepted"; fi
+  [[ $(cat "$config") == previous ]] || fail "BBR previous file lost"
+  sysctl() {
+    case "$*" in
+      '-n net.ipv4.tcp_congestion_control') echo bbr ;;
+      '-n net.core.default_qdisc') echo fq ;;
+      '-n net.ipv4.tcp_available_congestion_control') echo 'cubic bbr' ;;
+      *) return 0 ;;
+    esac
+  }
+  bbr_apply "$config" || fail "BBR and fq not accepted"
+  grep -q 'net.core.default_qdisc = fq' "$config" || fail "BBR not persisted"
+) || fail "BBR fixtures"
+(
+  header() { :; }; pause() { :; }; installed=0
+  cmd_exists() { [[ $1 == btop && $installed == 1 ]]; }
+  apt_install() { [[ $* == btop ]] || return 1; installed=1; }
+  confirm() { return 1; }
+  mod_btop || fail "btop cancellation"
+  [[ $installed == 0 ]] || fail "btop installed without consent"
+  confirm() { [[ $1 == 'Установить btop из репозитория ОС?' ]]; }
+  btop() { [[ $* == --version ]] && echo 'btop test'; }
+  mod_btop || fail "btop installation"
+  [[ $installed == 1 ]] || fail "btop not installed"
+) || fail "btop fixtures"
 calls="$TMP/docker.calls"; faildocker=0
 docker() { printf '%s\n' "$*" >>"$calls"; (( ! faildocker )); }
 docker_cleanup_apply safe || fail "safe Docker cleanup"
