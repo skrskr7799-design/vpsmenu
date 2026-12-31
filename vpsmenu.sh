@@ -3872,68 +3872,150 @@ mod_bbr() {
   pause
 }
 
+# Exact active names from util-linux; errors are not an empty swap list.
+swap_active_names() { LC_ALL=C swapon --show=NAME --noheadings --raw 2>/dev/null; }
+
+swap_fstab_state() { # 0 one automatic swap entry; 1 absent; 2 conflict/unreadable
+  [[ -f $2 && -r $2 && ! -L $2 ]] || return 2
+  LC_ALL=C awk -v p="$1" '
+    $1==p {n++; if($3!="swap" || $4 ~ /(^|,)noauto(,|$)/) bad=1}
+    END {if(n==0) exit 1; if(n!=1 || bad) exit 2; exit 0}' "$2"
+}
+
+swap_reload_units() {
+  if [[ -d /run/systemd/system ]]; then systemctl daemon-reload; fi
+}
+
+swap_fstab_backup() {
+  local backup
+  backup_prepare || return 1
+  backup="$(mktemp "$BACKUP_DIR/fstab.XXXXXXXX")" || return 1
+  cp -a -- "$1" "$backup" || { rm -f -- "$backup"; return 1; }
+  printf '%s\n' "$backup"
+}
+
 swap_remove_apply() { # explicit paths for isolated tests
-  local file=$1 fstab=$2 sysctl_file=$3 active
-  if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)"; then
+  local file=$1 fstab=$2 sysctl_file=$3 active rc=0 backup tmp
+  [[ ! -L $file && ( ! -e $file || -f $file ) && ! -L $sysctl_file ]] || { err "Необычный тип файла swap — удаление отменено."; return 1; }
+  swap_fstab_state "$file" "$fstab" || rc=$?
+  (( rc < 2 )) || { err "Конфликт записей fstab — удаление отменено."; return 1; }
+  if ! active="$(swap_active_names)"; then
     err "Не удалось проверить активную подкачку — удаление отменено."; return 1
   fi
+  backup="$(swap_fstab_backup "$fstab")" || { err "Не удалось сохранить fstab."; return 1; }
   if grep -Fxq -- "$file" <<<"$active"; then
     if ! swapoff "$file"; then err "Не удалось отключить swap. Файлы не изменены."; return 1; fi
-    if ! active="$(swapon --show=NAME --noheadings --raw 2>/dev/null)" || grep -Fxq -- "$file" <<<"$active"; then
+    if ! active="$(swap_active_names)" || grep -Fxq -- "$file" <<<"$active"; then
       err "Отключение swap не подтверждено. Файлы не изменены."; return 1
     fi
   fi
-  if ! sed -i "\|^[[:space:]]*${file}[[:space:]]|d" "$fstab"; then
-    err "Не удалось изменить fstab. Swap-файл сохранён."; return 1
+  tmp="$(mktemp "${fstab}.vpsmenu.XXXXXX")" || return 1
+  if ! cp -a -- "$fstab" "$tmp" || ! awk -v p="$file" '!($1==p && $3=="swap")' "$backup" >"$tmp" || ! mv -fT -- "$tmp" "$fstab"; then
+    rm -f -- "$tmp"; err "Не удалось изменить fstab. Swap-файл сохранён. Копия: $backup"; return 1
   fi
-  if ! rm -f -- "$file" "$sysctl_file"; then
-    err "Не удалось удалить все файлы swap."; return 1
-  fi
+  if ! swap_reload_units; then err "Не удалось обновить systemd. Swap-файл сохранён. Копия fstab: $backup"; return 1; fi
+  if ! rm -f -- "$file" "$sysctl_file"; then err "Не удалось удалить все файлы swap."; return 1; fi
+  hint "Текущее vm.swappiness не сбрасывается автоматически; после перезагрузки действуют остальные sysctl-настройки."
 }
 
 swap_remove() { swap_remove_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL"; }
 
-mod_swap() {
-  header "Swap (файл подкачки)"
-  local virt active
-  virt="$(systemd-detect-virt 2>/dev/null || true)"
-  if [[ $virt == openvz || $virt == lxc* ]]; then
-    warn "Виртуализация: $virt — swap в таком контейнере обычно недоступен."
-  fi
-  info "Память: $(free -h | awk '/^Mem:/ {print $2}'), swap: $(free -h | awk '/^Swap:/ {print $2}')"
-  active="$(swapon --show --noheadings 2>/dev/null)"
+swap_swappiness_valid() { [[ $1 =~ ^([0-9]|[1-9][0-9]|1[0-9][0-9]|200)$ ]]; }
 
+swap_tune_apply() { # sysctl_file value; no swapoff, no reallocation
+  local file=$1 value=$2 old tmp backup="" actual
+  swap_swappiness_valid "$value" || return 1
+  [[ ! -L $file && ( ! -e $file || -f $file ) ]] || return 1
+  old="$(sysctl -n vm.swappiness 2>/dev/null)" && swap_swappiness_valid "$old" || { err "vm.swappiness недоступен."; return 1; }
+  tmp="$(mktemp "${file}.vpsmenu.XXXXXX")" || return 1
+  if [[ -e $file ]]; then
+    backup="$(mktemp "${file}.backup.XXXXXX")" || { rm -f -- "$tmp"; return 1; }
+    cp -a -- "$file" "$backup" || { rm -f -- "$tmp" "$backup"; return 1; }
+  fi
+  if ! printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$value" >"$tmp" || ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$file"; then
+    rm -f -- "$tmp"; [[ -z $backup ]] || rm -f -- "$backup"; return 1
+  fi
+  if sysctl -p "$file" >/dev/null 2>&1 && actual="$(sysctl -n vm.swappiness 2>/dev/null)" && [[ $actual == "$value" ]]; then
+    [[ -z $backup ]] || rm -f -- "$backup"
+    ok "vm.swappiness = $actual"
+    return 0
+  fi
+  if [[ -n $backup ]]; then mv -fT -- "$backup" "$file" || err "Не удалось восстановить $file. Копия: $backup"; else rm -f -- "$file" || err "Не удалось удалить $file."; fi
+  sysctl -w "vm.swappiness=$old" >/dev/null 2>&1 || warn "Не удалось восстановить текущее vm.swappiness=$old."
+  err "Применение vm.swappiness=$value не подтверждено."; return 1
+}
+
+swap_ask_swappiness() {
+  local current
+  current="$(sysctl -n vm.swappiness 2>/dev/null)" || current=""
+  hint "Для дисковой подкачки VPS часто выбирают 10–30; для zram могут подходить более высокие значения."
+  hint "vm.swappiness — глобальная настройка ядра, не отдельного swap-файла."
+  ask_re "vm.swappiness (0–200)" "${1:-${current:-10}}" '^([0-9]|[1-9][0-9]|1[0-9][0-9]|200)$' "Число от 0 до 200."
+}
+
+mod_swap() {
+  header "Swap (подкачка)"
+  local virt active current rc=0
+  virt="$(systemd-detect-virt 2>/dev/null || true)"
+  if [[ $virt == openvz || $virt == lxc* ]]; then warn "Виртуализация: $virt — активация swap может быть запрещена."; fi
+  info "Память: $(free -h | awk '/^Mem:/ {print $2}'), swap: $(free -h | awk '/^Swap:/ {print $2}')"
+  current="$(sysctl -n vm.swappiness 2>/dev/null)" || current="неизвестно"
+  info "vm.swappiness: $current"
+  if ! active="$(swap_active_names)"; then err "Состояние swap недоступно — изменений нет."; pause; return 1; fi
   if [[ -n $active ]]; then
-    printf '%s\n' "$active" | sed 's/^/    /'
-    echo
-    if [[ $active == *"$SWAPFILE"* ]]; then
-      ok "Swap уже настроен ($SWAPFILE)."
-      if confirm "Удалить этот swap?" N; then
-        if swap_remove; then ok "Swap удалён."; else pause; return 1; fi
+    swapon --show=NAME,TYPE,SIZE,USED,PRIO 2>/dev/null || printf '%s\n' "$active"
+    if grep -Fxq -- "$SWAPFILE" <<<"$active"; then
+      swap_fstab_state "$SWAPFILE" /etc/fstab || rc=$?
+      case $rc in
+        0) ok "Запись $SWAPFILE в fstab найдена." ;;
+        1) warn "Нет записи $SWAPFILE в fstab: после перезагрузки swap может исчезнуть." ;;
+        *) warn "Записи fstab конфликтуют или недоступны." ;;
+      esac
+      if confirm "Проверить постоянную настройку и изменить swappiness без отключения swap?" N; then
+        swap_ask_swappiness
+        swap_persist_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL" "$ASK_RESULT" || { pause; return 1; }
+      elif [[ -f $SWAP_SYSCTL ]] && confirm "Удалить $SWAPFILE (другие устройства не затрагиваются)?" N; then
+        swap_remove || { pause; return 1; }; ok "Swap удалён."
       fi
     else
-      info "Swap уже есть (создан не этим скриптом) — не трогаю."
+      info "Найдена существующая подкачка (/swap.img, раздел, zram или другой файл). Не удаляю и не пересоздаю."
+      if confirm "Изменить глобальный vm.swappiness, не меняя устройства подкачки?" N; then
+        swap_ask_swappiness
+        swap_tune_apply "$SWAP_SYSCTL" "$ASK_RESULT" || { pause; return 1; }
+      fi
     fi
     pause; return 0
   fi
 
-  if [[ -e $SWAPFILE ]]; then
+  if [[ -e $SWAPFILE || -L $SWAPFILE ]]; then
     warn "Файл $SWAPFILE уже существует, но не подключён."
-    confirm "Удалить его и создать заново?" N || { info "Отменено."; pause; return 0; }
-    swap_remove || { pause; return 1; }
+    hint "Автоматически не удаляю существующий файл. Проверь его тип, содержимое и запись fstab."
+    pause; return 1
   fi
 
-  local mem_mb def size
+  local mem_mb def size swappiness
   mem_mb="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
+  [[ $mem_mb =~ ^[0-9]+$ ]] || { err "Не удалось определить RAM."; pause; return 1; }
   if (( mem_mb <= 8192 )); then def=2G; else def=1G; fi
-  ask_re "Размер swap (например 512M, 1G, 2G)" "$def" '^[1-9][0-9]*[MG]$' "Формат: 512M, 1G, 2G."
+  ask_re "Размер swap (например 512M, 1G, 2G)" "$def" '^[1-9][0-9]{0,8}[MG]$' "Формат: 512M, 1G, 2G."
   size=$ASK_RESULT
-  hint "swappiness: чем меньше, тем реже система уходит в swap. Для VPS обычно 10."
-  ask_re "vm.swappiness (0–100)" "10" '^([0-9]|[1-9][0-9]|100)$' "Число от 0 до 100."
-  local swappiness=$ASK_RESULT
+  swap_ask_swappiness 10
+  swappiness=$ASK_RESULT
   confirm "Создать swap $size в $SWAPFILE?" Y || { info "Отменено."; pause; return 0; }
   if ! swap_create_apply "$size" "$swappiness"; then pause; return 1; fi
   echo; free -h
+  pause
+}
+
+mod_btop() {
+  header "btop — мониторинг ресурсов"
+  if ! cmd_exists btop; then
+    confirm "Установить btop из репозитория ОС?" Y || { info "Отменено."; pause; return 0; }
+    apt_install btop || { pause; return 1; }
+  fi
+  if ! cmd_exists btop; then err "btop недоступен после установки."; pause; return 1; fi
+  info "$(btop --version)"
+  if confirm "Запустить btop сейчас? (q — выход)" Y; then btop; fi
   pause
 }
 
@@ -3992,6 +4074,7 @@ menu_maint() {
     menu_item 6 "Бэкап конфигов сервера"
     menu_item 7 "Список бэкапов"
     menu_item 8 "IPv6 (включить / выключить)"
+    menu_item 9 "btop (установить / запустить)"
     menu_item 0 "Назад"
     echo; read_choice
     case $CHOICE in
@@ -4003,6 +4086,7 @@ menu_maint() {
       6) mod_conf_backup ;;
       7) mod_backup_list ;;
       8) mod_ipv6 ;;
+      9) mod_btop ;;
       0) return 0 ;;
       *) warn "Нет такого пункта."; sleep 1 ;;
     esac
@@ -4079,71 +4163,68 @@ bbr_apply() {
 
 swap_persist_apply() { # file fstab sysctl_file swappiness
   local file=$1 fstab=$2 sysctl_file=$3 swappiness=$4 backup rc=0
-  if [[ ! -f $fstab || ! -r $fstab ]]; then
-    err "Swap подключён, но fstab недоступен. Постоянная настройка не завершена."; return 1
-  fi
-  awk -v p="$file" '$1==p && $3=="swap"{found=1} END{exit !found}' "$fstab" || rc=$?
-  if (( rc != 0 )); then
-    if (( rc != 1 )) || ! backup_prepare; then
-      err "Swap подключён, но не удалось подготовить резервную копию fstab."; return 1
-    fi
-    backup="$(mktemp "$BACKUP_DIR/fstab.XXXXXXXX")" || { err "Swap подключён, но не удалось создать копию fstab."; return 1; }
-    if ! cp -a -- "$fstab" "$backup"; then
-      rm -f -- "$backup"
-      err "Swap подключён, но резервная копия fstab не создана."; return 1
-    fi
-    if ! printf '%s none swap sw 0 0\n' "$file" >>"$fstab"; then
-      err "Swap подключён, но запись fstab не удалась. Копия: $backup"; return 1
+  swap_swappiness_valid "$swappiness" || return 1
+  swap_fstab_state "$file" "$fstab" || rc=$?
+  if (( rc == 2 )); then err "Конфликт записей fstab или файл недоступен. Swap не отключён."; return 1; fi
+  if (( rc == 1 )); then
+    backup="$(swap_fstab_backup "$fstab")" || { err "Не удалось сохранить fstab."; return 1; }
+    if ! printf '\n%s none swap sw 0 0\n' "$file" >>"$fstab"; then
+      err "Не удалось записать fstab. Копия: $backup"; return 1
     fi
     ok "Запись добавлена в fstab. Копия: $backup"
   fi
-  if ! printf '# Создано %s\nvm.swappiness = %s\n' "$APP_NAME" "$swappiness" >"$sysctl_file"; then
-    err "Swap подключён, но настройка swappiness не сохранена."; return 1
-  fi
-  if ! sysctl -p "$sysctl_file" >/dev/null 2>&1; then
-    err "Swap подключён, но swappiness не применён. Проверь конфигурацию."; return 1
-  fi
-  ok "vm.swappiness = $swappiness"
+  swap_fstab_state "$file" "$fstab" || { err "Запись fstab не подтверждена."; return 1; }
+  swap_reload_units || { err "Не удалось обновить systemd после настройки fstab."; return 1; }
+  swap_tune_apply "$sysctl_file" "$swappiness"
 }
 
-swap_create_apply() { # swap_create_apply РАЗМЕР(512M|1G) SWAPPINESS
-  local size=$1 swappiness=${2:-10} virt size_mb avail_mb fstype active
-  if [[ ! $size =~ ^[1-9][0-9]{0,8}[MG]$ || ! $swappiness =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then err "Некорректный размер swap или swappiness."; return 1; fi
-  if ! active="$(swapon --show --noheadings 2>/dev/null)"; then err "Состояние swap недоступно — создание отменено."; return 1; fi
-  if [[ -n $active ]]; then info "Swap уже есть — новый не создаю."; return 0; fi
-  if [[ -e $SWAPFILE || -L $SWAPFILE ]]; then err "$SWAPFILE уже существует — проверь файл (Оптимизация → Swap)."; return 1; fi
-  virt="$(systemd-detect-virt 2>/dev/null || true)"
-  if [[ $virt == openvz || $virt == lxc* ]]; then
-    warn "Виртуализация: $virt — swap в таком контейнере обычно недоступен."
+swap_allocate() { # file size_mb; use fallocate only as a fast path
+  local file=$1 size_mb=$2 active
+  if fallocate -l "${size_mb}M" "$file" 2>/dev/null && mkswap "$file" >/dev/null && swapon "$file"; then
+    active="$(swap_active_names)" && grep -Fxq -- "$file" <<<"$active"
+    return $?
   fi
+  active="$(swap_active_names)" || return 1
+  if grep -Fxq -- "$file" <<<"$active"; then return 0; fi
+  info "Быстрое создание не удалось; повторяю через dd (без дыр в файле)."
+  dd if=/dev/zero of="$file" bs=1M count="$size_mb" status=none || return 1
+  mkswap "$file" >/dev/null && swapon "$file" || return 1
+  active="$(swap_active_names)" && grep -Fxq -- "$file" <<<"$active"
+}
+
+swap_create_apply() { # size swappiness [file fstab sysctl] (optional paths for tests)
+  local size=$1 swappiness=${2:-10} file=${3:-$SWAPFILE} fstab=${4:-/etc/fstab} sf=${5:-$SWAP_SYSCTL}
+  local size_mb avail_kb fstype active dir rc=0
+  if [[ ! $size =~ ^[1-9][0-9]{0,8}[MG]$ ]] || ! swap_swappiness_valid "$swappiness"; then err "Некорректный размер swap или swappiness."; return 1; fi
+  if ! active="$(swap_active_names)"; then err "Состояние swap недоступно — создание отменено."; return 1; fi
+  if [[ -n $active ]]; then
+    if grep -Fxq -- "$file" <<<"$active"; then swap_persist_apply "$file" "$fstab" "$sf" "$swappiness"; return $?; fi
+    info "Найдена другая активная подкачка — новый файл не создаю; настройки не меняю."; return 0
+  fi
+  if [[ -e $file || -L $file ]]; then err "$file уже существует — проверь файл (Оптимизация → Swap)."; return 1; fi
+  swap_fstab_state "$file" "$fstab" || rc=$?
+  (( rc < 2 )) || { err "Конфликт записей fstab или файл недоступен."; return 1; }
   if [[ $size == *G ]]; then size_mb=$(( ${size%G} * 1024 )); else size_mb=${size%M}; fi
-  if ! avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')" || [[ ! $avail_mb =~ ^[0-9]{1,12}$ ]]; then
+  dir="$(dirname -- "$file")" || return 1
+  if ! avail_kb="$(LC_ALL=C df -Pk "$dir" | awk 'NR==2 {print $4}')" || [[ ! $avail_kb =~ ^[0-9]{1,15}$ ]]; then
     err "Не удалось определить свободное место."; return 1
   fi
-  if (( size_mb + 1024 > avail_mb )); then
-    err "Мало места: свободно ${avail_mb}M, нужно ${size_mb}M плюс запас 1G."; return 1
-  fi
-  fstype="$(findmnt -no FSTYPE / 2>/dev/null)"
-  if [[ $fstype == btrfs || $fstype == zfs ]]; then
-    err "На $fstype swap-файл требует особой настройки — скрипт этого не делает."; return 1
-  fi
-
-  step "Создаю $SWAPFILE"
-  if ! fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null; then
-    info "fallocate недоступен — использую dd (дольше)."
-    if ! dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none; then
-      err "Не удалось создать файл."; rm -f "$SWAPFILE"; return 1
-    fi
-  fi
-  if ! chmod 600 "$SWAPFILE"; then err "Не удалось защитить swap-файл."; rm -f -- "$SWAPFILE"; return 1; fi
-  if ! mkswap "$SWAPFILE" >/dev/null; then err "mkswap не удался."; rm -f "$SWAPFILE"; return 1; fi
-  if ! swapon "$SWAPFILE"; then
-    err "swapon не удался (возможно, виртуализация запрещает swap)."
-    rm -f "$SWAPFILE"; return 1
+  if (( (size_mb + 1024) * 1024 > avail_kb )); then err "Недостаточно места: нужно ${size_mb}M плюс запас 1G."; return 1; fi
+  fstype="$(findmnt -n -o FSTYPE -T "$dir" 2>/dev/null)" || return 1
+  case $fstype in
+    btrfs|zfs|overlay|tmpfs|nfs|nfs4|fuse.*) err "На $fstype обычный swap-файл не поддерживается этим режимом. Нужна отдельная настройка."; return 1 ;;
+    '') err "Тип файловой системы неизвестен."; return 1 ;;
+  esac
+  step "Создаю $file"
+  # Reserve privately before writing any bytes; never overwrite a pre-existing path.
+  if ! (umask 077; set -o noclobber; : >"$file"); then err "Не удалось безопасно создать $file."; return 1; fi
+  if ! swap_allocate "$file" "$size_mb"; then
+    err "Активация swap не подтверждена (проверь поддержку виртуализации и ФС)."
+    if active="$(swap_active_names)" && ! grep -Fxq -- "$file" <<<"$active"; then rm -f -- "$file"; else warn "Состояние неопределённо — файл оставлен."; fi
+    return 1
   fi
   ok "Swap подключён: $size"
-
-  swap_persist_apply "$SWAPFILE" /etc/fstab "$SWAP_SYSCTL" "$swappiness"
+  swap_persist_apply "$file" "$fstab" "$sf" "$swappiness"
 }
 
 autoupdates_apply() { # autoupdates_apply ПЕРЕЗАГРУЗКА(0|1)
